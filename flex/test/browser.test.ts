@@ -1,0 +1,323 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { Script } from "node:vm";
+import { test } from "node:test";
+import { assembleHtmlPage } from "../../web.ts";
+import { DEFAULT_CONFIG } from "../config.ts";
+import { buildPanelState, type PanelState } from "../panel-state.ts";
+import { emptyTotals } from "../totals.ts";
+
+const asset = (name: string) => fileURLToPath(new URL(`../web/${name}`, import.meta.url));
+const markup = readFileSync(asset("page.html"), "utf8");
+const styles = readFileSync(asset("styles.css"), "utf8");
+const page = assembleHtmlPage({ html: asset("page.html"), styles: [asset("styles.css")], scripts: ["format", "state", "charts", "models", "presence", "card", "app"].map((name) => asset(`client/${name}.js`)), wrapIife: true })();
+const source = /<script>([\s\S]*?)<\/script>/.exec(page)?.[1];
+assert.ok(source);
+const script = new Script(source, { filename: "flex-dashboard.js" });
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+type EventFields = { key?: string; ctrlKey?: boolean; metaKey?: boolean; target?: Element; preventDefault?: () => void };
+class Target {
+	private listeners = new Map<string, ((event: EventFields) => void)[]>();
+	addEventListener(name: string, listener: (event: EventFields) => void) { this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener]); }
+	emit(name: string, event: EventFields = {}) { for (const listener of this.listeners.get(name) ?? []) listener(event); }
+}
+
+const collection = (...nodes: Element[]) => Object.assign(nodes, { item: (index: number) => nodes[index] ?? null });
+
+// only the DOM APIs exercised by the assembled dashboard; no layout or CSS animation emulation.
+class Element extends Target {
+	parentElement: Element | null = null;
+	children = collection();
+	attributes: Record<string, string> = {};
+	dataset: Record<string, string> = {};
+	className = "";
+	id = "";
+	type = "";
+	value = "";
+	checked = false;
+	disabled = false;
+	hidden = false;
+	inert = false;
+	title = "";
+	colSpan = 1;
+	width = 0;
+	height = 0;
+	href = "";
+	download = "";
+	selectionStart = 0;
+	selectionEnd = 0;
+	clientWidth = 600;
+	writes: { value: string; ready: boolean }[] = [];
+	private text = "";
+	style = new Proxy<Record<string, string>>({}, { set: (style, key, value: unknown) => {
+		assert.equal(typeof key, "string"); assert.equal(typeof value, "string");
+		if (typeof key !== "string" || typeof value !== "string") return false;
+		style[key] = value;
+		if (key === "transform") this.writes.push({ value, ready: this.transitionRoot?.classList.contains("ready") ?? false });
+		return true;
+	} });
+	constructor(readonly tagName: string) { super(); }
+	classList = {
+		contains: (name: string) => this.className.split(/\s+/).includes(name),
+		add: (...names: string[]) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+		remove: (...names: string[]) => { this.className = this.className.split(/\s+/).filter((name) => !names.includes(name)).join(" "); },
+		toggle: (name: string, force?: boolean) => { const next = force ?? !this.classList.contains(name); if (next) this.classList.add(name); else this.classList.remove(name); return next; },
+	};
+	private get transitionRoot(): Element | null { return this.id === "chart" || this.id === "rhythm-wrap" || this.classList.contains("ledger-table") ? this : this.parentElement?.transitionRoot ?? null; }
+	get offsetWidth() { return 600; }
+	get textContent(): string { return this.text + this.children.map((child) => child.textContent).join(""); }
+	set textContent(value: string | number) { this.replaceChildren(); this.text = String(value); }
+	append(...nodes: Element[]) { for (const node of nodes) { node.remove(); node.parentElement = this; this.children.push(node); } }
+	replaceChildren(...nodes: Element[]) { for (const child of this.children) child.parentElement = null; this.children = collection(); this.text = ""; this.append(...nodes); }
+	remove() { if (this.parentElement) this.parentElement.children = collection(...this.parentElement.children.filter((child) => child !== this)); this.parentElement = null; }
+	setAttribute(name: string, value: string) { this.attributes[name] = value; if (name === "class") this.className = value; if (name.startsWith("data-")) this.dataset[this.dataKey(name)] = value; }
+	getAttribute(name: string) { return name.startsWith("data-") ? this.dataset[this.dataKey(name)] : this.attributes[name]; }
+	private dataKey(name: string) { return name.slice(5).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase()); }
+	matches(selector: string): boolean {
+		const attributes = /\[([\w-]+)(?:="([^"]*)")?\]/g;
+		const attributesMatch = [...selector.matchAll(attributes)].every(([, name, value]) => {
+			assert.ok(name);
+			const actual = this.getAttribute(name);
+			return value === undefined ? actual !== undefined : actual === value;
+		});
+		const simple = selector.replace(attributes, "");
+		const tag = /^[\w-]+/.exec(simple)?.[0];
+		return attributesMatch && (!tag || this.tagName === tag.toUpperCase()) && [...simple.matchAll(/\.([\w-]+)/g)].every((match) => this.classList.contains(match[1] ?? "")) && (!simple.includes(":checked") || this.checked);
+	}
+	querySelectorAll(selector: string): Element[] {
+		if (selector.startsWith(":scope > ")) return this.children.filter((child) => child.matches(selector.slice(9)));
+		return this.children.flatMap((child) => [...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector)]);
+	}
+	querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
+	closest(selector: string): Element | null { return this.matches(selector) ? this : this.parentElement?.closest(selector) ?? null; }
+	contains(node: Element): boolean { return node === this || this.children.some((child) => child.contains(node)); }
+	getBoundingClientRect() { return { left: 0, top: 0, bottom: 20, width: 600, height: 20 }; }
+	focus() {}
+	click() { if (!this.disabled) this.emit("click", { target: this }); }
+}
+
+function snapshot(totals = [0, 100, 200]): PanelState {
+	const allDays = totals.map((total, index) => ({
+		...emptyTotals(), date: new Date(Date.UTC(2026, 0, index + 1)).toISOString().slice(0, 10),
+		total, input: total, cost: total / 100, messages: total > 0 ? 1 : 0,
+	}));
+	const total = totals.reduce((sum, value) => sum + value, 0);
+	const all = { ...emptyTotals(), total, input: total, cost: total / 100, messages: totals.filter(Boolean).length };
+	const models = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`model-${index}`, { total: 120 - index * 10, cost: index + 0.5, messages: index + 1 }]));
+	return buildPanelState({
+		config: structuredClone(DEFAULT_CONFIG),
+		stats: {
+			allTime: all, month: all, week: all, today: all, models,
+			projects: { alpha: { label: "alpha", total: 180, cost: 1.8, messages: 2, sessions: 3 } },
+			recentDays: allDays.slice(-30), allDays, yearDays: allDays.slice(-365), sessions: 3, updatedAt: 1,
+		},
+		processes: [], local: true, presenceState: "off", startOfSession: 1,
+		configPath: "config.json", cachePath: "usage.json", sessionDirs: [],
+	});
+}
+
+function browser(reduce = false) {
+	const elements = new Map<string, Element>();
+	const root = new Element("BODY");
+	const stack = [root];
+	for (const match of markup.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/g, "").replace(/<!--[\s\S]*?-->/g, "").matchAll(/<(\/?)([a-z][\w-]*)([^>]*)>/gi)) {
+		const [, closing, tag, attrs] = match;
+		assert.ok(tag && attrs !== undefined);
+		if (closing) { if (stack.length > 1) stack.pop(); continue; }
+		const node = new Element(tag.toUpperCase());
+		for (const attr of attrs.matchAll(/([\w:-]+)(?:="([^"]*)")?/g)) {
+			const [, key, value = ""] = attr; assert.ok(key);
+			node.setAttribute(key, value);
+			if (["id", "type", "value"].includes(key)) Object.assign(node, { [key]: value });
+			if (["hidden", "disabled", "checked"].includes(key)) Object.assign(node, { [key]: true });
+		}
+		const parent = stack.at(-1); assert.ok(parent); parent.append(node);
+		if (node.id) elements.set(node.id, node);
+		if (!attrs.endsWith("/") && !["input", "meta", "hr", "br", "link"].includes(tag)) stack.push(node);
+	}
+	const element = (id: string) => { const node = elements.get(id); assert.ok(node, `missing #${id}`); return node; };
+	const document = Object.assign(new Target(), { body: root, hidden: false, documentElement: root, getElementById: element, createElement: (tag: string) => new Element(tag.toUpperCase()), createElementNS: (_namespace: string, tag: string) => new Element(tag.toUpperCase()), querySelector: (selector: string) => root.querySelector(selector), querySelectorAll: (selector: string) => root.querySelectorAll(selector) });
+	const media = { matches: reduce };
+	const location = { hash: "", search: "?token=test", pathname: "/" };
+	const window = Object.assign(new Target(), { matchMedia: () => media });
+	type Reply = { ok: boolean; status: number; json(): Promise<unknown> };
+	const pending: ((reply: Reply) => void)[] = [];
+	const requests: { path: string; body: unknown }[] = [];
+	const frames = new Map<number, (now: number) => void>();
+	const timers = new Map<number, () => void>();
+	const intervals: (() => void)[] = [];
+	let nextId = 0;
+	const downloads: Blob[] = [];
+	const clipboard: Record<string, Blob>[] = [];
+	const cardText: string[] = [];
+	class BrowserURL extends URL {
+		static override createObjectURL(blob: Blob) { downloads.push(blob); return "blob:card"; }
+		static override revokeObjectURL() {}
+	}
+	class ClipboardItem { constructor(readonly data: Record<string, Blob>) {} }
+	const canvas = element("card-canvas");
+	Object.assign(canvas, { getContext: () => ({ scale() {}, fillRect() {}, strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, roundRect() {}, fill() {}, fillText(text: string) { cardText.push(text); }, measureText(text: string) { return { width: text.length * 8 }; } }), toBlob: (callback: (blob: Blob) => void) => callback(new Blob(["fixture"], { type: "image/png" })) });
+	const context = {
+		document, window, location, HTMLElement: Element, history: { replaceState(_state: unknown, _unused: string, url: string) { location.hash = url.slice(url.indexOf("#")); } },
+		URL: BrowserURL, URLSearchParams, Blob, ClipboardItem, navigator: { clipboard: { write(items: ClipboardItem[]) { clipboard.push(...items.map((item) => item.data)); return Promise.resolve(); } } },
+		getComputedStyle: () => ({ getPropertyValue: () => "" }), localStorage: { getItem: () => null, setItem() {} }, performance: { now: () => 0 },
+		requestAnimationFrame: (callback: (now: number) => void) => { const id = ++nextId; frames.set(id, callback); return id; }, cancelAnimationFrame: (id: number) => frames.delete(id),
+		setTimeout: (callback: () => void) => { const id = ++nextId; timers.set(id, callback); return id; }, clearTimeout: (id: number) => timers.delete(id), setInterval: (callback: () => void) => { intervals.push(callback); return ++nextId; },
+		fetch: (path: string, init?: { body?: string }) => { const body: unknown = init?.body ? JSON.parse(init.body) : undefined; requests.push({ path, body }); return new Promise<Reply>((resolve) => pending.push(resolve)); },
+	};
+	script.runInNewContext(context);
+	return {
+		element, media, window, document, requests, downloads, clipboard, cardText, timers, intervals,
+		async reply(body: unknown) { const resolve = pending.shift(); assert.ok(resolve, "no pending request"); resolve({ ok: true, status: 200, json: () => Promise.resolve(body) }); await flush(); assert.notEqual(element("save-status").className, "save-status bad", element("save-status").textContent); },
+		frames() { const batch = [...frames.values()]; frames.clear(); for (const callback of batch) callback(300); },
+		choose(name: string, value: string) { const radio = root.querySelector(`input[name="${name}"][value="${value}"]`); assert.ok(radio); for (const other of root.querySelectorAll(`input[name="${name}"]`)) other.checked = other === radio; radio.emit("change"); },
+		period(value: string) { const button = element("periods").querySelector(`[data-period="${value}"]`); assert.ok(button); button.click(); },
+	};
+}
+const child = (parent: Element, selector: string) => { const node = parent.querySelector(selector); assert.ok(node, `missing ${selector}`); return node; };
+const at = (parent: Element, index: number) => { const node = parent.children[index]; assert.ok(node); return node; };
+
+test("bars reuse nodes at fixed counts and refresh hover data, zero markers, highlights, and totals", async () => {
+	const ui = browser();
+	await ui.reply(snapshot()); ui.frames();
+	const chart = ui.element("chart");
+	const first = at(chart, 0), second = at(chart, 1), last = at(chart, 2);
+	assert.equal(chart.children.length, 3);
+	assert.equal(child(first, "i").style.transform, "scaleY(0.01325)");
+	assert.equal(first.classList.contains("zero"), true);
+	assert.equal(last.classList.contains("today"), true);
+	assert.equal(ui.element("chart-readout").textContent, "2026-01-03 · 200 tokens · $2.00 · 1 turn");
+	assert.equal(ui.element("chart-summary").textContent, "peak 200 (2026-01-03) · avg 150/active day");
+	assert.equal(chart.getAttribute("aria-label"), "token usage bar chart for all time, 300 tokens total");
+	ui.element("reload").click(); await ui.reply(snapshot([50, 0, 100]));
+	assert.equal(at(chart, 0), first); assert.equal(at(chart, 1), second); assert.equal(at(chart, 2), last);
+	assert.equal(first.classList.contains("zero"), false);
+	assert.equal(second.classList.contains("zero"), true);
+	assert.equal(child(first, "i").style.transform, "scaleY(0.50000)");
+	first.emit("pointerenter"); assert.equal(ui.element("chart-readout").textContent, "2026-01-01 · 50 tokens · $0.50 · 1 turn");
+	first.emit("pointerleave"); assert.match(ui.element("chart-readout").textContent, /^2026-01-03 · 100 tokens/);
+	ui.period("week");
+	assert.equal(child(first, "i").writes.at(-1)?.ready, true);
+	assert.equal(ui.timers.size, 0);
+});
+
+test("bars append, shrink, empty, and switch dense ranges through one DOM lifecycle", async () => {
+	const ui = browser(); await ui.reply(snapshot());
+	const chart = ui.element("chart"), first = at(chart, 0), removed = at(chart, 2);
+	for (const count of [7, 30, 365, 2, 0, 1]) {
+		ui.element("reload").click(); await ui.reply(snapshot(Array.from({ length: count }, (_, i) => i)));
+		assert.equal(chart.children.length, count);
+		if (count > 0 && count !== 1) assert.equal(at(chart, 0), first);
+		assert.equal(chart.classList.contains("ultra-dense"), count > 240);
+		assert.equal(chart.classList.contains("dense"), count > 90 && count <= 240);
+		assert.equal(ui.timers.size, 0);
+	}
+	assert.equal(removed.parentElement, null);
+	ui.element("reload").click(); await ui.reply(snapshot([]));
+	assert.equal(ui.element("chart-readout").textContent, "");
+	assert.equal(ui.element("chart-summary").textContent, "no activity recorded");
+	assert.equal(ui.element("axis-left").textContent, "start");
+	ui.element("reload").click(); await ui.reply(snapshot([0, 0]));
+	assert.equal(chart.querySelectorAll(".zero").length, 2);
+	assert.equal(ui.element("chart-readout").textContent, "2026-01-02 · 0 tokens · $0");
+	assert.equal(ui.element("chart-summary").textContent, "no activity recorded");
+});
+
+test("animated range changes reuse columns while growing and shrinking without deferred cleanup", async () => {
+	const ui = browser(); await ui.reply(snapshot(Array.from({ length: 365 }, (_, i) => i)));
+	const chart = ui.element("chart"), first = at(chart, 0);
+	for (const [period, count] of [["week", 7], ["month", 30], ["today", 24], ["allTime", 365]] as const) {
+		ui.period(period);
+		assert.equal(chart.children.length, count);
+		assert.equal(at(chart, 0), first);
+		for (const bar of chart.children) assert.equal(child(bar, "i").writes.at(-1)?.ready, true);
+		assert.equal(chart.querySelectorAll(".today").length, 1);
+		assert.equal(ui.timers.size, 0);
+	}
+});
+
+test("reduced motion writes final bar and table transforms with transitions disabled", async () => {
+	const ui = browser(true); await ui.reply(snapshot());
+	ui.period("week");
+	const fill = child(at(ui.element("chart"), 1), "i");
+	assert.equal(fill.writes.at(-1)?.ready, false);
+	assert.equal(fill.style.transform, "scaleY(0.50000)");
+	assert.equal(ui.element("chart").classList.contains("ready"), true);
+	const meter = child(at(ui.element("models"), 0), ".model-fill");
+	assert.equal(meter.writes.at(-1)?.ready, false);
+	ui.choose("chartType", "cumulative");
+	assert.equal(child(ui.element("chart"), "svg").classList.contains("reveal"), false);
+	ui.choose("chartType", "heatmap");
+	assert.equal(ui.element("heatmap-wrap").classList.contains("panel-enter"), false);
+	assert.match(styles, /\.chart\.ready \.bar i\s*\{\s*transition:\s*transform/);
+	assert.match(styles, /@media \(prefers-reduced-motion: reduce\)/);
+});
+
+test("model and project columns share updates, top-ten expansion, per-period data, and empty recovery", async () => {
+	const ui = browser(); const initial = snapshot();
+	initial.stats.modelsByPeriod = { allTime: initial.stats.models, today: [], week: [{ model: "weekly", total: 100, messages: 4, cost: 0.25 }], month: initial.stats.models };
+	initial.stats.projectsByPeriod = { allTime: initial.stats.projects, today: [], week: initial.stats.projects, month: initial.stats.projects };
+	await ui.reply(initial);
+	const body = ui.element("models"), first = at(body, 0);
+	assert.equal(body.children.length, 10);
+	assert.deepEqual(first.children.map((cell) => cell.textContent), ["model-0", "40%", "1", "120", "$0.50"]);
+	assert.equal(ui.element("models-toggle").textContent, "show all 12 models");
+	ui.element("models-toggle").click(); assert.equal(body.children.length, 12); assert.equal(at(body, 0), first);
+	ui.element("models-toggle").click(); assert.equal(body.children.length, 10);
+	ui.period("week"); assert.equal(body.children.length, 1); assert.equal(at(body, 0), first);
+	assert.equal(child(first, ".model-name").textContent, "weekly");
+	assert.equal(child(first, ".model-fill").writes.at(-1)?.ready, true);
+	ui.choose("breakdownView", "projects");
+	assert.deepEqual(at(ui.element("models-head"), 0).children.map((cell) => cell.textContent), ["project", "share", "sessions", "turns", "tokens", "cost"]);
+	assert.deepEqual(at(body, 0).children.map((cell) => cell.textContent), ["alpha", "60%", "3", "2", "180", "$1.80"]);
+	ui.choose("breakdownView", "models"); ui.period("today");
+	assert.equal(body.children.length, 1); assert.equal(at(at(body, 0), 0).colSpan, 5);
+	assert.equal(body.textContent, "no models in today");
+	ui.choose("breakdownView", "projects");
+	assert.equal(body.textContent, "no projects in today"); assert.equal(at(at(body, 0), 0).colSpan, 6);
+	ui.choose("breakdownView", "models");
+	ui.period("week"); assert.equal(body.children.length, 1); assert.equal(child(body, ".model-name").textContent, "weekly");
+	assert.equal(ui.timers.size, 0);
+});
+
+test("all chart types retain readouts and recover bars after navigation; PNG exports still run", async () => {
+	const ui = browser(); await ui.reply(snapshot());
+	ui.choose("chartType", "cumulative");
+	assert.equal(ui.element("chart-readout").textContent, "2026-01-03 · 300 cumulative (+200)");
+	at(child(ui.element("chart"), ".svg-hits"), 1).emit("pointerenter");
+	assert.equal(ui.element("chart-readout").textContent, "2026-01-02 · 100 cumulative (+100)");
+	ui.choose("chartType", "heatmap"); assert.equal(ui.element("chart-wrap").hidden, true);
+	assert.equal(ui.element("heatmap-wrap").querySelectorAll(".hm-sq").filter((sq) => !sq.classList.contains("empty")).length, 3);
+	ui.choose("chartType", "rhythm"); assert.equal(ui.element("rhythm-wrap").querySelectorAll(".rh-bar").length, 24);
+	assert.equal(ui.element("chart-readout").textContent, "no activity recorded");
+	const updated = snapshot();
+	updated.stats.rhythm = { hours: Array.from({ length: 24 }, (_, h) => h === 3 ? 100 : 0), weekdays: [0, 200, 0, 0, 0, 0, 0] };
+	const hour = at(child(ui.element("rhythm-wrap"), ".rhythm-hours"), 3);
+	ui.element("reload").click(); await ui.reply(updated);
+	hour.emit("pointerenter"); assert.equal(ui.element("chart-readout").textContent, "03:00–03:59 · 100 tokens (100.0%)");
+	hour.emit("pointerleave"); assert.equal(ui.element("chart-readout").textContent, "peak 03:00 (100) · Mon (200)");
+	ui.choose("chartType", "bars"); assert.equal(ui.element("chart").children.length, 3); assert.equal(ui.element("rhythm-wrap").children.length, 0);
+	ui.period("today"); assert.equal(ui.element("chart").children.length, 24);
+	assert.equal(ui.element("chart").querySelectorAll(".today").length, 1);
+	ui.element("nav-next").click(); assert.equal(ui.element("page-usage").inert, true); assert.equal(ui.element("page-presence").inert, false);
+	ui.element("nav-prev").click(); assert.equal(ui.element("page-presence").inert, true);
+	ui.element("export-card").click(); assert.equal(ui.element("card-modal").hidden, false);
+	assert.equal(ui.element("card-canvas").width, 2400); assert.equal(ui.element("card-canvas").height, 1260); assert.ok(ui.cardText.includes("300"));
+	ui.element("card-download").click(); assert.equal(ui.downloads[0]?.type, "image/png");
+	ui.element("card-copy").click(); await flush(); assert.equal(ui.clipboard[0]?.["image/png"]?.type, "image/png");
+	assert.equal(ui.element("card-status").textContent, "copied to clipboard");
+});
+
+test("reloads and save completion retain form edits made during a request", async () => {
+	const ui = browser(); await ui.reply(snapshot());
+	ui.element("details").value = "first draft"; ui.element("details").emit("input");
+	ui.element("reload").click(); await ui.reply(snapshot([20, 30]));
+	assert.equal(ui.element("details").value, "first draft");
+	ui.element("save").click();
+	ui.element("details").value = "newer draft"; ui.element("details").emit("input");
+	await ui.reply({ ok: true });
+	assert.equal(ui.element("details").value, "newer draft");
+	assert.equal(ui.element("save-status").textContent, "unsaved changes");
+});

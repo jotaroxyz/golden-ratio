@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>flex</title>
+<style>
+/* __INLINE_CSS__ */
+</style>
+</head>
+<body>
+<div class="app">
+	<button type="button" class="edge-nav edge-prev" id="nav-prev" aria-label="Go to usage stats" title="Usage">
+		<span class="edge-inner">
+			<svg class="edge-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+				<path d="M10 3L5 8l5 5"/>
+			</svg>
+			<span class="edge-label">usage</span>
+		</span>
+	</button>
+
+	<button type="button" class="edge-nav edge-next" id="nav-next" aria-label="Go to Discord rich presence" title="Discord rich presence">
+		<span class="edge-inner">
+			<svg class="edge-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+				<path d="M6 3l5 5-5 5"/>
+			</svg>
+			<span class="edge-label">presence</span>
+		</span>
+	</button>
+
+	<header class="masthead">
+		<div class="masthead-inner">
+			<div class="brand"><span class="brand-mark">φ</span><span>flex</span></div>
+			<nav class="page-tabs" aria-label="pages">
+				<button type="button" class="page-tab" data-page-tab="0" aria-selected="true"><span class="tab-num">01</span><span>usage</span></button>
+				<button type="button" class="page-tab" data-page-tab="1" aria-selected="false"><span class="tab-num">02</span><span>presence</span></button>
+			</nav>
+			<div class="mast-right">
+				<span class="pill off" id="presence-pill"><span class="dot"></span><span id="presence-text">checking</span></span>
+				<button type="button" class="tbtn accent" id="export-card">export card</button>
+				<button type="button" class="tbtn" id="reload">reload</button>
+			</div>
+		</div>
+	</header>
+
+	<div class="stage">
+		<div class="pages" id="pages" data-page="0">
+			<!-- Page 1: Usage Stats -->
+			<section class="page-view page-usage" id="page-usage" aria-label="Usage statistics">
+				<div class="sheet">
+					<section class="sec">
+						<div class="margin"><span class="mnum">01</span><span class="mnote">ledger</span></div>
+						<div class="content">
+							<div class="hero">
+								<div class="hero-group">
+									<span class="hero-figure" id="hero-tokens">0</span>
+									<span class="hero-sep" aria-hidden="true"></span>
+									<span class="hero-unit">tokens</span>
+								</div>
+								<div class="hero-group hero-group-cost">
+									<span class="hero-unit">cost</span>
+									<span class="hero-sep" aria-hidden="true"></span>
+									<span class="hero-figure hero-cost" id="hero-cost">—</span>
+								</div>
+							</div>
+							<div class="hero-sub">
+								<span id="hero-full">0 tokens all time</span>
+								<span class="hero-cents" id="hero-cents">all time cents 0¢</span>
+							</div>
+							<div class="periods" id="periods"></div>
+							<div class="mix" id="mix">
+								<div class="mix-head">
+									<span class="mix-title" id="mix-title">token mix · all time</span>
+									<span class="mix-total" id="mix-total"></span>
+								</div>
+								<div class="mix-bar" id="mix-bar" role="img" aria-label="token composition"></div>
+								<div class="mix-grid" id="mix-grid"></div>
+							</div>
+							<div class="records" id="records"></div>
+						</div>
+					</section>
+
+					<section class="sec">
+						<div class="margin"><span class="mnum">02</span><span class="mnote" id="chart-margin-note">last 30 days</span></div>
+						<div class="content">
+							<div class="chart-head">
+								<div class="seg seg-inline" id="seg-chart-type" role="radiogroup" aria-label="token graph type">
+									<label><input type="radio" name="chartType" value="bars" checked><span>bars</span></label>
+									<label><input type="radio" name="chartType" value="cumulative"><span>cumulative</span></label>
+									<label><input type="radio" name="chartType" value="heatmap"><span>calendar</span></label>
+									<label><input type="radio" name="chartType" value="rhythm"><span>rhythm</span></label>
+								</div>
+								<span class="chart-readout" id="chart-readout"></span>
+							</div>
+							<div class="chart-wrap" id="chart-wrap">
+								<div class="chart-scale" aria-hidden="true">
+									<span id="guide-max"></span>
+									<span id="guide-mid"></span>
+									<span>0</span>
+								</div>
+								<div class="chart-area">
+									<div class="chart-guides" aria-hidden="true">
+										<div class="chart-guide chart-guide-max"></div>
+										<div class="chart-guide chart-guide-mid"></div>
+									</div>
+									<div class="chart" id="chart" role="img" aria-label="daily token usage for the last 30 days"></div>
+								</div>
+							</div>
+							<div class="heatmap-wrap" id="heatmap-wrap" hidden></div>
+							<div class="rhythm-wrap" id="rhythm-wrap" hidden></div>
+							<div class="chart-axis" id="chart-axis">
+								<span id="axis-left">30d ago</span>
+								<span id="chart-summary"></span>
+								<span id="axis-right">today</span>
+							</div>
+						</div>
+					</section>
+
+					<section class="sec">
+						<div class="margin"><span class="mnum">03</span><span class="mnote" id="breakdown-margin-note">models</span></div>
+						<div class="content">
+							<div class="breakdown-head">
+								<div class="seg seg-inline" role="radiogroup" aria-label="breakdown view">
+									<label><input type="radio" name="breakdownView" value="models" checked><span>models</span></label>
+									<label><input type="radio" name="breakdownView" value="projects"><span>projects</span></label>
+								</div>
+								<span class="breakdown-count" id="breakdown-count"></span>
+							</div>
+							<table class="ledger-table">
+								<thead id="models-head"><tr><th>model</th><th class="n">share</th><th class="n">turns</th><th class="n">tokens</th><th class="n">cost</th></tr></thead>
+								<tbody id="models"></tbody>
+							</table>
+							<div class="models-foot">
+								<button type="button" class="tbtn" id="models-toggle" hidden></button>
+								<p class="more" id="models-more"></p>
+							</div>
+						</div>
+					</section>
+
+					<section class="sec">
+						<div class="margin"><span class="mnum">04</span><span class="mnote">session</span></div>
+						<div class="content">
+							<div class="source-row">
+								<span class="mini-label">showing</span>
+								<div class="seg seg-inline" role="radiogroup" aria-label="which pi window">
+									<label><input type="radio" name="source" value="latest"><span>latest</span></label>
+									<label><input type="radio" name="source" value="longest"><span>longest</span></label>
+								</div>
+								<span class="proc-count" id="proc-count"></span>
+							</div>
+							<dl class="session" id="session"></dl>
+							<div class="windows-wrap" id="windows-wrap" hidden>
+								<span class="mini-label">active windows</span>
+								<table class="windows-table">
+									<thead><tr><th>project</th><th>branch</th><th>model</th><th class="n">context</th><th class="n">tokens</th><th class="n">status</th></tr></thead>
+									<tbody id="windows"></tbody>
+								</table>
+							</div>
+						</div>
+					</section>
+
+					<footer class="colophon">
+						<span id="cf-config"></span>
+						<span id="cf-meta"></span>
+					</footer>
+				</div>
+			</section>
+
+			<!-- Page 2: Discord Rich Presence -->
+			<section class="page-view page-presence" id="page-presence" aria-label="Discord rich presence settings">
+				<div class="sheet">
+					<div class="presence-layout">
+						<div class="presence-form">
+							<section class="sec">
+								<div class="margin"><span class="mnum">01</span><span class="mnote">application</span></div>
+								<div class="content">
+									<fieldset class="group">
+										<legend class="group-label">connection</legend>
+										<label class="check"><input type="checkbox" data-key="enabled"> show while pi runs</label>
+										<div id="client-callout"></div>
+										<div class="field-row">
+											<label for="clientId">app id</label>
+											<input type="text" id="clientId" data-key="clientId" placeholder="123456789012345678" spellcheck="false" autocomplete="off">
+										</div>
+										<details class="help">
+											<summary>where do i get this?</summary>
+											<ol>
+												<li>Open the <a href="https://discord.com/developers/applications" target="_blank" rel="noopener">Discord developer portal</a> and create an application.</li>
+												<li>Name it <b>Pi Coding Harness</b>; Discord uses that as the top line.</li>
+												<li>Copy the Application ID into the field above.</li>
+												<li>Save, and keep the Discord desktop app running.</li>
+											</ol>
+										</details>
+									</fieldset>
+								</div>
+							</section>
+
+							<section class="sec">
+								<div class="margin"><span class="mnum">02</span><span class="mnote">lines</span></div>
+								<div class="content">
+									<fieldset class="group">
+										<legend class="group-label">activity copy</legend>
+										<label class="stack" for="details">details</label>
+										<textarea id="details" data-key="details" rows="2"></textarea>
+										<label class="stack" for="state">state</label>
+										<textarea id="state" data-key="state" rows="2"></textarea>
+										<div class="seg" role="radiogroup" aria-label="activity type">
+											<label><input type="radio" name="activityType" value="0"><span>playing</span></label>
+											<label><input type="radio" name="activityType" value="2"><span>listening</span></label>
+											<label><input type="radio" name="activityType" value="3"><span>watching</span></label>
+											<label><input type="radio" name="activityType" value="5"><span>competing</span></label>
+										</div>
+										<div class="inline-row">
+											<label class="check"><input type="checkbox" data-key="showElapsed"> elapsed timer</label>
+											<label class="num">refresh <input type="number" data-key="updateIntervalSec" min="15" max="3600" step="5"> s</label>
+										</div>
+									</fieldset>
+								</div>
+							</section>
+
+							<section class="sec">
+								<div class="margin"><span class="mnum">03</span><span class="mnote">media</span></div>
+								<div class="content">
+									<fieldset class="group">
+										<legend class="group-label">assets</legend>
+										<div class="grid2">
+											<label>large image<input type="text" id="largeImage" data-key="largeImage" spellcheck="false"></label>
+											<label>large text<input type="text" id="largeText" data-key="largeText"></label>
+											<label>small image<input type="text" id="smallImage" data-key="smallImage" spellcheck="false"></label>
+											<label>small text<input type="text" id="smallText" data-key="smallText"></label>
+										</div>
+										<p class="hint">An asset key from your app, or an https image URL.</p>
+									</fieldset>
+								</div>
+							</section>
+
+							<section class="sec">
+								<div class="margin"><span class="mnum">04</span><span class="mnote">buttons</span></div>
+								<div class="content">
+									<fieldset class="group">
+										<legend class="group-label">links</legend>
+										<div class="pair-fields">
+											<span>1</span>
+											<input type="text" id="btn1Label" maxlength="32" placeholder="label" aria-label="button 1 label">
+											<input type="text" id="btn1Url" placeholder="https://" spellcheck="false" aria-label="button 1 url">
+										</div>
+										<div class="pair-fields">
+											<span>2</span>
+											<input type="text" id="btn2Label" maxlength="32" placeholder="label" aria-label="button 2 label">
+											<input type="text" id="btn2Url" placeholder="https://" spellcheck="false" aria-label="button 2 url">
+										</div>
+										<p class="hint">https only. Discord shows buttons to other people, not to you.</p>
+									</fieldset>
+								</div>
+							</section>
+						</div>
+
+						<aside class="presence-rail">
+							<div class="rail-head">
+								<span class="mnum">preview</span>
+								<button type="button" class="tbtn" id="reconnect">reconnect</button>
+							</div>
+
+							<div class="preview-wrap">
+								<div class="preview" aria-label="Discord rich presence preview">
+									<div class="preview-top">
+										<div class="preview-icon" aria-hidden="true">φ</div>
+										<div class="preview-id">
+											<div class="preview-verb"><span id="preview-verb">playing</span></div>
+											<div class="preview-app">Pi Coding Harness</div>
+										</div>
+										<div class="preview-time" id="preview-time"></div>
+									</div>
+									<div class="preview-line" id="preview-details"></div>
+									<div class="preview-line" id="preview-state"></div>
+									<div class="preview-assets" id="preview-assets"></div>
+									<div class="preview-buttons" id="preview-buttons"></div>
+									<div class="preview-empty" id="preview-empty">no lines set</div>
+								</div>
+								<p class="presence-error" id="presence-error"></p>
+								<p class="hint">Discord shows your application's name above these two lines.</p>
+							</div>
+
+							<fieldset class="group vars-box">
+								<legend class="group-label">variables</legend>
+								<div class="chips" id="chips"></div>
+								<p class="hint">Click to insert at the cursor of the last field you edited. Unknown names render empty; <span class="mono">{{name|fallback}}</span> sets a fallback.</p>
+							</fieldset>
+						</aside>
+					</div>
+				</div>
+			</section>
+		</div>
+	</div>
+</div>
+
+<div class="savebar" id="savebar" data-visible="false" data-dirty="false" aria-hidden="true">
+	<div class="savebar-inner">
+		<span class="save-status" id="save-status" role="status" aria-live="polite"></span>
+		<button type="button" class="tbtn accent" id="save">save changes</button>
+	</div>
+</div>
+
+<div class="modal-backdrop" id="card-modal" hidden>
+	<div class="modal" role="dialog" aria-modal="true" aria-label="Shareable flex card">
+		<div class="modal-head">
+			<span class="modal-title">flex card · 1200×630 png</span>
+			<button type="button" class="tbtn" id="card-close">close</button>
+		</div>
+		<div class="modal-preview">
+			<canvas id="card-canvas" width="2400" height="1260"></canvas>
+		</div>
+		<div class="modal-foot">
+			<span class="modal-status" id="card-status"></span>
+			<button type="button" class="tbtn" id="card-copy">copy image</button>
+			<button type="button" class="tbtn accent" id="card-download">download png</button>
+		</div>
+	</div>
+</div>
+
+<script>
+/* __INLINE_JS__ */
+</script>
+</body>
+</html>

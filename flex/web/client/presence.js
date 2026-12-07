@@ -1,0 +1,88 @@
+const renderPresence = () => {
+		const presence = state?.presence || {};
+		const status = presence.status || "off";
+		$("presence-pill").className = `pill ${status}`;
+		$("presence-text").textContent = `presence ${status}`;
+		$("presence-pill").title = presence.error || "";
+		$("presence-error").textContent = presence.error || "";
+	};
+
+	const flash = (node) => {
+		node.classList.remove("flash");
+		void node.offsetWidth;
+		node.classList.add("flash");
+	};
+
+	const renderPreview = (source) => {
+		const presence = readForm();
+		const field = (template) => {
+			const value = substitute(template);
+			return value.length >= 2 ? value : "";
+		};
+		const details = field(presence.details);
+		const stateLine = field(presence.state);
+		$("preview-details").textContent = details || "\u00a0";
+		$("preview-state").textContent = stateLine || "\u00a0";
+		$("preview-verb").textContent = { 0: "playing", 2: "listening to", 3: "watching", 5: "competing in" }[presence.activityType] || "playing";
+		$("preview-time").textContent = presence.showElapsed ? elapsed() : "";
+
+		const assetsBox = $("preview-assets");
+		assetsBox.textContent = "";
+		const largeImg = substitute(presence.largeImage, 256);
+		const smallImg = substitute(presence.smallImage, 256);
+		if (largeImg) assetsBox.append(el("span", "preview-asset", `large: ${largeImg}`));
+		if (smallImg) assetsBox.append(el("span", "preview-asset", `small: ${smallImg}`));
+
+		const buttons = presence.buttons
+			.map((button) => ({ label: substitute(button.label, 32), url: substitute(button.url, 512) }))
+			.filter((button) => button.label && /^https?:\/\/\S+$/i.test(button.url))
+			.slice(0, 2);
+		const row = $("preview-buttons");
+		row.textContent = "";
+		for (const button of buttons) row.append(el("span", "", button.label));
+		row.style.display = buttons.length ? "flex" : "none";
+		$("preview-empty").style.display = buttons.length || details || stateLine ? "none" : "block";
+
+		const callout = $("client-callout");
+		callout.textContent = "";
+		if (presence.enabled && !presence.clientId.trim()) callout.append(el("p", "callout", "presence stays off until you add a Discord application id."));
+
+		if (source === "state") {
+			if (shown.details && shown.details !== details) flash($("preview-details"));
+			if (shown.state && shown.state !== stateLine) flash($("preview-state"));
+		}
+		shown = { details, state: stateLine };
+	};
+
+	const elapsed = () => {
+		const start = state?.presence?.startedAt || Date.now();
+		const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
+		const h = Math.floor(seconds / 3600);
+		const m = Math.floor((seconds % 3600) / 60);
+		return `${h}:${String(m).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+	};
+
+	const renderChips = () => {
+		const box = $("chips");
+		box.textContent = "";
+		const info = new Map((state?.varInfo || []).map((entry) => [entry.name, entry.description]));
+		const names = [...new Set([...(state?.varInfo || []).map((entry) => entry.name), ...Object.keys(state?.vars || {})])];
+		for (const name of names) {
+			const chip = el("button", "chip", `{{${name}}}`);
+			chip.type = "button";
+			chip.title = info.get(name) || `current value: ${state?.vars?.[name] ?? ""}`;
+			chip.addEventListener("click", () => insert(`{{${name}}}`));
+			box.append(chip);
+		}
+	};
+
+	const insert = (text) => {
+		const target = lastTarget && document.body.contains(lastTarget) ? lastTarget : $("details");
+		const start = target.selectionStart ?? target.value.length;
+		const end = target.selectionEnd ?? target.value.length;
+		target.value = target.value.slice(0, start) + text + target.value.slice(end);
+		target.focus();
+		target.selectionStart = target.selectionEnd = start + text.length;
+		edit();
+		renderPreview("input");
+	};

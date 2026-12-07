@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<title>System prompt · Pi</title>
+<style>
+/* __INLINE_CSS__ */
+</style>
+</head>
+<body>
+<main class="app" id="app" aria-busy="true">
+<fieldset class="workbench" id="controls" disabled>
+	<legend class="sr-only">System prompt</legend>
+	<header class="topbar">
+		<button type="button" class="icon-button" id="toggle-nav" aria-label="Toggle sections" aria-controls="navigator" aria-expanded="true"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M7 4v12"/></svg></button>
+		<h1>System prompt</h1>
+		<div class="profile-picker">
+			<label class="sr-only" for="profile">Profile</label>
+			<select id="profile" aria-label="Profile"></select>
+			<details class="menu" id="profile-menu">
+				<summary class="icon-button" aria-label="Profile actions" title="Profile actions">···</summary>
+				<div class="menu-items">
+					<button type="button" id="profile-new">New profile</button>
+					<button type="button" id="profile-rename">Rename</button>
+					<button type="button" id="profile-duplicate">Duplicate</button>
+					<button type="button" id="profile-delete" class="danger">Delete</button>
+					<hr>
+					<button type="button" id="profile-import">Import…</button>
+					<button type="button" id="profile-export">Export profile</button>
+					<button type="button" id="prompt-export">Export prompt</button>
+					<hr>
+					<button type="button" id="pi-default" title="Restore Pi's prompt and keep your profiles">Use Pi default</button>
+				</div>
+			</details>
+		</div>
+		<span class="spacer"></span>
+		<button type="button" id="save" class="primary" aria-keyshortcuts="Control+s Meta+s" title="Apply on the next run in all sessions · Ctrl/Cmd+S">Apply</button>
+	</header>
+
+	<div class="conflict-banner" id="conflict" role="alert" hidden>
+		<span>Saved settings changed. Your draft is intact.</span>
+		<button type="button" id="keep-draft">Keep my draft</button>
+		<button type="button" id="reload-remote">Reload saved</button>
+	</div>
+
+	<div class="workspace">
+		<aside class="navigator" id="navigator" aria-label="Prompt sections">
+			<div class="pane-heading"><h2>Sections</h2><button type="button" class="icon-button" id="add-block" aria-label="Add section" title="Add section">+</button></div>
+			<label class="sr-only" for="block-search">Find section</label><input type="search" id="block-search" placeholder="Find section" autocomplete="off">
+			<ol id="block-list" class="block-list" aria-label="Ordered prompt sections"></ol>
+			<p class="empty" id="no-blocks" hidden>No matching sections</p>
+		</aside>
+
+		<section class="composer" id="composer" aria-label="Prompt editor">
+			<div class="editor-toolbar">
+				<div class="block-heading" id="block-heading"><label class="sr-only" for="block-name">Section name</label><input type="text" id="block-name" autocomplete="off" placeholder="Section name"><span id="block-kind" class="block-state" hidden></span></div>
+				<div id="raw-heading" class="raw-heading" hidden>Full prompt</div>
+				<span class="spacer"></span>
+				<button type="button" class="icon-button" id="find-toggle" aria-label="Find and replace" aria-expanded="false" aria-controls="find-bar" title="Find and replace · Ctrl/Cmd+F"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg></button>
+				<button type="button" class="icon-button" id="editor-settings" aria-label="Editor options" aria-haspopup="dialog" aria-controls="editor-options" title="Editor options">···</button>
+			</div>
+			<div id="editor-panel" class="editor-panel">
+				<div class="find-bar" id="find-bar" hidden>
+					<label class="sr-only" for="find">Find text</label><input type="search" id="find" placeholder="Find" autocomplete="off">
+					<label class="check-label" title="Case sensitive"><input type="checkbox" id="find-case">Aa</label><span class="find-count" id="find-count">0</span><button type="button" id="find-prev" aria-label="Previous match">↑</button><button type="button" id="find-next" aria-label="Next match">↓</button><button type="button" id="find-close" aria-label="Close find and replace">×</button>
+					<label class="sr-only" for="replace">Replacement text</label><input type="text" id="replace" placeholder="Replace" autocomplete="off"><button type="button" id="replace-one">Replace</button><button type="button" id="replace-all">All</button>
+				</div>
+				<div class="editor-surface" id="editor-surface">
+					<div class="gutter" id="gutter" aria-hidden="true" hidden><pre id="line-numbers">1</pre></div>
+					<label class="sr-only" for="editor">Section content</label><textarea id="editor" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="soft"></textarea>
+					<div class="editor-empty" id="editor-empty" hidden><button type="button" id="empty-add">Add a section</button></div>
+				</div>
+			</div>
+		</section>
+
+		<aside class="inspector" id="inspector" aria-label="Full system prompt">
+			<div class="inspector-heading">
+				<div class="tabs inspector-tabs" role="tablist" aria-label="Preview views">
+					<button type="button" id="tab-preview" role="tab" aria-selected="true" aria-controls="panel-preview">Full prompt</button>
+					<button type="button" id="tab-changes" role="tab" aria-selected="false" aria-controls="panel-changes" tabindex="-1">Changes</button>
+					<button type="button" id="tab-sources" role="tab" aria-selected="false" aria-controls="panel-sources" tabindex="-1">Sources</button>
+					<button type="button" id="tab-versions" role="tab" aria-selected="false" aria-controls="panel-versions" tabindex="-1">History</button>
+				</div>
+			</div>
+			<div class="inspector-toolbar" id="prompt-toolbar">
+				<label class="sr-only" for="prompt-view">Full prompt view</label><select id="prompt-view"><option value="live">Live prompt</option><option value="sent" id="view-sent">Last sent</option></select><span id="prompt-state"></span>
+				<button type="button" id="copy-prompt">Copy</button>
+			</div>
+			<section class="inspector-panel" id="panel-preview" role="tabpanel" aria-labelledby="tab-preview"><div id="composition-warnings" class="composition-warnings" hidden></div><div class="preview-output" id="preview-output"></div></section>
+			<section class="inspector-panel" id="panel-changes" role="tabpanel" aria-labelledby="tab-changes" hidden><div class="inspector-toolbar"><label class="sr-only" for="diff-base">Compare draft to</label><select id="diff-base"><option value="pi">Pi default</option><option value="applied">Last applied</option></select><span id="diff-summary"></span></div><div class="diff-output" id="diff-output"></div></section>
+			<section class="inspector-panel" id="panel-sources" role="tabpanel" aria-labelledby="tab-sources" hidden><div class="snapshot-meta" id="snapshot-meta"></div><div id="source-list"></div></section>
+			<section class="inspector-panel" id="panel-versions" role="tabpanel" aria-labelledby="tab-versions" hidden><div id="version-list" class="version-list"></div></section>
+		</aside>
+	</div>
+
+	<footer class="feedback" id="feedback-bar" hidden><span id="status" role="status" aria-live="polite" aria-atomic="true"></span><button type="button" id="retry" class="quiet-button" hidden>Retry</button></footer>
+
+	<dialog id="editor-options" aria-labelledby="options-title">
+		<div class="dialog-heading"><h2 id="options-title">Editor options</h2><button type="button" class="icon-button" id="options-close" aria-label="Close editor options">×</button></div>
+		<p id="options-error" class="option-error" role="alert" hidden></p>
+		<div class="tabs mode-tabs" role="tablist" aria-label="Composition mode"><button type="button" id="mode-blocks" role="tab" aria-selected="true">Sections</button><button type="button" id="mode-raw" role="tab" aria-selected="false" tabindex="-1">Full text</button></div>
+		<div class="block-controls" id="block-controls">
+			<div class="state-buttons" role="group" aria-label="Section state"><button type="button" id="block-live">Restore Pi text</button><button type="button" id="block-edit">Edit copy</button><button type="button" id="block-off">Exclude</button></div>
+			<div class="section-actions"><button type="button" id="move-up">Move up</button><button type="button" id="move-down">Move down</button><button type="button" id="duplicate-block">Duplicate</button><button type="button" id="delete-block" class="danger">Delete</button></div>
+			<div class="block-origin" id="block-origin"></div>
+		</div>
+		<div class="option-list"><label class="check-label"><input type="checkbox" id="wrap" checked>Wrap text</label><label class="check-label" title="Show line numbers with unwrapped text"><input type="checkbox" id="show-lines">Line numbers</label><label class="check-label"><input type="checkbox" id="include-new">Include new Pi sections</label></div>
+		<details class="variables" id="variables"><summary>Variables</summary><div class="variable-body"><label class="check-label"><input type="checkbox" id="interpolate">Expand variables in custom text</label><div class="variable-chips" id="variable-chips" aria-label="Insert variable"></div><div id="custom-variables"></div><div class="variable-add"><label class="sr-only" for="variable-name">Variable name</label><input id="variable-name" placeholder="name" autocomplete="off"><label class="sr-only" for="variable-value">Variable value</label><input id="variable-value" placeholder="value" autocomplete="off"><button type="button" id="variable-add" aria-label="Add variable">+</button></div></div></details>
+		<details class="editor-details"><summary>Details</summary><div class="editor-status"><span id="cursor"></span><span id="selection-count"></span><span id="editor-size"></span></div><div class="prompt-metrics"><span id="token-total"></span><span id="context-label"></span><progress id="context-meter" max="100" value="0" aria-label="Estimated prompt share of context window"></progress><span id="composition-stats"></span><span id="contribution"></span></div></details>
+		<div class="history-actions"><button type="button" id="undo">Undo</button><button type="button" id="redo">Redo</button></div>
+	</dialog>
+</fieldset>
+<div class="load-gate" id="load-gate"><span id="load-status" role="status">Loading…</span><button type="button" id="load-retry" hidden>Retry</button></div>
+<dialog id="action-dialog"><form method="dialog" id="dialog-form"><h2 id="dialog-title"></h2><p id="dialog-message" hidden></p><label class="sr-only" for="dialog-name">Name</label><input id="dialog-name" autocomplete="off" required><div class="dialog-actions"><button type="button" id="dialog-cancel">Cancel</button><button type="submit" id="dialog-confirm" class="primary">Create</button></div></form></dialog>
+<input type="file" id="import-file" class="sr-only" accept=".json,.md,.txt,.markdown,application/json,text/plain,text/markdown" tabindex="-1">
+</main>
+<noscript>JavaScript is required to edit the system prompt.</noscript>
+<script>
+/* __INLINE_JS__ */
+</script>
+</body>
+</html>

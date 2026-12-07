@@ -1,0 +1,59 @@
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { SETTINGS, type SettingsItem } from "../settings.ts";
+
+export default function settings(pi: ExtensionAPI): void {
+  const entries = () => {
+    const items: SettingsItem[] = [];
+    pi.events.emit(SETTINGS, items);
+    return items;
+  };
+  const openMenu = async (ctx: ExtensionCommandContext, group?: string): Promise<void> => {
+    while (ctx.hasUI) {
+      const options = new Map<string, SettingsItem | string>();
+      for (const item of entries()) {
+        const section = item.id.split(".")[0]!;
+        if (group) {
+          if (section === group) options.set(item.label, item);
+        } else if (item.id.includes(".")) {
+          options.set(section, section);
+        } else {
+          options.set(item.label, item);
+        }
+      }
+      const choice = await ctx.ui.select(group ? `golden-ratio › ${group}` : "golden-ratio", [...options.keys()]);
+      const item = choice === undefined ? undefined : options.get(choice);
+      if (item === undefined) return;
+      if (typeof item === "string") await openMenu(ctx, item);
+      else {
+        await item.open(ctx);
+        if (!group) return;
+      }
+    }
+  };
+  const handler = async (args: string, ctx: ExtensionCommandContext) => {
+    const [id, ...rest] = args.trim().split(/\s+/);
+    try {
+      if (id) {
+        const item = entries().find((item) => item.id === id && item.run !== undefined);
+        if (item?.run) await item.run(rest.join(" "), ctx);
+        else ctx.ui.notify(`unknown golden-ratio action: ${id}`, "warning");
+      } else if (ctx.hasUI) {
+        await openMenu(ctx);
+      }
+    } catch (error) {
+      ctx.ui.notify(String(error), "error");
+    }
+  };
+  const getArgumentCompletions = (prefix: string) => {
+    const match = /^(\S+)\s+(.*)$/.exec(prefix);
+    const items = entries().filter((item) => item.run !== undefined);
+    if (match) {
+      return items.find((item) => item.id === match[1])?.getArgumentCompletions?.(match[2]!)
+        ?.map((item) => ({ ...item, value: `${match[1]} ${item.value}` })) ?? null;
+    }
+    const matches = items.filter((item) => item.id.startsWith(prefix)).map((item) => ({ value: item.id, label: item.id }));
+    return matches.length ? matches : null;
+  };
+  pi.registerCommand("golden-ratio", { description: "golden-ratio settings", handler, getArgumentCompletions });
+  pi.registerCommand("gr", { description: "golden-ratio settings", handler, getArgumentCompletions });
+}

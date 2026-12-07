@@ -1,0 +1,70 @@
+# flex
+
+usage statistics, share cards, and Discord rich presence. included in the golden-ratio bundle; install from the [bundle instructions](../README.md).
+
+## commands
+
+`/gr` → `flex` opens the action menu. `/golden-ratio` accepts the same arguments.
+
+| command | action |
+| --- | --- |
+| `/gr flex` | open the browser dashboard (`open`, `panel`, `web`) |
+| `/gr flex usage` | show usage totals in the terminal (`stats`) |
+| `/gr flex on` / `/gr flex off` | enable or disable Discord presence |
+| `/gr flex status` | show presence status and usage totals |
+| `/gr flex reconnect` | reconnect to Discord |
+| `/gr flex refresh` | rescan session files |
+
+outside tui/rpc mode, opening the dashboard uses a text summary. the dashboard binds to `127.0.0.1` on a random port, requires its URL token, and closes after 30 minutes without requests. it includes period totals, charts, model and project breakdowns, a downloadable share card, window selection, and the presence editor.
+
+## usage
+
+totals come from saved session usage, including compaction and standalone usage records. cost is the recorded `usage.cost.total`. copied fork history and replayed subagent usage are excluded from the ledger; live session totals include delegated usage.
+
+today is the local calendar day; 7-day and 30-day periods end today. scans include pi's `sessions/`, golden-ratio's `golden-ratio/subagents/`, the active session directory, and `flex.usage.extraSessionDirs`. overlapping paths are deduplicated. each session file counts as a session, including forks.
+
+## Discord presence
+
+create an application at <https://discord.com/developers/applications> and enter its application ID in the dashboard. the application's name supplies the first line. keep the Discord desktop app running.
+
+presence is enabled by default and connects once an application ID is configured. it uses local Discord IPC without dependencies. only the selected interactive window connects:
+
+- `latest`: the window where you last submitted input.
+- `longest`: the window with the most session tokens.
+
+print/JSON runs and delegated agents publish no window snapshots and open no Discord connections. selection is checked every five seconds; snapshots refresh every 15 seconds. presence updates follow the configured interval, with usage scans at most every two minutes. Discord sends are throttled and unchanged cards are skipped.
+
+## config
+
+settings live under `flex` in `~/.pi/agent/golden-ratio/config.json`. dashboard saves preserve other extensions' settings. `PI_CODING_AGENT_DIR` overrides the agent directory. runtime state remains under `<agent dir>/flex/`.
+
+```json
+{
+  "flex": {
+    "source": "latest",
+    "presence": {
+      "enabled": true,
+      "clientId": "",
+      "details": "All Time Usage: {{alltimeusage}}",
+      "state": "Using model: {{model}}",
+      "activityType": 0,
+      "showElapsed": true,
+      "largeImage": "",
+      "largeText": "",
+      "smallImage": "",
+      "smallText": "",
+      "buttons": [],
+      "updateIntervalSec": 20
+    },
+    "usage": { "extraSessionDirs": [] }
+  }
+}
+```
+
+activity types: `0` playing, `2` listening, `3` watching, `5` competing. details and state are capped at 128 rendered characters; empty or single-character lines are omitted. images accept application asset keys or URLs. buttons accept a label and http(s) URL, up to two; Discord shows buttons to other users. refresh intervals are clamped to 15–3600 seconds.
+
+fields accept `{{variable}}` or `{{variable|fallback}}`. unknown variables render as empty. the dashboard lists current values and inserts variables on click; see [variables.ts](variables.ts) for the supported names.
+
+## development
+
+run `npm run check` from `golden-ratio/`. checks use isolated directories and require neither Discord nor model access.

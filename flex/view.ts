@@ -1,0 +1,105 @@
+import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
+import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import type { FlexConfig } from "./config.ts";
+import { clockTime, compactTokens, formatCost } from "./format.ts";
+import type { PresenceState } from "./processes.ts";
+import type { UsageTotals } from "./totals.ts";
+import type { UsageStats } from "./usage.ts";
+
+const PRESENCE_LABEL: Record<PresenceState, string> = {
+	off: "presence off",
+	connecting: "presence connecting",
+	connected: "presence connected",
+	error: "presence error",
+};
+
+type TableRow = { label: string; totals: UsageTotals };
+
+const rows = (stats: UsageStats): TableRow[] => [
+	{ label: "today", totals: stats.today },
+	{ label: "7 days", totals: stats.week },
+	{ label: "30 days", totals: stats.month },
+	{ label: "all time", totals: stats.allTime },
+];
+
+const topModels = (stats: UsageStats, count = 6) =>
+	Object.entries(stats.models)
+		.sort((a, b) => b[1].total - a[1].total)
+		.slice(0, count);
+
+export function usageText(stats: UsageStats, config: FlexConfig, presence: PresenceState): string {
+	const lines = [
+		`flex · ${stats.sessions} sessions · updated ${clockTime(new Date(stats.updatedAt))}`,
+		...rows(stats).map(
+			(row) => `${row.label.padEnd(9)} ${compactTokens(row.totals.total).padStart(8)} ${formatCost(row.totals.cost)}`,
+		),
+	];
+	const models = topModels(stats, 5);
+	if (models.length) lines.push("", ...models.map(([name, model]) => `${name} ${compactTokens(model.total)} ${formatCost(model.cost)}`));
+	lines.push("", `${PRESENCE_LABEL[presence]} · ${config.presence.enabled ? `interval ${config.presence.updateIntervalSec}s` : "disabled"}`);
+	return lines.join("\n");
+}
+
+function usageLines(stats: UsageStats, config: FlexConfig, presence: PresenceState, theme: Theme): string[] {
+	const title = theme.fg("accent", theme.bold("flex"));
+	const meta = theme.fg("dim", `${stats.sessions} sessions · updated ${clockTime(new Date(stats.updatedAt))}`);
+	const header = `${theme.fg("muted", "period".padEnd(10))}${theme.fg("muted", "tokens".padStart(10))}${theme.fg("muted", "cost".padStart(10))}`;
+	const table = rows(stats).map((row) => {
+		const label = row.label.padEnd(10);
+		return (
+			(theme.fg("text", label) + theme.fg("accent", compactTokens(row.totals.total).padStart(10))) +
+			theme.fg("muted", formatCost(row.totals.cost).padStart(10))
+		);
+	});
+	const models = topModels(stats);
+	const modelLines = models.length
+		? [theme.fg("muted", "top models"), ...models.map(([name, model]) => {
+			const nameWidth = 34;
+			const clipped = name.length > nameWidth ? `${name.slice(0, nameWidth - 1)}…` : name.padEnd(nameWidth);
+			return theme.fg("text", clipped) + theme.fg("accent", compactTokens(model.total).padStart(8)) + theme.fg("muted", formatCost(model.cost).padStart(9));
+		})]
+		: [];
+	const presenceColor = presence === "connected" ? "success" : presence === "error" ? "error" : "warning";
+	const footer = [
+		theme.fg(presenceColor, PRESENCE_LABEL[presence]),
+		theme.fg("dim", config.presence.enabled ? `every ${config.presence.updateIntervalSec}s` : "disabled"),
+		theme.fg("dim", "/gr flex opens the panel"),
+	].join(theme.fg("dim", " · "));
+	return [
+		`${title} ${theme.fg("dim", "usage")}`,
+		meta,
+		"",
+		header,
+		...table,
+		...(modelLines.length ? ["", ...modelLines] : []),
+		"",
+		footer,
+		theme.fg("dim", "esc close"),
+	];
+}
+
+export async function showUsage(
+	ctx: ExtensionCommandContext,
+	stats: UsageStats,
+	config: FlexConfig,
+	presence: PresenceState,
+): Promise<void> {
+	if (ctx.mode !== "tui") {
+		ctx.ui.notify(usageText(stats, config, presence).replace(/\n+/g, " · "), "info");
+		return;
+	}
+	await ctx.ui.custom<undefined>(
+		(_tui, theme, _keybindings, done) => {
+			const close = () => done(undefined);
+			const lines = usageLines(stats, config, presence, theme);
+			return {
+				render: (width: number) => lines.map((line) => truncateToWidth(line, width)),
+				invalidate: () => {},
+				handleInput: (data: string) => {
+					if (matchesKey(data, "escape") || matchesKey(data, "return")) close();
+				},
+			};
+		},
+		{ overlay: true, overlayOptions: { width: 76 } },
+	);
+}
