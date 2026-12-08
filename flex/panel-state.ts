@@ -78,15 +78,14 @@ export interface PanelState {
 	};
 }
 
+const sortByTotal = <T extends { total: number }>(map: Record<string, T> | undefined): [string, T][] =>
+	Object.entries(map ?? {}).sort((a, b) => b[1].total - a[1].total);
+
 const sortModels = (map: Record<string, ModelUsage> | undefined): PanelModelRow[] =>
-	Object.entries(map ?? {})
-		.sort((a, b) => b[1].total - a[1].total)
-		.map(([model, usage]) => ({ model, ...usage }));
+	sortByTotal(map).map(([model, usage]) => ({ model, ...usage }));
 
 const sortProjects = (map: Record<string, ProjectUsage> | undefined): PanelProjectRow[] =>
-	Object.entries(map ?? {})
-		.sort((a, b) => b[1].total - a[1].total)
-		.map(([project, usage]) => ({ ...usage, project: usage.label || project }));
+	sortByTotal(map).map(([project, usage]) => ({ ...usage, project: usage.label || project }));
 
 export function buildPanelState(input: {
 	config: FlexConfig;

@@ -40,19 +40,19 @@ const validConfig = (value) => accepts(parseConfig, value);
 /** @param {unknown} value @returns {value is import('./model.ts').PromptDocument} */
 function validDocument(value) {
 	return isObject(value) && validConfig(value.config) && typeof value.revision === "string" && array(value.history) &&
-		value.history.every((entry) => isObject(entry) && [entry.id, entry.at, entry.name].every((part) => typeof part === "string"));
+		value.history.every((entry) => isObject(entry) && strings([entry.id, entry.at, entry.name]));
 }
 
 /** @param {unknown} value @returns {value is EditorState} */
 function validState(value) {
 	if (!isObject(value) || !validDocument(value) || !isObject(value.snapshot)) return false;
 	const native = value.snapshot;
-	return [native.defaultPrompt, native.cwd, native.model, native.provider, native.capturedAt].every((part) => typeof part === "string") &&
-		Number.isFinite(native.contextWindow) && isObject(native.variables) && Object.values(native.variables).every((part) => typeof part === "string") &&
-		array(native.sources) && native.sources.every((source) => isObject(source) && [source.id, source.name, source.text].every((part) => typeof part === "string") && (source.kind === "pi" || source.kind === "context" || source.kind === "extension") && strings(source.paths)) &&
-		strings(native.tools) && array(native.files) && native.files.every((file) => isObject(file) && typeof file.path === "string" && typeof file.content === "string") &&
-		array(native.skills) && native.skills.every((skill) => isObject(skill) && [skill.name, skill.description, skill.filePath].every((part) => typeof part === "string")) &&
-		(value.applied === null || (isObject(value.applied) && typeof value.applied.at === "string" && (value.applied.profile === null || typeof value.applied.profile === "string") && typeof value.applied.prompt === "string"));
+	return strings([native.defaultPrompt, native.cwd, native.model, native.provider, native.capturedAt]) &&
+		Number.isFinite(native.contextWindow) && isObject(native.variables) && strings(Object.values(native.variables)) &&
+		array(native.sources) && native.sources.every((source) => isObject(source) && strings([source.id, source.name, source.text]) && (source.kind === "pi" || source.kind === "context" || source.kind === "extension") && strings(source.paths)) &&
+		strings(native.tools) && array(native.files) && native.files.every((file) => isObject(file) && strings([file.path, file.content])) &&
+		array(native.skills) && native.skills.every((skill) => isObject(skill) && strings([skill.name, skill.description, skill.filePath])) &&
+		(value.applied === null || (isObject(value.applied) && strings([value.applied.at, value.applied.prompt]) && (value.applied.profile === null || typeof value.applied.profile === "string")));
 }
 
 /** @param {string} text @param {string} query @param {boolean} sensitive */

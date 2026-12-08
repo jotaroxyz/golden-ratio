@@ -20,4 +20,4 @@ Run `/reload` afterward.
 
 ## local development
 
-On Windows, run `install.bat` from this repository. It copies the bundle to pi's extension directory and leaves user settings untouched.
+On Windows, run `install.bat` from this repository. It removes the GitHub registration and registers this checkout as a local pi package, so pi loads the files you are editing. Run it again after changing the package source. User settings stay untouched.

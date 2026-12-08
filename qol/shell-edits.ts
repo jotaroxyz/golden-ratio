@@ -181,11 +181,11 @@ function shellSummary(words: string[], body?: string): ShellEditSummary | undefi
   const python = /^python(?:\d+(?:\.\d+)*)?$/.test(executable);
   const node = executable === "node";
   let script: ShellEditSummary | undefined;
+  const marker = words[words.findIndex((word) => word === "<<" || word === "<<-") + 1] ?? "";
   if (python || node) {
     const flag = words.findIndex((word) => python ? word === "-c" : word === "-e" || word === "--eval");
     const raw = flag < 0 ? undefined : words[flag + 1];
     const source = body ?? shellLiteral(raw);
-    const marker = words[words.findIndex((word) => word === "<<" || word === "<<-") + 1] ?? "";
     const dynamic = source === undefined || (body !== undefined && !/^['"]/.test(marker) && /[$`\\]/.test(body));
     const candidate = source ?? (raw?.startsWith('"') ? raw.slice(1, -1) : undefined);
     if (candidate !== undefined) {
@@ -231,7 +231,6 @@ function shellSummary(words: string[], body?: string): ShellEditSummary | undefi
   const args = words.slice(1, redirect).filter((word, index, all) => word !== "<<" && word !== "<<-" && all[index - 1] !== "<<" && all[index - 1] !== "<<-");
   let content: string | undefined;
   if (executable === "cat" && body !== undefined) {
-    const marker = words[words.findIndex((word) => word === "<<" || word === "<<-") + 1] ?? "";
     if (/^['"]/.test(marker) || !/[$`\\]/.test(body)) content = body;
   } else if (executable === "echo" || executable === "printf") {
     const literals = args.map(shellLiteral);

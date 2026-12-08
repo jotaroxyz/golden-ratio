@@ -12,13 +12,8 @@ export default function settings(pi: ExtensionAPI): void {
       const options = new Map<string, SettingsItem | string>();
       for (const item of entries()) {
         const section = item.id.split(".")[0]!;
-        if (group) {
-          if (section === group) options.set(item.label, item);
-        } else if (item.id.includes(".")) {
-          options.set(section, section);
-        } else {
-          options.set(item.label, item);
-        }
+        if (!group && item.id.includes(".")) options.set(section, section);
+        else if (!group || section === group) options.set(item.label, item);
       }
       const choice = await ctx.ui.select(group ? `golden-ratio › ${group}` : "golden-ratio", [...options.keys()]);
       const item = choice === undefined ? undefined : options.get(choice);
