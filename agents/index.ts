@@ -24,13 +24,15 @@ const TaskSchema = Type.Object({
 const Parameters = Type.Object({ tasks: Type.Array(TaskSchema, { minItems: 1 }) });
 
 interface PersonaState { name?: string; previousTools?: string[]; }
+type PersonaSelection =
+  | { kind: "none" }
+  | { kind: "active"; persona: Persona; previousTools: string[] }
+  | { kind: "unavailable"; name: string; previousTools: string[] };
 
 export default function agents(pi: ExtensionAPI): void {
   let context: ExtensionContext;
   let personas: Persona[] = [];
-  let selected: Persona | undefined;
-  let selectedName: string | undefined;
-  let previousTools: string[] | undefined;
+  let selection: PersonaSelection = { kind: "none" };
   let config: { directory?: string; persona?: string } = {};
   const subagents = new Subagents(pi, () => context);
 
@@ -42,46 +44,62 @@ export default function agents(pi: ExtensionAPI): void {
     return isAbsolute(value) ? value : resolve(getAgentDir(), value);
   };
 
+  function selectionState(): PersonaState {
+    if (selection.kind === "none") return {};
+    return {
+      name: selection.kind === "active" ? selection.persona.name : selection.name,
+      previousTools: selection.previousTools,
+    };
+  }
+
+  function reconcileSelection(state: PersonaState, ctx: ExtensionContext): void {
+    const { name } = state;
+    const persona = name ? mainPersonas(personas).find((candidate) => candidate.name === name) : undefined;
+    const previousTools = state.previousTools ?? (selection.kind === "none" ? pi.getActiveTools() : selection.previousTools);
+    if (!name) {
+      if (state.previousTools || selection.kind !== "none") pi.setActiveTools(previousTools);
+      selection = { kind: "none" };
+    } else if (persona) {
+      selection = { kind: "active", persona, previousTools };
+      pi.setActiveTools(persona.tools ?? previousTools);
+    } else {
+      const alreadyUnavailable = selection.kind === "unavailable" && selection.name === name;
+      selection = { kind: "unavailable", name, previousTools };
+      pi.setActiveTools([]);
+      if (!alreadyUnavailable) ctx.ui.notify(`main persona is unavailable: ${name}`, "error");
+    }
+    ctx.ui.setStatus(PERSONA_STATE, name);
+  }
+
   async function discover(ctx: ExtensionContext): Promise<void> {
     const loaded = await loadPersonas(directory());
     personas = loaded.personas;
+    reconcileSelection(selectionState(), ctx);
     for (const error of loaded.errors) ctx.ui.notify(error, "error");
   }
 
-  function apply(name: string | undefined, ctx: ExtensionContext, persist: boolean): void {
-    const persona = mainPersonas(personas).find((candidate) => candidate.name === name);
-    if (name && !persona) throw new Error(`unknown main persona: ${name}`);
-    if (!selectedName && name) previousTools = pi.getActiveTools();
-    selectedName = name;
-    selected = persona;
-    if (persona?.tools) pi.setActiveTools(persona.tools);
-    else if (previousTools) pi.setActiveTools(previousTools);
-    if (!name) previousTools = undefined;
-    if (persist) pi.appendEntry(PERSONA_STATE, { name, previousTools } satisfies PersonaState);
-    ctx.ui.setStatus(PERSONA_STATE, name);
+  function apply(name: string | undefined, ctx: ExtensionContext): void {
+    if (name && !mainPersonas(personas).some((persona) => persona.name === name)) throw new Error(`unknown main persona: ${name}`);
+    reconcileSelection({ name }, ctx);
+    pi.appendEntry(PERSONA_STATE, selectionState());
   }
 
   function restore(ctx: ExtensionContext): void {
     const entry = ctx.sessionManager.getBranch().findLast((item) => item.type === "custom" && item.customType === PERSONA_STATE);
     const state = entry?.type === "custom" ? entry.data as PersonaState : undefined;
-    const priorTools = previousTools;
-    previousTools = state?.previousTools;
-    selectedName = state?.name ?? (state ? undefined : config.persona);
-    selected = mainPersonas(personas).find((persona) => persona.name === selectedName);
-    if (selectedName && !previousTools) previousTools = pi.getActiveTools();
-    const tools = selected?.tools ?? previousTools ?? priorTools;
-    if (selectedName && !selected) {
-      ctx.ui.notify(`main persona is unavailable: ${selectedName}`, "error");
-      pi.setActiveTools([]);
-    } else if (tools) pi.setActiveTools(tools);
-    ctx.ui.setStatus(PERSONA_STATE, selectedName);
+    reconcileSelection(state ?? { name: config.persona }, ctx);
+  }
+
+  function currentPersona(): Persona | undefined {
+    if (selection.kind === "unavailable") throw new Error(`main persona is unavailable: ${selection.name}`);
+    return selection.kind === "active" ? selection.persona : undefined;
   }
 
   async function choose(ctx: ExtensionCommandContext): Promise<void> {
     await discover(ctx);
     if (!ctx.hasUI) return;
-    const choice = await pickPersona(ctx, mainPersonas(personas), selectedName);
-    if (choice !== undefined) apply(choice || undefined, ctx, true);
+    const choice = await pickPersona(ctx, mainPersonas(personas), selectionState().name);
+    if (choice !== undefined) apply(choice || undefined, ctx);
   }
 
   pi.registerCommand("persona", {
@@ -94,7 +112,7 @@ export default function agents(pi: ExtensionAPI): void {
       try {
         if (args.trim()) {
           await discover(ctx);
-          apply(args.trim() === "none" ? undefined : args.trim(), ctx, true);
+          apply(args.trim() === "none" ? undefined : args.trim(), ctx);
         } else await choose(ctx);
       } catch (error) { ctx.ui.notify(String(error), "error"); }
     },
@@ -136,10 +154,7 @@ export default function agents(pi: ExtensionAPI): void {
     async execute(_id, params, signal, onUpdate, ctx) {
       context = ctx;
       await discover(ctx);
-      if (selectedName) {
-        selected = mainPersonas(personas).find((persona) => persona.name === selectedName);
-        if (!selected) throw new Error(`main persona is unavailable: ${selectedName}`);
-      }
+      currentPersona();
       const ids = params.tasks.map((task) => task.id);
       if (new Set(ids).size !== ids.length) throw new Error("each parallel task needs a different id");
       const results = new Map<string, ChildResult>();
@@ -196,7 +211,7 @@ export default function agents(pi: ExtensionAPI): void {
   });
 
   function applyPromptInputs(options: PromptInputs): void {
-    if (selectedName && !selected) throw new Error(`main persona is unavailable: ${selectedName}`);
+    const selected = currentPersona();
     if (selected) {
       options.sections["golden_ratio_persona"] = [selected.prompt, capabilityPrompt(selected)].filter(Boolean).join("\n\n");
       if (selected.tools) options.selectedTools = [...selected.tools];
@@ -214,7 +229,9 @@ export default function agents(pi: ExtensionAPI): void {
   });
 
   pi.on("tool_call", (event) => {
-    const reason = selectedName && !selected ? `main persona is unavailable: ${selectedName}` : selected && checkTool(selected, event.toolName, event.input);
+    const reason = selection.kind === "unavailable"
+      ? `main persona is unavailable: ${selection.name}`
+      : selection.kind === "active" ? checkTool(selection.persona, event.toolName, event.input) : undefined;
     if (reason) return { block: true, reason };
   });
 

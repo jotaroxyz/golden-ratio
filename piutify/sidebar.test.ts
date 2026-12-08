@@ -11,8 +11,8 @@ import { PiutifySidebar, sectionLine, sidebarContext, sidebarCost, viewSidebarSe
 
 initTheme("dark");
 const plain = (component: Component, width = 32) => component.render(width).map(stripTerminalSequences);
-const mouse = (x: number, y: number, type: TuiMouseEvent["type"] = "click"): TuiMouseEvent => ({
-  type, button: "left", x, y, screenX: x, screenY: y, width: 32, height: 24, shift: false, alt: false, ctrl: false,
+const mouse = (x: number, y: number, type: TuiMouseEvent["type"] = "click", width = 32): TuiMouseEvent => ({
+  type, button: "left", x, y, screenX: x, screenY: y, width, height: 24, shift: false, alt: false, ctrl: false,
 });
 
 function fixture(height = 24) {
@@ -29,7 +29,10 @@ function fixture(height = 24) {
     projects: Array.from({ length: 6 }, (_, index) => ({ cwd: `/work/project-${index}`, updatedAt: index, sessions: index === 0 ? sessions : [] })),
   };
   sidebar.update(data);
-  return { sidebar, data, actions, get unfocused() { return unfocused; }, get renders() { return renders; } };
+  return {
+    sidebar, data, actions, resize(value: number) { height = value; },
+    get unfocused() { return unfocused; }, get renders() { return renders; },
+  };
 }
 
 test("sidebar uses borderless groups, muted labels, solid rules and colored status marks", () => {
@@ -113,6 +116,61 @@ test("mouse and keyboard retain model, thinking and session targets; the bottom 
   assert.deepEqual(keyboard.actions.map((action) => action.type), ["model", "thinking"]);
   keyboard.sidebar.handleInput("\x1b");
   assert.ok(keyboard.unfocused);
+});
+
+test("input resolves current actions by identity before render and falls back when selection is removed", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture();
+  t.after(() => f.sidebar.update(undefined));
+  f.sidebar.focused = true;
+  f.sidebar.render(32);
+  f.sidebar.handleInput("\x1b[B");
+  f.sidebar.handleInput("\x1b[B");
+  const selected = { ...f.data.projects[0]!, updatedAt: 1000 };
+  const projects = [...f.data.projects].reverse().map((project) => project.cwd === selected.cwd ? selected : project);
+  f.sidebar.update({ ...f.data, projects });
+  f.sidebar.handleInput("\r");
+  assert.deepEqual(f.actions, [{ type: "project", project: selected }]);
+
+  f.actions.length = 0;
+  const remaining = projects.filter((project) => project.cwd !== selected.cwd);
+  f.sidebar.update({ ...f.data, projects: remaining });
+  f.sidebar.handleInput("\r");
+  assert.deepEqual(f.actions, [{ type: "model" }]);
+  f.sidebar.handleMouse(mouse(2, 7));
+  t.mock.timers.tick(549);
+  assert.equal(f.actions.length, 1, "updated project clicks still wait for the double-click window");
+  t.mock.timers.tick(1);
+  assert.deepEqual(f.actions, [{ type: "model" }, { type: "project", project: remaining[0] }]);
+
+  f.sidebar.handleMouse(mouse(2, 7));
+  f.sidebar.update({ ...f.data, projects: remaining.slice(1) });
+  t.mock.timers.tick(550);
+  assert.equal(f.actions.length, 2, "removing a project cancels its pending preview");
+});
+
+test("mouse hit-testing rebuilds geometry for a resized event before render", () => {
+  const f = fixture();
+  f.sidebar.render(32);
+  assert.equal(f.sidebar.handleMouse(mouse(16, 3, "click", 20))?.handled, true);
+  assert.deepEqual(f.actions, [{ type: "thinking" }]);
+});
+
+test("keyboard paging and visible navigation use current height before render", () => {
+  const f = fixture();
+  f.sidebar.render(32);
+  f.resize(12);
+  f.sidebar.handleInput("\x1b[6~");
+  for (let step = 0; step < 10; step++) f.sidebar.handleInput("\x1b[B");
+  f.sidebar.handleInput("\r");
+  assert.deepEqual(f.actions, [{ type: "project", project: f.data.projects[4] }]);
+
+  f.resize(4);
+  f.sidebar.handleInput("\r");
+  assert.equal(f.actions.length, 1, "hidden actions cannot be activated");
+  f.resize(8);
+  f.sidebar.handleInput("\r");
+  assert.deepEqual(f.actions.at(-1), { type: "model" });
 });
 
 test("project clicks preview once; double-clicks open a terminal without opening a preview", (t) => {

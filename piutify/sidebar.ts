@@ -62,7 +62,26 @@ export type SidebarAction = { type: "model" | "thinking" }
   | { type: "session"; session: SidebarSession };
 type RowColor = "muted" | "dim" | "success" | "warning" | "error";
 interface Row { text: string; bold?: boolean; action?: SidebarAction; color?: RowColor; prefix?: { text: string; color: RowColor } }
-interface Target { row: number; start: number; end: number; action: SidebarAction }
+interface Target { key: string; row: number; start: number; end: number; action: SidebarAction }
+interface SidebarLayout {
+  width: number;
+  height: number;
+  theme: Theme;
+  projectHeight: number;
+  maxScroll: number;
+  targets: readonly Target[];
+  lines: readonly string[];
+}
+
+function actionKey(action: SidebarAction): string {
+  switch (action.type) {
+    case "model": return "model";
+    case "thinking": return "thinking";
+    case "project": return `project:${action.project.cwd}`;
+    case "session": return `session:${action.session.id}`;
+    case "terminal": return `terminal:${action.cwd}`;
+  }
+}
 
 export class PiutifySidebar implements Component {
   private hasFocus = false;
@@ -70,11 +89,10 @@ export class PiutifySidebar implements Component {
   set focused(value: boolean) { this.hasFocus = value; this.invalidate(); }
   readonly capturesViewportInput = true;
   private data?: SidebarData;
-  private cache?: { width: number; height: number; theme: Theme; lines: readonly string[] };
-  private targets: Target[] = [];
-  private selected = 0;
+  private layout?: SidebarLayout;
+  private lastWidth = 0;
+  private selectedKey?: string;
   private scroll = 0;
-  private projectHeight = 1;
   private frame = 0;
   private projectClick?: NodeJS.Timeout;
 
@@ -85,11 +103,15 @@ export class PiutifySidebar implements Component {
 
   update(data: SidebarData | undefined): void {
     if (data?.working !== this.data?.working) this.frame = 0;
-    if (!data) { this.cancelProjectClick(); this.targets = []; }
+    if (!data) {
+      this.cancelProjectClick();
+      this.selectedKey = undefined;
+      this.scroll = 0;
+    }
     this.data = data;
     this.invalidate();
   }
-  invalidate(): void { this.cache = undefined; }
+  invalidate(): void { this.layout = undefined; }
 
   animate(): void {
     if (!this.data?.working) return;
@@ -103,60 +125,17 @@ export class PiutifySidebar implements Component {
     this.projectClick = undefined;
   }
 
-  handleInput(data: string): void {
-    this.cancelProjectClick();
-    if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) { this.unfocus(); return; }
-    if (matchesKey(data, "shift+enter")) {
-      const action = this.targets[this.selected]?.action;
-      if (action?.type === "project") this.act({ type: "terminal", cwd: action.project.cwd });
-    } else if (matchesKey(data, "enter")) {
-      const target = this.targets[this.selected];
-      if (target) this.act(target.action);
-    } else if (matchesKey(data, "up") || matchesKey(data, "shift+tab")) this.selected--;
-    else if (matchesKey(data, "down") || matchesKey(data, "tab")) this.selected++;
-    else if (matchesKey(data, "pageUp")) this.scroll = Math.max(0, this.scroll - this.projectHeight);
-    else if (matchesKey(data, "pageDown")) this.scroll += this.projectHeight;
-    this.selected = Math.max(0, Math.min(this.targets.length - 1, this.selected));
-    this.invalidate();
-    this.requestRender();
-  }
-
-  handleMouse(event: TuiMouseEvent) {
-    if (event.type === "wheel") {
-      this.cancelProjectClick();
-      this.scroll = Math.max(0, this.scroll + (event.wheelDelta ?? 0));
-      this.invalidate();
-      return { handled: true };
-    }
-    if ((event.type !== "click" && event.type !== "press") || event.button !== "left") return undefined;
-    const index = this.targets.findIndex((target) => target.row === event.y && event.x >= target.start && event.x < target.end);
-    const target = this.targets[index];
-    if (!target) return undefined;
-    this.cancelProjectClick();
-    if (event.type === "press") return { handled: true };
-    this.selected = index;
-    this.invalidate();
-    const action = target.action;
-    if (action.type === "project") {
-      if (event.clickCount === 2) this.act({ type: "terminal", cwd: action.project.cwd });
-      else if ((event.clickCount ?? 1) === 1) {
-        // let pi's double-click window finish before opening a preview.
-        this.projectClick = setTimeout(() => {
-          this.projectClick = undefined;
-          this.act(action);
-        }, PROJECT_CLICK_DELAY);
-        this.projectClick.unref();
-      }
-    } else this.act(action);
-    return { handled: true };
-  }
-
-  render(width: number): readonly string[] {
-    if (!this.data || width <= 0) return [];
-    const theme = this.theme();
-    const height = Math.max(1, this.height());
-    if (this.cache?.width === width && this.cache.height === height && this.cache.theme === theme) return this.cache.lines;
+  private currentLayout(width: number): SidebarLayout | undefined {
+    this.lastWidth = width;
     const data = this.data;
+    if (!data || width <= 0) return undefined;
+    const height = Math.max(1, this.height());
+    const theme = this.theme();
+    if (this.layout?.width === width && this.layout.height === height && this.layout.theme === theme) return this.layout;
+    return this.layout = this.buildLayout(width, height, theme, data);
+  }
+
+  private buildLayout(width: number, height: number, theme: Theme, data: SidebarData): SidebarLayout {
     const inner = Math.max(0, width - 1);
     const path = truncateToWidth(directoryLabel(clean(data.cwd)), inner, "…");
     const turns = truncateToWidth(`${data.turns} ${data.turns === 1 ? "turn" : "turns"}`, inner, "…");
@@ -188,9 +167,10 @@ export class PiutifySidebar implements Component {
         });
       }
     }
-    this.projectHeight = Math.max(1, height - rows.length - 1);
-    this.scroll = Math.min(this.scroll, Math.max(0, projects.length - this.projectHeight));
-    rows.push(...projects.slice(this.scroll, this.scroll + this.projectHeight));
+    const projectHeight = Math.max(1, height - rows.length - 1);
+    const maxScroll = Math.max(0, projects.length - projectHeight);
+    this.scroll = Math.min(this.scroll, maxScroll);
+    rows.push(...projects.slice(this.scroll, this.scroll + projectHeight));
     rows.length = Math.min(rows.length, height - 1);
     while (rows.length < height - 1) rows.push({ text: "" });
     const markerWidth = Math.min(3, inner);
@@ -198,12 +178,23 @@ export class PiutifySidebar implements Component {
     const phase = this.frame % Math.max(1, 2 * travel);
     const offset = Math.min(phase, 2 * travel - phase);
     rows.push({ text: data.working ? " ".repeat(offset) + "=".repeat(markerWidth) : "", color: "dim" });
-    this.targets = [];
+
+    const visibleRows = rows.slice(0, height);
+    const targets: Target[] = [];
+    const thinking = truncateToWidth(clean(data.thinking), inner, "…");
     const addTarget = (row: number, start: number, end: number, action: SidebarAction) => {
-      this.targets.push({ row, start: start + 1, end: end + 1, action });
-      return this.focused && this.targets.length - 1 === this.selected;
+      targets.push({ key: actionKey(action), row, start: start + 1, end: end + 1, action });
     };
-    const lines = rows.slice(0, height).map((row, index) => {
+    for (const [index, row] of visibleRows.entries()) {
+      if (row.action?.type === "model") {
+        const split = inner - visibleWidth(thinking);
+        addTarget(index, 0, split, { type: "model" });
+        addTarget(index, split, inner, { type: "thinking" });
+      } else if (row.action) addTarget(index, 0, inner, row.action);
+    }
+    if (!targets.some((target) => target.key === this.selectedKey)) this.selectedKey = targets[0]?.key;
+
+    const lines = visibleRows.map((row) => {
       const prefix = row.prefix ? truncateToWidth(row.prefix.text, inner, "") : "";
       const marker = row.prefix ? theme.fg(row.prefix.color, prefix) : "";
       let text = truncateToWidth(clean(row.text), Math.max(0, inner - visibleWidth(prefix)), "…");
@@ -211,18 +202,77 @@ export class PiutifySidebar implements Component {
       if (row.color) text = theme.fg(row.color, text);
       text = marker + text;
       if (row.action?.type === "model") {
-        const thinking = truncateToWidth(clean(data.thinking), inner, "…");
         const remaining = Math.max(0, inner - visibleWidth(prefix) - visibleWidth(thinking) - 2);
         const model = marker + truncateToWidth(clean(data.model), remaining, "…");
         const gap = Math.max(0, inner - visibleWidth(model) - visibleWidth(thinking));
-        const split = inner - visibleWidth(thinking);
-        text = (addTarget(index, 0, split, { type: "model" }) ? theme.bg("selectedBg", model) : model) + " ".repeat(gap);
-        text += addTarget(index, split, inner, { type: "thinking" }) ? theme.bg("selectedBg", thinking) : theme.fg("dim", thinking);
-      } else if (row.action && addTarget(index, 0, inner, row.action)) text = theme.bg("selectedBg", text);
+        text = (this.focused && this.selectedKey === "model" ? theme.bg("selectedBg", model) : model) + " ".repeat(gap);
+        text += this.focused && this.selectedKey === "thinking" ? theme.bg("selectedBg", thinking) : theme.fg("dim", thinking);
+      } else if (row.action && this.focused && actionKey(row.action) === this.selectedKey) text = theme.bg("selectedBg", text);
       return truncateToWidth(" " + text, width, "");
     });
-    this.cache = { width, height, theme, lines };
-    return lines;
+    return { width, height, theme, projectHeight, maxScroll, targets, lines };
+  }
+
+  handleInput(data: string): void {
+    this.cancelProjectClick();
+    if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) { this.unfocus(); return; }
+    const layout = this.currentLayout(this.lastWidth);
+    if (!layout) return;
+    const action = layout.targets.find((target) => target.key === this.selectedKey)?.action;
+    if (matchesKey(data, "shift+enter")) {
+      if (action?.type === "project") this.act({ type: "terminal", cwd: action.project.cwd });
+    } else if (matchesKey(data, "enter")) {
+      if (action) this.act(action);
+    } else if (matchesKey(data, "up") || matchesKey(data, "shift+tab")) {
+      const index = layout.targets.findIndex((target) => target.key === this.selectedKey);
+      this.selectedKey = layout.targets[Math.max(0, index - 1)]?.key;
+    } else if (matchesKey(data, "down") || matchesKey(data, "tab")) {
+      const index = layout.targets.findIndex((target) => target.key === this.selectedKey);
+      this.selectedKey = layout.targets[Math.min(layout.targets.length - 1, index + 1)]?.key;
+    } else if (matchesKey(data, "pageUp")) {
+      this.scroll = Math.max(0, this.scroll - layout.projectHeight);
+    } else if (matchesKey(data, "pageDown")) {
+      this.scroll = Math.min(layout.maxScroll, this.scroll + layout.projectHeight);
+    }
+    this.invalidate();
+    this.requestRender();
+  }
+
+  handleMouse(event: TuiMouseEvent) {
+    const layout = this.currentLayout(event.width);
+    if (!layout) return undefined;
+    if (event.type === "wheel") {
+      this.cancelProjectClick();
+      this.scroll = Math.min(layout.maxScroll, Math.max(0, this.scroll + (event.wheelDelta ?? 0)));
+      this.invalidate();
+      return { handled: true };
+    }
+    if ((event.type !== "click" && event.type !== "press") || event.button !== "left") return undefined;
+    const target = layout.targets.find((candidate) => candidate.row === event.y && event.x >= candidate.start && event.x < candidate.end);
+    if (!target) return undefined;
+    this.cancelProjectClick();
+    if (event.type === "press") return { handled: true };
+    this.selectedKey = target.key;
+    this.invalidate();
+    const action = target.action;
+    if (action.type === "project") {
+      if (event.clickCount === 2) this.act({ type: "terminal", cwd: action.project.cwd });
+      else if ((event.clickCount ?? 1) === 1) {
+        // let pi's double-click window finish before opening a preview.
+        const { cwd } = action.project;
+        this.projectClick = setTimeout(() => {
+          this.projectClick = undefined;
+          const project = this.data?.projects.find((project) => project.cwd === cwd);
+          if (project) this.act({ type: "project", project });
+        }, PROJECT_CLICK_DELAY);
+        this.projectClick.unref();
+      }
+    } else this.act(action);
+    return { handled: true };
+  }
+
+  render(width: number): readonly string[] {
+    return this.currentLayout(width)?.lines ?? [];
   }
 }
 

@@ -189,7 +189,7 @@ function browser(width = 1400) {
 	return {
 		element, document, window, requests, intervals, downloads, clipboard, probe,
 		async reply(body: unknown, status = 200, index = 0) { const next = pending.splice(index, 1)[0]; assert.ok(next, "expected pending request"); next.resolve({ ok: status >= 200 && status < 300, status, json: async () => body }); await flush(); },
-		async fail() { const next = pending.shift(); assert.ok(next); next.reject(new Error(`network at ${origin}/api/config?token=${token}`)); await flush(); },
+		async fail(index = 0) { const next = pending.splice(index, 1)[0]; assert.ok(next); next.reject(new Error(`network at ${origin}/api/config?token=${token}`)); await flush(); },
 		type(id: string, value: string) { const input = element(id); input.focus(); input.value = value; input.setSelectionRange(value.length, value.length); input.emit("input"); },
 		toggle(id: string, checked: boolean) { element(id).checked = checked; element(id).emit("change"); },
 		choose(id: string, value: string) { element(id).value = value; element(id).emit("change"); },
@@ -441,6 +441,60 @@ test("HTTP 409 retains the draft and explicit reload is the only discard; stale 
 	assert.equal(ui.guarded(), false);
 });
 
+test("a stale refresh failure cannot replace a successful save", async () => {
+	const ui = browser(); await ui.reply(state());
+	ui.tick();
+	ui.type("editor", "saved draft"); ui.element("save").click();
+	const written = plain(ui.post().config);
+	await ui.reply({ config: written, revision: "r2", history: [] }, 200, 1);
+	assert.equal(ui.probe.revision, "r2");
+	await ui.fail(0);
+	assert.equal(ui.probe.revision, "r2");
+	assert.equal(ui.element("editor").value, "saved draft");
+	assert.doesNotMatch(ui.element("status").textContent, /Refresh failed/);
+});
+
+test("pending variable edits invalidate an in-flight reload without being discarded", async () => {
+	const ui = browser(); await ui.reply(state());
+	ui.element("reload-remote").click();
+	ui.type("variable-name", "pending"); ui.type("variable-value", "draft value");
+	await ui.reply(state());
+	assert.equal(ui.element("variable-name").value, "pending");
+	assert.equal(ui.element("variable-value").value, "draft value");
+	assert.match(ui.element("status").textContent, /Reload failed.*draft changed/);
+});
+test("a newer reload owns overlapping reads and cannot be replaced by recovery", async () => {
+	const ui = browser(); await ui.reply(state());
+	ui.element("tab-versions").click(); ui.element("version-list").querySelector("button")!.click(); ui.confirm();
+	const recovered = state().config; recovered.profiles[0]!.blocks[0]!.text = "stale recovery";
+	ui.element("reload-remote").click();
+	await ui.reply({ config: recovered }, 200, 0);
+	assert.notEqual(ui.element("editor").value, "stale recovery");
+	await ui.reply(state(), 200, 0);
+	assert.equal(ui.element("editor").value, state().snapshot.sources[0]!.text);
+	assert.equal(ui.probe.revision, "r1");
+});
+
+test("a save supersedes in-flight reload and recovery without losing the saved draft", async () => {
+	const ui = browser(); await ui.reply(state());
+	ui.element("reload-remote").click();
+	ui.type("editor", "reload save wins"); ui.element("save").click();
+	const written = plain(ui.post().config);
+	await ui.reply({ config: written, revision: "r2", history: [] }, 200, 1);
+	await ui.reply(state(), 200, 0);
+	assert.equal(ui.probe.revision, "r2");
+	assert.equal(ui.element("editor").value, "reload save wins");
+
+	const recovery = browser(); await recovery.reply(state());
+	recovery.element("tab-versions").click(); recovery.element("version-list").querySelector("button")!.click(); recovery.confirm();
+	recovery.type("editor", "recovery save wins"); recovery.element("save").click();
+	const recoveryWritten = plain(recovery.post().config);
+	await recovery.reply({ config: recoveryWritten, revision: "r2", history: [] }, 200, 1);
+	await recovery.reply({ config: state().config }, 200, 0);
+	assert.equal(recovery.probe.revision, "r2");
+	assert.equal(recovery.element("editor").value, "recovery save wins");
+	assert.doesNotMatch(recovery.element("status").textContent, /Recovery failed/);
+});
 test("changes, sources, and versions show actual data; recovery is local, undoable, and safe from in-flight edits", async () => {
 	const ui = browser(); await ui.reply(state());
 	ui.type("editor", "<script>draft & literal</script>"); ui.element("tab-changes").click();

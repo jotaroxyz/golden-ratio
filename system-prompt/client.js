@@ -2,6 +2,9 @@
 /// <reference path="./client.d.ts" />
 /** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Failure, Task, Dialog, RevisionSummary } from './client.d.ts' */
 
+/** @typedef {"Load" | "Refresh" | "Save" | "Reload" | "Recovery"} DocumentTask */
+/** @typedef {{ task: DocumentTask; generation: number; id: string }} DocumentOperation */
+
 /** @template {ElementId} Id
  * @param {Id} id
  * @returns {Elements[Id]} */
@@ -144,17 +147,15 @@ let revision = "";
 /** @type {RevisionSummary[]} */
 let revisions = [];
 let loaded = false;
-let loading = false;
-let saving = false;
-let refreshing = false;
 let conflict = false;
 /** @type {EditorState | null} */
 let remoteState = null;
 /** @type {Failure | null} */
 let failure = null;
 let notice = "";
-let editSerial = 0;
-let saveEpoch = 0;
+let draftGeneration = 0;
+/** @type {DocumentOperation | null} */
+let documentOperation = null;
 /** @type {PromptConfig[]} */
 let undoStack = [];
 /** @type {PromptConfig[]} */
@@ -174,7 +175,6 @@ let inspection = inspectorViews[0];
 let composition;
 let editorKey = "";
 let draggedId = "";
-let recovering = "";
 /** @type {((value: string) => unknown) | null} */
 let dialogAction = null;
 /** @type {number[]} */
@@ -189,6 +189,54 @@ const isDirty = () => loaded && (serialized(draftConfig) !== serialized(savedCon
 const currentBlock = () => composition?.blocks.find((block) => block.id === selections.get(draftConfig.active)) ?? composition?.blocks[0] ?? null;
 const showsComposition = () => draftConfig.enabled || serialized(draftConfig) !== serialized(savedConfig);
 const displayedPrompt = () => byId("prompt-view").value === "sent" ? lastApplied?.prompt ?? "" : showsComposition() ? composition.prompt : nativeSnapshot.defaultPrompt;
+/** @param {DocumentTask} task */
+const operationIs = (task) => documentOperation?.task === task;
+
+/** @template T
+ * @param {DocumentTask} task
+ * @param {() => Promise<T>} load
+ * @param {(value: T, unchanged: boolean) => void} commit
+ * @param {() => unknown} retry
+ * @param {string} [id] */
+async function runDocumentOperation(task, load, commit, retry, id = "") {
+	if (operationIs("Save") || ((task === "Load" || task === "Refresh") && documentOperation)) return;
+	const owner = { task, generation: draftGeneration, id };
+	const changedMessage = task === "Reload" ? "draft changed during reload; try again"
+		: task === "Recovery" ? "draft changed while loading revision; recover again" : "";
+	documentOperation = owner;
+	let hadConflict = false;
+	render();
+	try {
+		const value = await load();
+		if (documentOperation !== owner) return;
+		const unchanged = owner.generation === draftGeneration;
+		if (changedMessage && !unchanged) throw new Error(changedMessage);
+		commit(value, unchanged);
+	} catch (error) {
+		if (documentOperation !== owner) return;
+		const unchanged = owner.generation === draftGeneration;
+		if (task === "Refresh" && !unchanged) return;
+		if (task === "Save" && error instanceof RequestError && error.status === 409) {
+			conflict = true;
+			remoteState = null;
+			hadConflict = true;
+		}
+		reportFailure(task, changedMessage && !unchanged ? new Error(changedMessage) : error, retry);
+	} finally {
+		if (documentOperation === owner) {
+			documentOperation = null;
+			render();
+			if (hadConflict) void refreshState();
+		}
+	}
+}
+function noteDraftChange() { draftGeneration++; }
+function clearPendingVariable() {
+	if (!pendingVariable()) return;
+	byId("variable-name").value = "";
+	byId("variable-value").value = "";
+	noteDraftChange();
+}
 /** @param {string} query */
 const smallScreen = (query) => window.matchMedia(query).matches;
 
@@ -249,7 +297,7 @@ function resetDraft(state) {
 	undoStack = [];
 	redoStack = [];
 	editGroup = "";
-	editSerial++;
+	noteDraftChange();
 	conflict = false;
 	remoteState = null;
 	failure = null;
@@ -257,23 +305,13 @@ function resetDraft(state) {
 }
 
 async function loadState() {
-	if (loaded || loading) return;
-	loading = true;
-	renderChrome();
-	try { resetDraft(await readState()); }
-	catch (failure) { reportFailure("Load", failure, loadState); }
-	finally { loading = false; render(); }
+	if (loaded) return;
+	await runDocumentOperation("Load", readState, resetDraft, loadState);
 }
 
 async function refreshState() {
-	if (!loaded || refreshing || saving || document.visibilityState !== "visible") return;
-	refreshing = true;
-	const epoch = saveEpoch;
-	const startingRevision = revision;
-	try {
-		const state = await readState();
-		// a GET started before a write must not replace that write's revision or history.
-		if (epoch !== saveEpoch || saving || startingRevision !== revision) return;
+	if (!loaded || document.visibilityState !== "visible") return;
+	await runDocumentOperation("Refresh", readState, (state) => {
 		nativeSnapshot = state.snapshot;
 		lastApplied = state.applied;
 		revisions = state.history;
@@ -282,8 +320,7 @@ async function refreshState() {
 			else resetDraft(state);
 		}
 		if (failure?.task === "Refresh") failure = null;
-	} catch (failure) { reportFailure("Refresh", failure, refreshState); }
-	finally { refreshing = false; render(); }
+	}, refreshState);
 }
 
 /** @param {(config: PromptConfig) => void} update @param {string} [group] */
@@ -300,7 +337,7 @@ function changeConfig(update, group = "") {
 	editGroup = group;
 	editTime = now;
 	redoStack = [];
-	editSerial++;
+	noteDraftChange();
 	notice = "";
 	render();
 }
@@ -313,7 +350,7 @@ function undoModel(redo = false) {
 	if (!next) return;
 	to.push(copyValue(draftConfig));
 	draftConfig = next;
-	editSerial++;
+	noteDraftChange();
 	editGroup = "";
 	notice = "";
 	render();
@@ -342,51 +379,41 @@ function addVariable() {
 		return false;
 	}
 	const value = byId("variable-value").value;
-	byId("variable-name").value = "";
-	byId("variable-value").value = "";
+	clearPendingVariable();
 	changeConfig(() => { activeProfile().variables = { ...activeProfile().variables, [name]: value }; });
 	return true;
 }
 
 async function saveConfig(commitPending = true) {
-	if (!loaded || saving || conflict || (commitPending && !addVariable())) return;
+	if (!loaded || operationIs("Save") || conflict || (commitPending && !addVariable())) return;
 	const submitted = copyValue(draftConfig);
-	const serial = editSerial;
 	const submittedRevision = revision;
-	saving = true;
-	saveEpoch++;
 	editGroup = "";
 	failure = null;
 	notice = "";
-	renderChrome();
-	let hadConflict = false;
-	try {
+	await runDocumentOperation("Save", async () => {
 		const result = await request("/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: serialized({ config: submitted, revision: submittedRevision }) });
 		if (!validDocument(result)) throw new Error("invalid save response");
+		return result;
+	}, (result, unchanged) => {
 		savedConfig = copyValue(result.config);
-		if (editSerial === serial) draftConfig = copyValue(result.config);
+		if (unchanged) draftConfig = copyValue(result.config);
 		revision = result.revision;
 		revisions = result.history;
 		notice = submitted.enabled ? "Applied" : "Pi default restored";
-	} catch (failure) {
-		if (failure instanceof RequestError && failure.status === 409) { conflict = true; remoteState = null; hadConflict = true; }
-		reportFailure("Save", failure, saveConfig);
-	} finally {
-		saving = false;
-		render();
-		if (hadConflict) void refreshState();
-	}
+	}, saveConfig);
 }
 
 async function applyDraft() {
-	if (!loaded || saving || conflict || !addVariable()) return;
+	if (!loaded || operationIs("Save") || conflict || !addVariable()) return;
 	changeConfig(() => { draftConfig.enabled = true; });
 	if (byId("editor-options").open) closeOptions();
 	await saveConfig(false);
 }
 
 function keepDraft() {
-	if (!remoteState || saving) return;
+	if (!remoteState || operationIs("Save")) return;
+	documentOperation = null;
 	savedConfig = copyValue(remoteState.config);
 	revision = remoteState.revision;
 	revisions = remoteState.history;
@@ -399,19 +426,12 @@ function keepDraft() {
 }
 
 async function reloadSaved() {
-	if (!loaded || saving) return;
-	const serial = editSerial;
-	const pendingName = byId("variable-name").value;
-	const pendingValue = byId("variable-value").value;
-	try {
-		const state = await readState();
-		if (editSerial !== serial || byId("variable-name").value !== pendingName || byId("variable-value").value !== pendingValue) throw new Error("draft changed during reload; try again");
-		byId("variable-name").value = "";
-		byId("variable-value").value = "";
+	if (!loaded) return;
+	await runDocumentOperation("Reload", readState, (state) => {
+		clearPendingVariable();
 		resetDraft(state);
 		notice = "Reloaded saved configuration";
-		render();
-	} catch (failure) { reportFailure("Reload", failure, reloadSaved); }
+	}, reloadSaved);
 }
 
 /** @param {Dialog} options @param {(value: string) => unknown} action */
@@ -593,6 +613,8 @@ function renderCursor() {
 }
 
 function renderChrome() {
+	const loading = operationIs("Load");
+	const saving = operationIs("Save");
 	const errorText = failure?.message ?? "";
 	byId("controls").disabled = !loaded;
 	byId("app").setAttribute("aria-busy", String(!loaded || saving));
@@ -619,7 +641,7 @@ function renderChrome() {
 	byId("options-error").textContent = failure?.task === "Variable" ? errorText : "";
 	byId("options-error").hidden = !byId("options-error").textContent;
 	byId("retry").hidden = !loaded || !failure?.retry || conflict;
-	byId("retry").disabled = saving || refreshing || loading;
+	byId("retry").disabled = documentOperation !== null;
 }
 
 function renderProfiles() {
@@ -842,32 +864,29 @@ function formatTime(value) {
 
 /** @param {string} id */
 async function recoverRevision(id) {
-	if (recovering) return;
-	recovering = id;
-	const serial = editSerial;
-	const pending = serialized([byId("variable-name").value, byId("variable-value").value]);
-	renderVersions();
-	try {
+	if (!loaded) return;
+	await runDocumentOperation("Recovery", async () => {
 		const result = await request(`/api/history?id=${encodeURIComponent(id)}`);
 		if (!isObject(result) || !validConfig(result.config)) throw new Error("invalid revision response");
-		if (serial !== editSerial || pending !== serialized([byId("variable-name").value, byId("variable-value").value])) throw new Error("draft changed while loading revision; recover again");
-		byId("variable-name").value = ""; byId("variable-value").value = "";
-		const recovered = result.config;
+		return result.config;
+	}, (recovered) => {
+		clearPendingVariable();
 		changeConfig(() => { draftConfig = copyValue(recovered); });
 		notice = "Revision recovered to draft";
 		failure = null;
-	} catch (failure) { reportFailure("Recovery", failure, () => recoverRevision(id)); }
-	finally { recovering = ""; render(); }
+	}, () => recoverRevision(id), id);
 }
 
 function renderVersions() {
-	renderCached("version-list", [revisions, recovering], () => {
+	const recovering = documentOperation?.task === "Recovery" ? documentOperation.id : "";
+	const saving = operationIs("Save");
+	renderCached("version-list", [revisions, recovering, saving], () => {
 		const rows = revisions.map((entry) => node("div", { className: "version-row" },
 			node("div", {}, node("strong", {}, entry.name), node("time", { dateTime: entry.at }, formatTime(entry.at))),
 			button(recovering === entry.id ? "Loading…" : "Recover", () => {
 				if (isDirty()) ask({ title: "Recover saved revision?", message: "Replace this draft with the saved revision. You can undo this change.", confirm: "Recover" }, () => { void recoverRevision(entry.id); });
 				else void recoverRevision(entry.id);
-			}, { disabled: Boolean(recovering) }),
+			}, { disabled: Boolean(recovering) || saving }),
 		));
 		byId("version-list").replaceChildren(...(rows.length ? rows : [node("p", { className: "empty" }, "No saved revisions yet")]));
 	});
@@ -1003,7 +1022,7 @@ listen("profile", "change", () => {
 });
 listen("variable-add", "click", addVariable);
 for (const id of /** @type {const} */ (["variable-name", "variable-value"])) {
-	listen(id, "input", renderChrome);
+	listen(id, "input", () => { noteDraftChange(); renderChrome(); });
 	listen(id, "keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); addVariable(); } });
 }
 listen("find-toggle", "click", () => openFind(byId("find-bar").hidden));
@@ -1015,7 +1034,7 @@ listen("replace-one", "click", () => replaceMatch(false)); listen("replace-all",
 listen("diff-base", "change", renderDiff);
 listen("undo", "click", () => undoModel()); listen("redo", "click", () => undoModel(true));
 listen("save", "click", () => { void applyDraft(); });
-listen("pi-default", "click", () => { if (!loaded || saving || conflict) return; byId("profile-menu").open = false; changeConfig(() => { draftConfig.enabled = false; }); void saveConfig(false); });
+listen("pi-default", "click", () => { if (!loaded || operationIs("Save") || conflict) return; byId("profile-menu").open = false; changeConfig(() => { draftConfig.enabled = false; }); void saveConfig(false); });
 listen("copy-prompt", "click", () => { void copyPrompt(); });
 listen("prompt-view", "change", () => { if (loaded) { renderStats(); renderPreview(); } });
 listen("load-retry", "click", () => { void loadState(); });
@@ -1093,7 +1112,7 @@ document.addEventListener("keydown", (event) => {
 		byId("app").classList.remove("nav-open"); syncPaneButtons();
 	}
 });
-window.addEventListener("beforeunload", (event) => { if (saving || isDirty()) { event.preventDefault(); event.returnValue = ""; } });
+window.addEventListener("beforeunload", (event) => { if (operationIs("Save") || isDirty()) { event.preventDefault(); event.returnValue = ""; } });
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void refreshState(); });
 setInterval(() => { void refreshState(); }, 5000);
 syncPaneButtons();
