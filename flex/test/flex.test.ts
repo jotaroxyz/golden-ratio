@@ -6,16 +6,17 @@ import { after, test } from "node:test";
 import { Script } from "node:vm";
 import { dataDir } from "../../config.ts";
 import { DEFAULT_CONFIG, DEFAULT_PRESENCE, sanitizeConfig, sanitizePresence } from "../config.ts";
-import { compactTokens, dateKey, formatCost } from "../format.ts";
+import { compactTokens, dateKey, formatCost, renderTemplate } from "../format.ts";
 import { createPresenceLock } from "../lock.ts";
 import { buildPanelState } from "../panel-state.ts";
 import { buildActivity, remainingFrames } from "../presence.ts";
 import { listProcesses, publish, selectProcess, type ProcessInfo } from "../processes.ts";
-import { isRecord } from "../runtime.ts";
+import { gitBranch, isRecord } from "../runtime.ts";
 import { listSessionFiles, projectKey, sameSessionRevision } from "../sessions.ts";
 import { transcriptTotals, usageTotal } from "../totals.ts";
-import { createUsageStore, parseSession } from "../usage.ts";
-import { buildVariables, gitBranch, render, VARIABLE_INFO } from "../variables.ts";
+import { createUsageStore } from "../usage.ts";
+import { parseSession } from "../usage-parser.ts";
+import { buildVariables, VARIABLE_INFO } from "../variables.ts";
 import { startPanel } from "../web/server.ts";
 import { buildHeatmapSlots, cents, compact, heatmapLevel, localDateKey, substituteTemplate } from "../web/client/format.js";
 
@@ -98,11 +99,11 @@ test("formatCost avoids noise for zero and tiny values", () => {
 
 test("render resolves variables, ignores unknown ones, and honours fallbacks", () => {
 	const vars = { model: "deepseek-v4.1-flash", dailyusage: "1,234" };
-	assert.equal(render("{{model}} · {{dailyusage}}", vars), "deepseek-v4.1-flash · 1,234");
-	assert.equal(render("{{ MODEL }}", vars), "deepseek-v4.1-flash");
-	assert.equal(render("x{{nope}}y", vars), "xy");
-	assert.equal(render("{{nope|fallback}}", vars), "fallback");
-	assert.equal(render("{{model|backup}}", vars), "deepseek-v4.1-flash");
+	assert.equal(renderTemplate("{{model}} · {{dailyusage}}", vars), "deepseek-v4.1-flash · 1,234");
+	assert.equal(renderTemplate("{{ MODEL }}", vars), "deepseek-v4.1-flash");
+	assert.equal(renderTemplate("x{{nope}}y", vars), "xy");
+	assert.equal(renderTemplate("{{nope|fallback}}", vars), "fallback");
+	assert.equal(renderTemplate("{{model|backup}}", vars), "deepseek-v4.1-flash");
 });
 
 test("buildActivity renders the default look and the asset fields, and caps long text", () => {
@@ -410,7 +411,7 @@ test("buildVariables exposes every period and handles missing session context", 
 	assert.equal(vars.provider, "fasfas");
 	assert.equal(vars.project, "my-pi-setup");
 	assert.equal(vars.sessionusage, "555");
-	assert.equal(vars.contextpercent, "?");
+	assert.equal(vars.contextpercent, "");
 	assert.equal(vars.sessionname, "");
 	assert.equal(vars.gitbranch, "feat/flex");
 	assert.equal(vars.monthname, new Date().toLocaleDateString(undefined, { month: "long" }));
@@ -718,7 +719,7 @@ test("two folders sharing a basename stay separate rows with the same label", as
 	assert.deepEqual(rows.map((row) => row.project), ["alpha-app", "alpha-app"]);
 });
 
-test("parseSession fast path ignores nested usage in content and long toolResults", () => {
+test("parseSession ignores nested usage in content and long toolResults", () => {
 	const time = "2026-01-10T01:00:00.000Z";
 	const pad = "x".repeat(600);
 	const text = [

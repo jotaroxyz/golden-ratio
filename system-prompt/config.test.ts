@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
-import { ConfigError, loadConfig, loadRevision, saveConfig } from "./config.ts";
+import { ConfigError, loadActiveConfig, loadConfig, loadRevision, saveConfig } from "./config.ts";
 import type { PromptConfig, RevisionSummary } from "./model.ts";
 
 let agentDir = "";
@@ -63,6 +63,30 @@ test("missing settings return a disabled live blocks profile and a stable docume
   assert.equal(typeof document.revision, "string");
   assert.ok(document.revision.length > 0);
   assert.deepEqual(await loadConfig(), document);
+});
+
+test("active config matches the full document and ignores malformed history entries", async () => {
+  const config = rawConfig("active prompt");
+  const archived = { ...rawConfig("archived prompt"), enabled: false };
+  await seedConfig({
+    "system-prompt": {
+      ...config,
+      history: [
+        { id: "kept", at: "2024-01-01T00:00:00.000Z", name: "Saved", config: archived },
+        { id: "missing-name", at: "2024-01-01T00:00:00.000Z", config: archived },
+        { id: "missing-at", name: "No timestamp", config: archived },
+        { id: "bad-config", at: "2024-01-01T00:00:00.000Z", name: "Broken", config: { version: 3 } },
+        null,
+        "junk",
+      ],
+    },
+  });
+  const active = await loadActiveConfig();
+  const document = await loadConfig();
+  assert.deepEqual(active, { config: document.config, revision: document.revision });
+  assert.deepEqual(active.config, config);
+  assert.deepEqual(document.history, [{ id: "kept", at: "2024-01-01T00:00:00.000Z", name: "Saved" }]);
+  assert.deepEqual(await loadRevision("kept"), { config: archived });
 });
 
 for (const enabled of [true, false]) {

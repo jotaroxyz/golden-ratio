@@ -36,7 +36,6 @@ export interface Child extends Omit<ChildState, "paused"> {
   run?: {
     result: Promise<ChildResult>;
     cancel: () => Promise<void>;
-    parentSignal?: AbortSignal;
   };
   revision: number;
 }
@@ -161,7 +160,6 @@ export class Subagents {
     const run = child.run;
     child.status = "paused";
     this.save(child);
-    if (run?.parentSignal && !run.parentSignal.aborted) this.context().abort();
     await run?.cancel();
   }
 
@@ -186,7 +184,7 @@ export class Subagents {
       child.run = undefined;
       this.changed(child);
     });
-    child.run = { result, cancel, parentSignal: signal };
+    child.run = { result, cancel };
     this.save(child);
     if (signal?.aborted) abort();
     return result;

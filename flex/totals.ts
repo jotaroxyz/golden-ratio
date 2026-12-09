@@ -31,7 +31,7 @@ export type UsageValues = {
 	cost?: unknown;
 };
 
-export const DELEGATED_ROLE = "toolResult";
+export const TOOL_RESULT_ROLE = "toolResult";
 const amount = (value: unknown): number => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 
 export const emptyTotals = (): UsageTotals => ({
@@ -67,7 +67,7 @@ export function entryUsage(entry: unknown): { usage: UsageValues; model: string 
 	let source: Record<string, unknown> | undefined;
 	if (entry.type === "message") {
 		const message = entry.message;
-		if (isRecord(message) && (message.role === "assistant" || message.role === DELEGATED_ROLE)) source = message;
+		if (isRecord(message) && (message.role === "assistant" || message.role === TOOL_RESULT_ROLE)) source = message;
 	} else if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") {
 		source = entry;
 	}
@@ -78,7 +78,7 @@ export function entryUsage(entry: unknown): { usage: UsageValues; model: string 
 }
 
 export const isDelegatedUsage = (entry: Record<string, unknown>): boolean =>
-	(entry.type === "message" && isRecord(entry.message) && entry.message.role === DELEGATED_ROLE)
+	(entry.type === "message" && isRecord(entry.message) && entry.message.role === TOOL_RESULT_ROLE)
 	|| (entry.type === "usage" && (entry.kind === "subagent" || entry.kind === "subagent-summary"));
 
 export function transcriptTotals(entries: Iterable<unknown>): UsageTotals {

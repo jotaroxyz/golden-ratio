@@ -17,7 +17,7 @@ export async function startEditor(deps: {
 }): Promise<Editor> {
   const asset = (name: string) => fileURLToPath(new URL(name, import.meta.url));
   const page = assembleHtmlPage({
-    html: asset("./page.html"), styles: [asset("./styles.css")], scripts: [asset("./engine.js"), asset("./client.js")], wrapIife: true,
+    html: asset("./page.html"), styles: [asset("./styles.css")], scripts: [asset("./engine.js"), asset("./client.js")],
   });
   const token = randomUUID();
   let closed = false;

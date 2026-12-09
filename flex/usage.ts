@@ -5,9 +5,7 @@ import { atomicWriteFile, isRecord, isRecordOf } from "./runtime.ts";
 import { listSessionFiles, sameSessionRevision, type SessionFile } from "./sessions.ts";
 import { dateKey } from "./format.ts";
 import { aggregate, aggregateLight, type DetailedUsageStats, type UsageStats, type UsageSummary } from "./usage-aggregate.ts";
-import { isFileRecord, parseFilesLocal, parseSession, toFileRecord, type FileRecord, type ParsedSession } from "./usage-parser.ts";
-
-export { parseSession, type ParsedSession, type UsageStats };
+import { isFileRecord, parseFilesLocal, toFileRecord, type FileRecord, type ParsedSession } from "./usage-parser.ts";
 
 const CACHE_VERSION = 7;
 const WORKER_MIN_FILES = 32;

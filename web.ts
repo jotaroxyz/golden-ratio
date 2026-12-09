@@ -117,12 +117,12 @@ export function idleShutdown(close: () => void, delay = 30 * 60 * 1000) {
 	};
 }
 
-export function assembleHtmlPage(options: { html: string; styles: string[]; scripts: string[]; wrapIife: boolean }): () => string {
+export function assembleHtmlPage(options: { html: string; styles: string[]; scripts: string[] }): () => string {
 	const css = options.styles.map((path) => readFileSync(path, "utf8")).join("\n");
 	const js = options.scripts.map((path) => readFileSync(path, "utf8")
 		.replace(/^export\s+(?=(?:const|let|var|function|class)\b)/gm, "")
 	).join("\n;\n");
-	const script = options.wrapIife ? `(() => {\n"use strict";\n${js}\n})();` : js;
+	const script = `(() => {\n"use strict";\n${js}\n})();`;
 	const html = readFileSync(options.html, "utf8")
 		.replace("/* __INLINE_CSS__ */", () => css)
 		.replace("/* __INLINE_JS__ */", () => script.replace(/<\/script/gi, "<\\/script"));

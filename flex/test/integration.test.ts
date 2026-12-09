@@ -101,7 +101,7 @@ test("both settings aliases route flex actions and preserve shared config", asyn
 			const gr = required(app.commands.get("gr"));
 			await gr.handler("", app.ctx);
 			assert.deepEqual(app.choices.at(-1), ["flex"]);
-			assert.deepEqual(required(gr.getArgumentCompletions)("flex st"), [{ value: "flex status", label: "status" }]);
+			assert.deepEqual(required(gr.getArgumentCompletions)("flex st"), [{ value: "flex stats", label: "stats" }, { value: "flex status", label: "status" }]);
 			await gr.handler("flex off", app.ctx);
 			await required(app.commands.get("golden-ratio")).handler("flex status", app.ctx);
 			assert.match(required(app.notifications.at(-1)), /presence off/);

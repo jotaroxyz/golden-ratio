@@ -29,9 +29,10 @@ export default function settings(pi: ExtensionAPI): void {
     const [id, ...rest] = args.trim().split(/\s+/);
     try {
       if (id) {
-        const item = entries().find((item) => item.id === id && item.run !== undefined);
-        if (item?.run) await item.run(rest.join(" "), ctx);
-        else ctx.ui.notify(`unknown golden-ratio action: ${id}`, "warning");
+        const item = entries().find((item) => item.id === id);
+        if (!item) ctx.ui.notify(`unknown golden-ratio action: ${id}`, "warning");
+        else if (item.run) await item.run(rest.join(" "), ctx);
+        else await item.open(ctx);
       } else if (ctx.hasUI) {
         await openMenu(ctx);
       }
@@ -41,7 +42,7 @@ export default function settings(pi: ExtensionAPI): void {
   };
   const getArgumentCompletions = (prefix: string) => {
     const match = /^(\S+)\s+(.*)$/.exec(prefix);
-    const items = entries().filter((item) => item.run !== undefined);
+    const items = entries();
     if (match) {
       return items.find((item) => item.id === match[1])?.getArgumentCompletions?.(match[2]!)
         ?.map((item) => ({ ...item, value: `${match[1]} ${item.value}` })) ?? null;

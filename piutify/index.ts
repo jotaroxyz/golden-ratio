@@ -6,6 +6,7 @@ import { TerminalCanvas } from "./canvas.ts";
 import { installConversationColumn } from "./conversation.ts";
 import { installThinCursor, PiutifyEditor } from "./editor.ts";
 import { installCompactDock, sidebarWidth } from "./dock.ts";
+import { EDITOR_CHILD } from "./native.ts";
 import { installThinkingPanels } from "./thinking.ts";
 import { installCollapsedToolImages, registerToolReceipts } from "./tools.ts";
 import { installUserPrompts } from "./user.ts";
@@ -13,8 +14,6 @@ import { SidebarProjects, type SidebarProject } from "./projects.ts";
 import { METRICS_ENTRY, sessionMetrics } from "./metrics.ts";
 import { openProjectTerminal } from "./terminal.ts";
 import { directoryLabel, PiutifySidebar, sidebarContext, sidebarCost, viewSidebarSession, type SidebarAction } from "./sidebar.ts";
-
-export { PiutifyEditor } from "./editor.ts";
 
 type EditorFactory = NonNullable<ReturnType<ExtensionContext["ui"]["getEditorComponent"]>>;
 interface PiutifyConfig {
@@ -107,10 +106,11 @@ export default function piutify(pi: ExtensionAPI): void {
     metadataError = true;
   };
   const unfocusSidebar = () => {
-    const editor = activeTui?.children[4];
+    const editor = activeTui?.children[EDITOR_CHILD];
     if (sidebar?.focused && editor instanceof Container) activeTui?.setFocus(editor.children[0] ?? null);
   };
   const sidebarVisible = () => !!currentContext && config.sidebar && sidebarWidth(activeTui?.terminal.columns ?? 0) > 0;
+  const sidebarTooNarrow = () => sidebarWidth(activeTui?.terminal.columns ?? 0) === 0;
   const pollProjects = async () => {
     if (!sidebarVisible() || polling) return;
     polling = true;
@@ -149,6 +149,7 @@ export default function piutify(pi: ExtensionAPI): void {
     config.sidebar = enabled;
     await updateConfig("piutify", { sidebar: enabled });
     if (currentContext) syncSidebar();
+    if (enabled && sidebarTooNarrow()) currentContext?.ui.notify("piutify: sidebar needs at least 100 columns", "warning");
   };
 
   const setConversation = async (patch: Partial<Pick<PiutifyConfig, "centerConversation" | "conversationWidth">>) => {
@@ -254,7 +255,7 @@ export default function piutify(pi: ExtensionAPI): void {
   contributeSettings(pi, () => [
     {
       id: "piutify.sidebar",
-      label: `sidebar ${config.sidebar ? "on" : "off"}`,
+      label: config.sidebar ? `sidebar on${sidebarTooNarrow() ? " · needs 100+ columns" : ""}` : "sidebar off",
       open: () => setSidebar(!config.sidebar),
       run: (args) => setSidebar(args === "on" || (args !== "off" && !config.sidebar)),
     },

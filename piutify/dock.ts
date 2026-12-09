@@ -1,12 +1,5 @@
 import { compositeTuiLine, Container, HStack, isViewportTUI, ScrollView, Spacer, TuiAltScreen, TuiMainScreen, VStack, type Component, type StackEntry, type TUI } from "@earendil-works/pi-tui";
-
-const layoutNode = Symbol.for("@earendil-works/pi-tui/layout-node");
-type LayoutNode = { type: string; gap?: number; entries?: readonly StackEntry[]; component?: Component };
-
-function describe(component: Component): LayoutNode | undefined {
-  const read = (component as Component & { [layoutNode]?: () => LayoutNode })[layoutNode];
-  return typeof read === "function" ? read.call(component) : undefined;
-}
+import { describe, EDITOR_CHILD, PROMPT_DOCK_CHILD, TRANSCRIPT_CHILD, TUI_CHILD_COUNT } from "./native.ts";
 
 const unsupported = () => new Error("piutify: unsupported native input dock layout");
 const isArray = (value: unknown): value is readonly unknown[] => Array.isArray(value);
@@ -24,7 +17,7 @@ function watchMount(editor: Component, listener: MountListener): () => void {
     const original = prototype.setLayoutRoot;
     const listeners = new Map<Component, MountListener>();
     const wrapped: typeof original = function (this: TuiAltScreen, root) {
-      const editor = this.children[4];
+      const editor = this.children[EDITOR_CHILD];
       if (root && editor) root = listeners.get(editor)?.(this, root) ?? root;
       original.call(this, root);
     };
@@ -60,7 +53,7 @@ function watchRender(editor: Component, listener: RenderListener): () => void {
     const original = prototype.render;
     const listeners = new Map<Component, RenderListener>();
     const wrapped: typeof original = function (this: TuiMainScreen, width) {
-      const editor = this.children[4];
+      const editor = this.children[EDITOR_CHILD];
       const listener = editor && listeners.get(editor);
       return listener ? listener(this, width, original) : original.call(this, width);
     };
@@ -96,13 +89,13 @@ function fullscreenEditor(tui: TUI, layoutRoot: unknown = "layoutRoot" in tui ? 
   if (root?.type !== "vstack" || root.gap !== 0 || !isArray(root.entries) || root.entries.length !== 2) throw unsupported();
   const transcript = root.entries[0]?.component;
   const dock = root.entries[1]?.component;
-  if (!(transcript instanceof ScrollView) || describe(transcript)?.component !== tui.children[0] || !(dock instanceof VStack)) {
+  if (!(transcript instanceof ScrollView) || describe(transcript)?.component !== tui.children[TRANSCRIPT_CHILD] || !(dock instanceof VStack)) {
     throw unsupported();
   }
   const node = describe(dock);
   if (node?.type !== "vstack" || node.gap !== 0 || !isArray(node.entries) || node.entries.length !== 6 ||
       node.entries.some((entry: unknown, index) => !entry || typeof entry !== "object" || !("component" in entry) || entry.component !== tui.children[index + 1])) throw unsupported();
-  return node.entries.find((entry) => entry.component === tui.children[4])!;
+  return node.entries.find((entry) => entry.component === tui.children[EDITOR_CHILD])!;
 }
 
 function hasLeadingSpacer(container: Container, width: number): boolean {
@@ -113,10 +106,10 @@ function hasLeadingSpacer(container: Container, width: number): boolean {
 
 /** compact the native dock and optionally reserve a sidebar beside it and the transcript. */
 export function installCompactDock(tui: TUI, sidebar?: { component: Component; enabled(): boolean }): () => void {
-  if (tui.children.length !== 7 || new Set(tui.children).size !== 7 ||
+  if (tui.children.length !== TUI_CHILD_COUNT || new Set(tui.children).size !== TUI_CHILD_COUNT ||
       !tui.children.every((child) => child instanceof Container)) throw unsupported();
   const children = [...tui.children];
-  const above = children[3]!;
+  const above = children[PROMPT_DOCK_CHILD]!;
   if (above.render !== Container.prototype.render || above.handleMouse !== Container.prototype.handleMouse ||
       !Object.isExtensible(above)) throw unsupported();
   const mode: unknown = tui.mode;
@@ -155,12 +148,12 @@ export function installCompactDock(tui: TUI, sidebar?: { component: Component; e
     const offset = hasLeadingSpacer(above, event.width) ? 1 : 0;
     return handleMouse.call(above, { ...event, y: event.y + offset, height: event.height + offset });
   };
-  const matches = (mounted: TUI) => mounted.children.length === 7 && children.every((child, index) => child === mounted.children[index]);
+  const matches = (mounted: TUI) => mounted.children.length === TUI_CHILD_COUNT && children.every((child, index) => child === mounted.children[index]);
   const roots = new Map<TuiAltScreen, { native: Component; wrapper: HStack }>();
   let composition: {
     main: readonly string[]; side: readonly string[]; width: number; rows: number; lines: readonly string[];
   } | undefined;
-  const unwatchRender = sidebar ? watchRender(children[4]!, (mounted, width, render) => {
+  const unwatchRender = sidebar ? watchRender(children[EDITOR_CHILD]!, (mounted, width, render) => {
     const size = matches(mounted) && sidebar.enabled() ? sidebarWidth(width) : 0;
     const main = render.call(mounted, width - size);
     if (!size) return main;
@@ -179,7 +172,7 @@ export function installCompactDock(tui: TUI, sidebar?: { component: Component; e
   }) : () => {};
   let unwatchMount: () => void;
   try {
-    unwatchMount = watchMount(children[4]!, (mounted, root) => {
+    unwatchMount = watchMount(children[EDITOR_CHILD]!, (mounted, root) => {
       if (!matches(mounted)) return root;
       const previous = roots.get(mounted);
       const native = root === previous?.wrapper ? previous.native : root;

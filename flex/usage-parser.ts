@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { mapConcurrent, projectKey, projectLabel, READ_CONCURRENCY, sessionBufferHeader, type SessionFile, type SessionRevision } from "./sessions.ts";
-import { addCount, addUsage, DELEGATED_ROLE, emptyCount, emptyTotals, entryUsage, isDelegatedUsage, isUsageCount, isUsageTotals, usageCost, usageTotal, type UsageCount, type UsageTotals } from "./totals.ts";
+import { addCount, addUsage, emptyCount, emptyTotals, entryUsage, isDelegatedUsage, isUsageCount, isUsageTotals, usageCost, usageTotal, type UsageCount, type UsageTotals } from "./totals.ts";
 import { dateKey } from "./format.ts";
 import { isRecord, isRecordOf } from "./runtime.ts";
 
@@ -42,14 +42,6 @@ export type ParsedSession = {
 };
 
 const USAGE_NEEDLE = Buffer.from('"usage":');
-const TS_RE = /"timestamp"\s*:\s*"([^"]+)"/;
-const TYPE_RE = /"type"\s*:\s*"([^"]+)"/;
-const ROLE_RE = /"role"\s*:\s*"([^"]+)"/;
-const PROVIDER_RE = /"provider"\s*:\s*"([^"\\]*)"/;
-const MODEL_RE = /"model"\s*:\s*"([^"\\]*)"/;
-const FAST_PATH_MIN_LINE = 512;
-const FAST_PATH_HEAD = 320;
-const FAST_PATH_CONTEXT = 256;
 
 const parseJson = (line: string): unknown => {
 	try {
@@ -64,61 +56,6 @@ export const addModelMap = (target: Record<string, ModelUsage>, source: Record<s
 	for (const [name, usage] of Object.entries(source)) {
 		addCount((target[name] ??= emptyCount()), usage);
 	}
-};
-
-const extractMessageUsage = (buf: Buffer, afterKey: number, lineEnd: number): string | null => {
-	let i = afterKey;
-	while (i < lineEnd && (buf[i] === 0x20 || buf[i] === 0x09)) i++;
-	if (i >= lineEnd || buf[i] !== 0x7b) return null;
-	let depth = 0;
-	let inStr = false;
-	let esc = false;
-	let objEnd = -1;
-	for (let j = i; j < lineEnd; j++) {
-		const b = buf[j];
-		if (inStr) {
-			if (esc) esc = false;
-			else if (b === 0x5c) esc = true;
-			else if (b === 0x22) inStr = false;
-		} else if (b === 0x22) {
-			inStr = true;
-		} else if (b === 0x7b) {
-			depth++;
-		} else if (b === 0x7d) {
-			depth--;
-			if (depth === 0) {
-				objEnd = j;
-				break;
-			}
-		}
-	}
-	if (objEnd < 0) return null;
-	let tailBraces = 0;
-	let tailBrackets = 0;
-	inStr = false;
-	esc = false;
-	for (let j = objEnd + 1; j < lineEnd; j++) {
-		const b = buf[j];
-		if (inStr) {
-			if (esc) esc = false;
-			else if (b === 0x5c) esc = true;
-			else if (b === 0x22) inStr = false;
-		} else if (b === 0x22) {
-			inStr = true;
-		} else if (b === 0x7b) {
-			tailBraces++;
-		} else if (b === 0x7d) {
-			tailBraces--;
-			if (tailBraces < -2) return null;
-		} else if (b === 0x5b) {
-			tailBrackets++;
-		} else if (b === 0x5d) {
-			tailBrackets--;
-			if (tailBrackets < 0) return null;
-		}
-	}
-	if (inStr || tailBraces !== -2 || tailBrackets !== 0) return null;
-	return buf.subarray(i, objEnd + 1).toString("utf8");
 };
 
 export function parseSessionBuffer(buf: Buffer): ParsedSession {
@@ -139,52 +76,12 @@ export function parseSessionBuffer(buf: Buffer): ParsedSession {
 		const lineStart = buf.lastIndexOf(0x0a, hit) + 1;
 		pos = lineEnd + 1;
 
-		let found: { usage: Parameters<typeof addUsage>[1]; model: string } | undefined;
-		let timestamp = "";
-		if (lineEnd - lineStart > FAST_PATH_MIN_LINE) {
-			const headRaw = buf.subarray(lineStart, Math.min(lineEnd, lineStart + FAST_PATH_HEAD)).toString("utf8");
-			const contentIdx = headRaw.indexOf('"content":');
-			const metaHead = contentIdx >= 0 ? headRaw.slice(0, contentIdx) : headRaw;
-			const typeM = TYPE_RE.exec(metaHead);
-			const roleM = ROLE_RE.exec(metaHead);
-			if (typeM?.[1] === "session" || (contentIdx >= 0 && roleM?.[1] === DELEGATED_ROLE)) continue;
-			if (contentIdx >= 0 && typeM?.[1] === "message" && roleM?.[1] === "assistant") {
-				const timestampMatch = TS_RE.exec(metaHead)?.[1];
-				const rel = buf.subarray(hit, lineEnd).lastIndexOf(USAGE_NEEDLE);
-				const lastHit = rel >= 0 ? hit + rel : hit;
-				if (timestampMatch && (lastHit === 0 || buf[lastHit - 1] !== 0x5c)) {
-					const rawUsage = extractMessageUsage(buf, lastHit + USAGE_NEEDLE.length, lineEnd);
-					if (rawUsage) {
-						const ctxStr = buf.subarray(Math.max(lineStart, lastHit - FAST_PATH_CONTEXT), lastHit).toString("utf8");
-						const closeBracket = ctxStr.lastIndexOf("],");
-						if (closeBracket >= 0) {
-							const metaTail = ctxStr.slice(closeBracket + 2);
-							const provM = PROVIDER_RE.exec(metaTail);
-							const modM = MODEL_RE.exec(metaTail);
-							if (modM) {
-								const u = parseJson(rawUsage);
-								if (isRecord(u)) {
-									const provider = provM?.[1] || "";
-									const model = modM[1] || "";
-									found = { usage: u, model: model ? (provider ? `${provider}/${model}` : model) : "unknown" };
-									timestamp = timestampMatch;
-								}
-							}
-						}
-					}
-				}
-			}
-		}
+		const entry = parseJson(buf.subarray(lineStart, lineEnd).toString("utf8"));
+		if (!isRecord(entry) || entry.type === "session" || isDelegatedUsage(entry)) continue;
+		const found = entryUsage(entry);
+		if (!found) continue;
 
-		if (!found) {
-			const entry = parseJson(buf.subarray(lineStart, lineEnd).toString("utf8"));
-			if (!isRecord(entry) || entry.type === "session" || isDelegatedUsage(entry)) continue;
-			found = entryUsage(entry);
-			if (!found) continue;
-			timestamp = String(entry.timestamp);
-		}
-
-		const time = Date.parse(timestamp);
+		const time = Date.parse(String(entry.timestamp));
 		if (!Number.isFinite(time) || time < since) continue;
 		const date = new Date(time);
 		const key = dateKey(date);

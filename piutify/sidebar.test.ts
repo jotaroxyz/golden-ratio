@@ -25,7 +25,7 @@ function fixture(height = 24) {
   }));
   const data: SidebarData = {
     cwd: "/work/current", elapsed: 65000, working: false, turns: 4, model: "Example Model", thinking: "high",
-    context: "32.8% (42,000) $0.123", statuses: "",
+    context: "32.8% (42,000) $0.12", statuses: "",
     projects: Array.from({ length: 6 }, (_, index) => ({ cwd: `/work/project-${index}`, updatedAt: index, sessions: index === 0 ? sessions : [] })),
   };
   sidebar.update(data);
@@ -44,7 +44,7 @@ test("sidebar uses borderless groups, muted labels, solid rules and colored stat
   assert.equal(visibleWidth(lines[1]!), 32, "turn count ends at the right edge");
   assert.equal(lines[2]!.trim(), "");
   assert.match(lines[3]!, /^ ◇ Example Model\s+high$/);
-  assert.equal(lines[4], "   32.8% (42,000) $0.123");
+  assert.equal(lines[4], "   32.8% (42,000) $0.12");
   assert.equal(lines[5]!.trim(), "");
   assert.match(lines[6]!, /^ projects ─+$/);
   assert.equal(lines[7], " project-0");
@@ -272,8 +272,8 @@ test("project overflow scrolls independently, keeping metadata and the spinner r
 });
 
 test("context omits the maximum, handles unknown usage, and costs include native session usage sources", () => {
-  assert.equal(sidebarContext({ getContextUsage: () => ({ tokens: 42000, percent: 32.8125, contextWindow: 128000 }) } as ExtensionContext, 0.12345), "32.8% (42,000) $0.123");
-  assert.equal(sidebarContext({ getContextUsage: () => undefined } as unknown as ExtensionContext, 0), "?% (?) $0.000");
+  assert.equal(sidebarContext({ getContextUsage: () => ({ tokens: 42000, percent: 32.8125, contextWindow: 128000 }) } as ExtensionContext, 0.12345), "32.8% (42,000) $0.12");
+  assert.equal(sidebarContext({ getContextUsage: () => undefined } as unknown as ExtensionContext, 0), "?% (?) $0");
   const usage = { cost: { total: 1 } };
   const entries = [
     { type: "usage", usage }, { type: "compaction", usage }, { type: "branch_summary", usage },

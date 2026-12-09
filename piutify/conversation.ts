@@ -1,10 +1,9 @@
 import { Container, type Component } from "@earendil-works/pi-tui";
-
-const layoutNode = Symbol.for("@earendil-works/pi-tui/layout-node");
+import { LAYOUT_NODE } from "./native.ts";
 const zonePrefix = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 
 export function installConversationColumn(component: Component | undefined, getWidth: () => number | undefined): () => void {
-  if (!(component instanceof Container) || layoutNode in component || !Object.isExtensible(component)) {
+  if (!(component instanceof Container) || LAYOUT_NODE in component || !Object.isExtensible(component)) {
     throw new Error("piutify: unsupported native conversation layout");
   }
   const descriptors = {

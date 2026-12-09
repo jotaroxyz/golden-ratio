@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { type Child, elapsedTime, Subagents } from "./subagents.ts";
 import { borderText } from "./border.ts";
+import { formatDuration } from "../flex/format.ts";
 
 function cached<K, C extends Component>(cache: Map<K, C>, key: K, create: () => C): C {
   const component = cache.get(key) ?? create();
@@ -73,13 +74,6 @@ class Transcript {
 const STATUS: Record<Child["status"], string> = {
   idle: "○", running: "●", done: "✓", paused: "Ⅱ", interrupted: "!", error: "×",
 };
-
-function duration(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m${seconds % 60 ? ` ${seconds % 60}s` : ""}`;
-  return `${Math.floor(seconds / 3600)}h${Math.floor(seconds % 3600 / 60) ? ` ${Math.floor(seconds % 3600 / 60)}m` : ""}`;
-}
 
 export class SubagentsWindow implements Component {
   focused = false;
@@ -226,8 +220,8 @@ export class SubagentsWindow implements Component {
     this.syncList(children);
     const child = this.selected;
     const time = child?.finishedAt ?? Date.now();
-    const elapsed = !child || (child.startedAt === undefined && child.elapsedMs === undefined) ? "—" : duration(elapsedTime(child, time));
-    const activity = child ? `last tool: ${child.lastToolAt === undefined ? "—" : `${duration(time - child.lastToolAt)} ago`}` : "";
+    const elapsed = !child || (child.startedAt === undefined && child.elapsedMs === undefined) ? "—" : formatDuration(elapsedTime(child, time));
+    const activity = child ? `last tool: ${child.lastToolAt === undefined ? "—" : `${formatDuration(time - child.lastToolAt)} ago`}` : "";
     const timing = activity && rightWidth >= visibleWidth(activity) + visibleWidth(elapsed) + 10 ? `${activity} · ${elapsed}` : elapsed;
     const identity = child ? truncateToWidth(`${child.id} · ${child.persona.name}`, Math.max(0, rightWidth - visibleWidth(timing) - 7), "…") : "";
     const top = border("╭") + borderText(this.theme, this.leftWidth, label(`subagents · ${children.length}`, !this.rightFocus))

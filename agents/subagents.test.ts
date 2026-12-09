@@ -172,7 +172,7 @@ test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hid
     const holding = new Promise<void>((resolve) => { onHold = resolve; });
     const controller = new AbortController();
     let parentAborted = false;
-    onParentAbort = () => { parentAborted = true; controller.abort(); };
+    onParentAbort = () => { parentAborted = true; };
     const pending = agents.delegate({ id: "a", task: "hold" }, [persona], controller.signal);
     await holding;
     t.mock.timers.tick(3000);
@@ -185,7 +185,7 @@ test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hid
     assert.equal(savedPause.paused, true, "the persisted pause flag remains compatible");
     assert.equal(savedPause.status, "paused");
     assert.equal("run" in savedPause, false, "run controls must stay out of saved state");
-    assert.equal(parentAborted, true);
+    assert.equal(parentAborted, false, "interrupting a child must not abort the parent conversation");
     const pausedTiming = { elapsedMs: child.elapsedMs, startedAt: child.startedAt, finishedAt: child.finishedAt, lastToolAt: child.lastToolAt };
     assert.ok(pausedTiming.finishedAt! >= pausedTiming.startedAt!);
     t.mock.timers.tick(60_000);

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import type { PresenceState } from "./processes.ts";
 import type { PresenceConfig } from "./config.ts";
-import { render } from "./variables.ts";
+import { renderTemplate } from "./format.ts";
 import { isRecord } from "./runtime.ts";
 
 export type Activity = {
@@ -24,19 +24,19 @@ const shorten = (value: string) => (value.length >= 2 ? value : undefined);
 
 export function buildActivity(config: PresenceConfig, vars: Record<string, string>, startedAt: number): Activity {
 	// Discord rejects one-character details/state; dropping the field keeps the rest of the card visible.
-	const details = shorten(flatten(render(config.details, vars)));
-	const state = shorten(flatten(render(config.state, vars)));
-	const largeImage = render(config.largeImage, vars).trim();
-	const largeText = flatten(render(config.largeText, vars));
-	const smallImage = render(config.smallImage, vars).trim();
-	const smallText = flatten(render(config.smallText, vars));
+	const details = shorten(flatten(renderTemplate(config.details, vars)));
+	const state = shorten(flatten(renderTemplate(config.state, vars)));
+	const largeImage = renderTemplate(config.largeImage, vars).trim();
+	const largeText = flatten(renderTemplate(config.largeText, vars));
+	const smallImage = renderTemplate(config.smallImage, vars).trim();
+	const smallText = flatten(renderTemplate(config.smallText, vars));
 	const assets: NonNullable<Activity["assets"]> = {};
 	if (largeImage) assets.large_image = largeImage;
 	if (largeText) assets.large_text = largeText;
 	if (smallImage) assets.small_image = smallImage;
 	if (smallText) assets.small_text = smallText;
 	const buttons = config.buttons
-		.map((button) => ({ label: flatten(render(button.label, vars)).slice(0, MAX_BUTTON_LABEL), url: render(button.url, vars).trim() }))
+		.map((button) => ({ label: flatten(renderTemplate(button.label, vars)).slice(0, MAX_BUTTON_LABEL), url: renderTemplate(button.url, vars).trim() }))
 		.filter((button) => button.label && /^https?:\/\/\S+$/i.test(button.url));
 	return {
 		...(details ? { details } : {}),

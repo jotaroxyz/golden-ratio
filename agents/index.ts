@@ -149,7 +149,7 @@ export default function agents(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "delegate", label: "Delegate", exposure: "model-only",
-    description: "Delegate tasks in parallel. New ids require persona and task; reuse an id to resume. Omit task to wake without a prompt. Output is capped at 2000 lines / 50KB.",
+    description: "Delegate tasks in parallel. New ids require persona and task; reuse an id to resume. Omit task to wake without a prompt. Total output across all tasks is capped at 2000 lines / 50KB (split across tasks).",
     parameters: Parameters,
     async execute(_id, params, signal, onUpdate, ctx) {
       context = ctx;

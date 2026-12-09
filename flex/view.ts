@@ -4,7 +4,7 @@ import type { FlexConfig } from "./config.ts";
 import { clockTime, compactTokens, formatCost } from "./format.ts";
 import type { PresenceState } from "./processes.ts";
 import type { UsageTotals } from "./totals.ts";
-import type { UsageStats } from "./usage.ts";
+import type { UsageStats } from "./usage-aggregate.ts";
 
 const PRESENCE_LABEL: Record<PresenceState, string> = {
 	off: "presence off",
@@ -34,7 +34,7 @@ export function usageText(stats: UsageStats, config: FlexConfig, presence: Prese
 			(row) => `${row.label.padEnd(9)} ${compactTokens(row.totals.total).padStart(8)} ${formatCost(row.totals.cost)}`,
 		),
 	];
-	const models = topModels(stats, 5);
+	const models = topModels(stats);
 	if (models.length) lines.push("", ...models.map(([name, model]) => `${name} ${compactTokens(model.total)} ${formatCost(model.cost)}`));
 	lines.push("", `${PRESENCE_LABEL[presence]} · ${config.presence.enabled ? `interval ${config.presence.updateIntervalSec}s` : "disabled"}`);
 	return lines.join("\n");

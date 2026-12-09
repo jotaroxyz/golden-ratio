@@ -11,7 +11,7 @@ import { emptyTotals } from "../totals.ts";
 const asset = (name: string) => fileURLToPath(new URL(`../web/${name}`, import.meta.url));
 const markup = readFileSync(asset("page.html"), "utf8");
 const styles = readFileSync(asset("styles.css"), "utf8");
-const page = assembleHtmlPage({ html: asset("page.html"), styles: [asset("styles.css")], scripts: ["format", "state", "charts", "models", "presence", "card", "app"].map((name) => asset(`client/${name}.js`)), wrapIife: true })();
+const page = assembleHtmlPage({ html: asset("page.html"), styles: [asset("styles.css")], scripts: ["format", "state", "charts", "models", "presence", "card", "app"].map((name) => asset(`client/${name}.js`)) })();
 const source = /<script>([\s\S]*?)<\/script>/.exec(page)?.[1];
 assert.ok(source);
 const script = new Script(source, { filename: "flex-dashboard.js" });

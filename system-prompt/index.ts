@@ -4,7 +4,7 @@ import type { BuildSystemPromptOptions, ExtensionAPI, ExtensionCommandContext } 
 import { collectPromptInputs } from "../prompt.ts";
 import { contributeSettings } from "../settings.ts";
 import { openBrowser } from "../web.ts";
-import { loadConfig, loadRevision, saveConfig } from "./config.ts";
+import { loadActiveConfig, loadConfig, loadRevision, saveConfig } from "./config.ts";
 import { compose } from "./engine.js";
 import { capturePrompt } from "./host.ts";
 import type { EditorState } from "./model.ts";
@@ -78,7 +78,7 @@ export default function systemPrompt(pi: ExtensionAPI): void {
     const inputs = structuredClone(event.systemPromptOptions);
     upstream = { base: context && structuredClone(context.getSystemPromptOptions()), inputs };
     runOptions = event.systemPromptOptions;
-    const [{ config }, incoming] = await Promise.all([loadConfig(), capturePrompt(inputs, { model: ctx.model })]);
+    const [{ config }, incoming] = await Promise.all([loadActiveConfig(), capturePrompt(inputs, { model: ctx.model })]);
     if (isStopped()) return;
     const profile = config.profiles.find((candidate) => candidate.id === config.active)!;
     const prompt = config.enabled ? compose(profile, incoming).prompt : event.systemPrompt;

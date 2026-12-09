@@ -20,12 +20,14 @@ import {
 	type ProcessInfo,
 } from "./processes.ts";
 import { transcriptTotals } from "./totals.ts";
-import { createUsageStore, type UsageStats } from "./usage.ts";
-import { buildVariables, gitBranch, type VariableContext } from "./variables.ts";
+import { createUsageStore } from "./usage.ts";
+import type { UsageStats } from "./usage-aggregate.ts";
+import { buildVariables, type VariableContext } from "./variables.ts";
+import { gitBranch } from "./runtime.ts";
 import { usageText, showUsage } from "./view.ts";
 import { startPanel, type Panel } from "./web/server.ts";
 
-const SUBCOMMANDS = ["open", "usage", "on", "off", "status", "reconnect", "refresh", "help"];
+const SUBCOMMANDS = ["open", "panel", "web", "usage", "stats", "on", "off", "status", "reconnect", "refresh", "help"];
 
 const isInteractive = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rpc";
 const sessionsDir = () => join(getAgentDir(), "sessions");
@@ -401,10 +403,7 @@ export default function flex(pi: ExtensionAPI) {
 		heartbeatTimer.unref();
 		startTimers();
 		if (!config.presence.enabled) return;
-		if (!isValidClientId(config.presence.clientId)) {
-			ctx.ui.notify("flex: presence is on but has no Discord application id. Run /gr flex.", "warning");
-			return;
-		}
+		if (!isValidClientId(config.presence.clientId)) return;
 		void syncPresence(true).catch(reportError);
 	});
 

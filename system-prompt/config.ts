@@ -1,9 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readConfig, updateConfig } from "../config.ts";
-import { migrateConfig, newProfile, parseConfig as decodeConfig, PromptValidationError } from "./engine.js";
+import { migrateConfig, parseConfig as decodeConfig, PromptValidationError } from "./engine.js";
 import type { PromptConfig, PromptDocument } from "./model.ts";
-
-export { newProfile };
 
 export class ConfigError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -36,6 +34,12 @@ function historyOf(section: unknown): StoredRevision[] {
 
 function documentOf(config: PromptConfig, history: StoredRevision[]): PromptDocument {
   return { config, revision: revisionOf(config), history: history.map(({ id, at, name }) => ({ id, at, name })) };
+}
+
+export async function loadActiveConfig(): Promise<{ config: PromptConfig; revision: string }> {
+  const section = (await readConfig())["system-prompt"] ?? {};
+  const config = migrate(section);
+  return { config, revision: revisionOf(config) };
 }
 
 export async function loadConfig(): Promise<PromptDocument> {

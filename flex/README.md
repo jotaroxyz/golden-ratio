@@ -14,6 +14,7 @@ usage statistics, share cards, and Discord rich presence. included in the golden
 | `/gr flex status` | show presence status and usage totals |
 | `/gr flex reconnect` | reconnect to Discord |
 | `/gr flex refresh` | rescan session files |
+| `/gr flex help` | list the subcommands |
 
 outside tui/rpc mode, opening the dashboard uses a text summary. the dashboard binds to `127.0.0.1` on a random port, requires its URL token, and closes after 30 minutes without requests. it includes period totals, charts, model and project breakdowns, a downloadable share card, window selection, and the presence editor.
 
@@ -63,7 +64,7 @@ settings live under `flex` in `~/.pi/agent/golden-ratio/config.json`. dashboard 
 
 activity types: `0` playing, `2` listening, `3` watching, `5` competing. details and state are capped at 128 rendered characters; empty or single-character lines are omitted. images accept application asset keys or URLs. buttons accept a label and http(s) URL, up to two; Discord shows buttons to other users. refresh intervals are clamped to 15–3600 seconds.
 
-fields accept `{{variable}}` or `{{variable|fallback}}`. unknown variables render as empty. the dashboard lists current values and inserts variables on click; see [variables.ts](variables.ts) for the supported names.
+fields accept `{{variable}}` or `{{variable|fallback}}`. an unknown variable renders its fallback, or nothing without one. the dashboard lists current values and inserts variables on click; see [variables.ts](variables.ts) for the supported names.
 
 ## development
 

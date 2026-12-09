@@ -14,18 +14,20 @@ export const grouped = (value) => full(value).replace(/,/g, "\u2009");
 /** @param {unknown} value */
 export const compact = (value) => {
 	const n = num(value);
-	if (n >= 1e9) return `${Number((n / 1e9).toFixed(2))}B`;
-	if (n >= 1e6) return `${Number((n / 1e6).toFixed(2))}M`;
-	if (n >= 1e3) return `${Number((n / 1e3).toFixed(1))}k`;
-	return String(Math.round(n));
+	for (const [scale, suffix] of /** @type {readonly (readonly [number, string])[]} */ ([[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]])) {
+		if (n >= scale) return `${Number((n / scale).toFixed(scale === 1e3 ? 1 : 2))}${suffix}`;
+	}
+	return full(n);
 };
 
 /** @param {unknown} value */
 export const cost = (value) => {
 	const n = num(value);
 	if (!n) return "$0";
-	if (n < 0.01) return `$${Number(n.toFixed(4))}`;
-	return `$${n.toLocaleString("en-US", { minimumFractionDigits: n < 1000 ? 2 : 0, maximumFractionDigits: n < 1000 ? 2 : 0 })}`;
+	return `$${n.toLocaleString("en-US", {
+		minimumFractionDigits: n >= 1000 || n < 0.01 ? 0 : 2,
+		maximumFractionDigits: n >= 1000 ? 0 : n < 0.01 ? 6 : 2,
+	})}`;
 };
 
 /** @param {unknown} value */
@@ -36,8 +38,11 @@ export const clock = (timestamp) => new Date(timestamp).toLocaleTimeString([], {
 
 /** @param {number} startedAt */
 export const duration = (startedAt) => {
-	const minutes = Math.floor(Math.max(0, Date.now() - num(startedAt)) / 60000);
-	return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
+	const seconds = Math.floor(Math.max(0, Date.now() - num(startedAt)) / 1000);
+	if (seconds < 60) return `${seconds}s`;
+	if (seconds < 3600) return `${Math.floor(seconds / 60)}m${seconds % 60 ? ` ${seconds % 60}s` : ""}`;
+	const minutes = Math.floor(seconds % 3600 / 60);
+	return `${Math.floor(seconds / 3600)}h${minutes ? ` ${minutes}m` : ""}`;
 };
 
 export const localDateKey = (date = new Date()) =>

@@ -107,6 +107,24 @@ test("grouped runnable ids keep direct routing and completions through both alia
   assert.deepEqual(app.notifications, []);
 });
 
+test("ids without run route to open and stay in menu completions", async () => {
+  const app = fixture();
+  app.ctx.hasUI = false;
+  const calls: string[] = [];
+  contributeSettings(app.pi, [{
+    id: "agents.persona", label: "persona",
+    open: async (ctx) => { assert.equal(ctx, app.ctx); calls.push("agents.persona"); },
+  }]);
+  for (const alias of ["gr", "golden-ratio"]) {
+    const command = app.commands.get(alias)!;
+    assert.deepEqual(command.getArgumentCompletions!("agents.p"), [{ value: "agents.persona", label: "agents.persona" }]);
+    await command.handler("agents.persona", app.ctx);
+  }
+  assert.deepEqual(calls, ["agents.persona", "agents.persona"]);
+  await app.commands.get("gr")!.handler("agents.nope", app.ctx);
+  assert.deepEqual(app.notifications, [{ message: "unknown golden-ratio action: agents.nope", type: "warning" }]);
+});
+
 test("grouped action failures use shared error reporting", async () => {
   const app = fixture([
     { title: "golden-ratio", labels: ["qol"], choice: "qol" },

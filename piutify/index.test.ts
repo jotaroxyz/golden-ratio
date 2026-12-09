@@ -14,9 +14,9 @@ import { validateThemeJson } from "../node_modules/@earendil-works/pi-coding-age
 import { InteractiveThemeController } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme-controller.js";
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
-import piutify, { footerLine, footerShimmer, PiutifyEditor } from "./index.ts";
+import piutify, { footerLine, footerShimmer } from "./index.ts";
 import { TerminalCanvas } from "./canvas.ts";
-import { installThinCursor } from "./editor.ts";
+import { installThinCursor, PiutifyEditor } from "./editor.ts";
 
 initTheme("dark");
 setThemeJsonValidator(validateThemeJson);
@@ -518,7 +518,7 @@ test("real theme controller: native theme selection, reload, footer caching and 
     assert.equal(sideLines[2]!.trim(), "");
     assert.ok(sideLines.every((line) => !line.includes("│")));
     assert.match(sideLines[3]!, /New\s+high/);
-    assert.match(sideLines[4]!, /42\.0% \(42,000\) \$0\.000/);
+    assert.match(sideLines[4]!, /42\.0% \(42,000\) \$0/);
     assert.equal(side.render(32), side.render(32), "unchanged sidebar frames reuse output");
     const sidebarUsageCalls = usageCalls;
     const sidebarRenderCount = tuiRenders;
@@ -531,12 +531,16 @@ test("real theme controller: native theme selection, reload, footer caching and 
     idle = true;
     terminal.columns = 99;
     assert.equal(footer!.render(99).length, 1, "narrow windows restore the footer while the sidebar setting stays enabled");
+    const narrowItems: SettingsItem[] = [];
+    listeners.get(SETTINGS)!(narrowItems);
+    assert.equal(narrowItems.find((item) => item.id === "piutify.sidebar")!.label, "sidebar on · needs 100+ columns",
+      "the setting label reports the width requirement instead of claiming a hidden sidebar is on");
     assert.equal(focused, input, "shrinking the window returns sidebar focus to the editor");
     await shortcuts.get("ctrl+shift+b")!.handler();
     assert.equal(focused, input, "a hidden sidebar cannot capture keyboard input");
     terminal.columns = 100;
     assert.deepEqual(footer!.render(75), [], "the breakpoint uses the terminal width, not the reduced chat width");
-    assert.match(plain(side, 25)[4]!, /42\.0% \(42,000\) \$0\.000/, "sidebar metadata returns when the window grows");
+    assert.match(plain(side, 25)[4]!, /42\.0% \(42,000\) \$0/, "sidebar metadata returns when the window grows");
     terminal.columns = 160;
     await sidebarSetting.open(ctx as ExtensionCommandContext);
     assert.ok(footer!.render(160).length, "disabling the sidebar restores the footer");

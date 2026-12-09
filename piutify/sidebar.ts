@@ -7,6 +7,7 @@ import {
   Container, matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { SidebarProject, SidebarSession } from "./projects.ts";
+import { formatCost, formatDuration } from "../flex/format.ts";
 
 const PROJECT_CLICK_DELAY = 550;
 const clean = (text: string) => stripTerminalSequences(text).replace(/[\r\n\t\u0000-\u001f\u007f\u2028\u2029]/g, " ");
@@ -23,7 +24,7 @@ export function sidebarContext(ctx: ExtensionContext, cost: number): string {
   const tokens = usage?.tokens;
   const amount = typeof tokens === "number" && Number.isFinite(tokens) ? Math.round(tokens).toLocaleString("en-US") : "?";
   const fraction = typeof percent === "number" && Number.isFinite(percent) ? percent.toFixed(1) : "?";
-  return `${fraction}% (${amount}) $${cost.toFixed(3)}`;
+  return `${fraction}% (${amount}) ${formatCost(cost)}`;
 }
 
 export function sidebarCost(entries: readonly SessionEntry[]): number {
@@ -35,13 +36,6 @@ export function sidebarCost(entries: readonly SessionEntry[]): number {
     if (typeof amount === "number" && Number.isFinite(amount) && amount >= 0) cost += amount;
   }
   return cost;
-}
-
-export function duration(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`;
 }
 
 export interface SidebarData {
@@ -139,7 +133,7 @@ export class PiutifySidebar implements Component {
     const inner = Math.max(0, width - 1);
     const path = truncateToWidth(directoryLabel(clean(data.cwd)), inner, "…");
     const turns = truncateToWidth(`${data.turns} ${data.turns === 1 ? "turn" : "turns"}`, inner, "…");
-    const time = truncateToWidth(duration(data.elapsed), Math.max(0, inner - visibleWidth(turns) - 1), "…");
+    const time = truncateToWidth(formatDuration(data.elapsed), Math.max(0, inner - visibleWidth(turns) - 1), "…");
     const rows: Row[] = [
       { text: " ".repeat(Math.max(0, Math.floor((inner - visibleWidth(path)) / 2))) + path, bold: true },
       { text: time + " ".repeat(Math.max(0, inner - visibleWidth(time) - visibleWidth(turns))) + turns, color: "dim" },

@@ -7,7 +7,7 @@ import { CustomEditor, initTheme } from "@earendil-works/pi-coding-agent";
 import { Editor, type TUI } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { getEditorTheme, theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
-import { PiutifyEditor } from "../piutify/index.ts";
+import { PiutifyEditor } from "../piutify/editor.ts";
 import { installHistory } from "./history.ts";
 
 initTheme("dark");

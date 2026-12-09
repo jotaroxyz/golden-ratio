@@ -20,7 +20,7 @@ export type Panel = { url: string; close: () => void; closed: () => boolean };
 
 export async function startPanel(deps: PanelDeps): Promise<Panel> {
 	const token = randomUUID();
-	const page = assembleHtmlPage({ html: PAGE, styles: STYLES, scripts: SCRIPTS, wrapIife: true });
+	const page = assembleHtmlPage({ html: PAGE, styles: STYLES, scripts: SCRIPTS });
 	let closed = false;
 
 	const close = () => {

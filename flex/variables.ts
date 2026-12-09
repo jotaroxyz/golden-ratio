@@ -1,9 +1,6 @@
-import { compactTokens, formatCost, formatElapsed, fullTokens, clockTime, renderTemplate } from "./format.ts";
-import { gitBranch } from "./runtime.ts";
+import { compactTokens, formatCost, formatDuration, fullTokens, clockTime } from "./format.ts";
 import type { UsageTotals } from "./totals.ts";
-import type { UsageStats } from "./usage.ts";
-
-export { gitBranch };
+import type { UsageStats } from "./usage-aggregate.ts";
 
 export type VariableContext = {
 	stats: UsageStats;
@@ -34,9 +31,6 @@ function cacheHitPercent(stats: UsageStats): string {
 	return prompt > 0 ? `${Math.round((stats.allTime.cacheRead / prompt) * 100)}%` : "0%";
 }
 
-/** resolves variables; unknown names use their fallback or an empty string. */
-export const render = renderTemplate;
-
 export function buildVariables(context: VariableContext): Record<string, string> {
 	const { stats, session } = context;
 	const now = context.now ?? new Date();
@@ -46,20 +40,16 @@ export function buildVariables(context: VariableContext): Record<string, string>
 	const week = amount(stats.week);
 	const today = amount(stats.today);
 	const vars: Record<string, string> = {
-		alltime: allTime.usage,
 		alltimeusage: allTime.usage,
 		alltimeusage_short: allTime.usage_short,
 		alltimecost: allTime.cost,
 		alltimemessages: allTime.messages,
-		monthly: month.usage,
 		monthlyusage: month.usage,
 		monthlyusage_short: month.usage_short,
 		monthlycost: month.cost,
-		weekly: week.usage,
 		weeklyusage: week.usage,
 		weeklyusage_short: week.usage_short,
 		weeklycost: week.cost,
-		daily: today.usage,
 		dailyusage: today.usage,
 		dailyusage_short: today.usage_short,
 		dailycost: today.cost,
@@ -80,31 +70,27 @@ export function buildVariables(context: VariableContext): Record<string, string>
 		cachehitpercent: cacheHitPercent(stats),
 		streak: `${stats.streaks?.current ?? 0}d`,
 		longeststreak: `${stats.streaks?.longest ?? 0}d`,
-		contextpercent: context.context?.percent != null ? `${Math.round(context.context.percent)}%` : "?",
-		contexttokens: context.context?.tokens != null ? fullTokens(context.context.tokens) : "?",
-		contextwindow: context.context && context.context.window > 0 ? compactTokens(context.context.window) : "?",
+		contextpercent: context.context?.percent != null ? `${Math.round(context.context.percent)}%` : "",
+		contexttokens: context.context?.tokens != null ? fullTokens(context.context.tokens) : "",
+		contextwindow: context.context && context.context.window > 0 ? compactTokens(context.context.window) : "",
 		date: now.toLocaleDateString(),
 		time: clockTime(now),
-		elapsed: formatElapsed(elapsed),
+		elapsed: formatDuration(elapsed),
 	};
 	return vars;
 }
 
 export const VARIABLE_INFO: Array<{ name: string; description: string }> = [
-	{ name: "alltime", description: "Alias of alltimeusage" },
 	{ name: "alltimeusage", description: "Total tokens ever recorded in your sessions" },
 	{ name: "alltimeusage_short", description: "Same, compact (1.24M)" },
 	{ name: "alltimecost", description: "All-time estimated cost" },
 	{ name: "alltimemessages", description: "Total assistant messages recorded" },
-	{ name: "monthly", description: "Alias of monthlyusage" },
 	{ name: "monthlyusage", description: "Tokens in the last 30 days" },
 	{ name: "monthlyusage_short", description: "Tokens in the last 30 days, compact" },
 	{ name: "monthlycost", description: "Cost in the last 30 days" },
-	{ name: "weekly", description: "Alias of weeklyusage" },
 	{ name: "weeklyusage", description: "Tokens in the last 7 days" },
 	{ name: "weeklyusage_short", description: "Tokens in the last 7 days, compact" },
 	{ name: "weeklycost", description: "Cost in the last 7 days" },
-	{ name: "daily", description: "Alias of dailyusage" },
 	{ name: "dailyusage", description: "Tokens today" },
 	{ name: "dailyusage_short", description: "Tokens today, compact" },
 	{ name: "dailycost", description: "Cost today" },

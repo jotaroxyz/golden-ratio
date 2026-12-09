@@ -28,11 +28,12 @@ export function recentDateKeys(count: number, now = new Date()): string[] {
 export const clockTime = (date: Date): string =>
 	date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 
-export function formatElapsed(milliseconds: number): string {
-	const minutes = Math.floor(Math.max(0, milliseconds) / 60_000);
-	if (minutes < 60) return `${minutes}m`;
-	const hours = Math.floor(minutes / 60);
-	return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
+export function formatDuration(milliseconds: number): string {
+	const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+	if (seconds < 60) return `${seconds}s`;
+	if (seconds < 3600) return `${Math.floor(seconds / 60)}m${seconds % 60 ? ` ${seconds % 60}s` : ""}`;
+	const minutes = Math.floor(seconds % 3600 / 60);
+	return `${Math.floor(seconds / 3600)}h${minutes ? ` ${minutes}m` : ""}`;
 }
 
 export const renderTemplate = (template: string, variables: Record<string, string>): string =>
