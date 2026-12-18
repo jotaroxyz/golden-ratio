@@ -50,41 +50,37 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 		res.writeHead(200, htmlHeaders());
 		res.end(page());
 	};
-	const routes: Record<string, Record<string, Route>> = {
-		GET: {
-			"/": pageRoute,
-			"/index.html": pageRoute,
-			"/api/state": async (_req, res) => { json(res, 200, await deps.state()); },
+	const routes: Record<string, Route> = {
+		"GET /": pageRoute,
+		"GET /index.html": pageRoute,
+		"GET /api/state": async (_req, res) => { json(res, 200, await deps.state()); },
+		"POST /api/config": async (req, res) => { json(res, 200, await deps.save(await readBody(req))); },
+		"POST /api/source": async (req, res) => { json(res, 200, await deps.source(await readBody(req))); },
+		"POST /api/widget": async (req, res) => {
+			if (!deps.widget) {
+				json(res, 501, { error: "not available" });
+				return;
+			}
+			json(res, 200, await deps.widget(await readBody(req)));
 		},
-		POST: {
-			"/api/config": async (req, res) => { json(res, 200, await deps.save(await readBody(req))); },
-			"/api/source": async (req, res) => { json(res, 200, await deps.source(await readBody(req))); },
-			"/api/widget": async (req, res) => {
-				if (!deps.widget) {
-					json(res, 501, { error: "not available" });
-					return;
-				}
-				json(res, 200, await deps.widget(await readBody(req)));
-			},
-			"/api/reconnect": (_req, res) => {
-				deps.reconnect();
-				json(res, 200, { ok: true });
-			},
+		"POST /api/reconnect": (_req, res) => {
+			deps.reconnect();
+			json(res, 200, { ok: true });
 		},
 	};
 
 	const server = createServer(
 		withLoopbackAuth(token, idle.touch, async (req: IncomingMessage, res: ServerResponse, url: URL) => {
-			const route = routes[req.method ?? ""]?.[url.pathname];
+			const route = routes[`${req.method ?? ""} ${url.pathname}`];
 			if (!route) {
 				json(res, 404, { error: "not found" });
 				return;
 			}
 			await route(req, res);
-		}),
+		}, { publicPaths: ["/", "/index.html"] }),
 	);
 
 	const port = await listenLoopback(server);
 	idle.touch();
-	return { url: `http://127.0.0.1:${port}/?token=${token}`, close, closed: () => closed };
+	return { url: `http://127.0.0.1:${port}/#token=${encodeURIComponent(token)}`, close, closed: () => closed };
 }

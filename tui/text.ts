@@ -1,24 +1,126 @@
 /* eslint-disable no-control-regex -- terminal sanitization deliberately matches control bytes. */
 
-const C1 = /[\u0080-\u009f]/g;
-const BIDI = /[\u202a-\u202e\u2066-\u2069]/g;
-const LINE_SEPARATORS = /[\u2028\u2029]/g;
-const STRINGS = /\x1b[\]P^_X][\s\S]*?(?:\x07|\x1b\\|$)/g;
-const CSI = /\x1b\[[0-?]*[ -/]*[@-~]?/g;
-const ESCAPE = /\x1b[ -/]*[@-~]?/g;
 const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f]/g;
+
+export interface TerminalStripper {
+  push(text: string): string;
+  flush(): string;
+}
+
+export interface TerminalStripperOptions {
+  /** Keep C0 controls and DEL instead of stripping them (ESC still starts a sequence). */
+  preserveControls?: boolean;
+}
+
+type State = "text" | "esc" | "escIntermediate" | "csi" | "osc" | "oscEsc" | "string" | "stringEsc";
+
+function isBidi(code: number): boolean {
+  return (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069);
+}
+
+function isLineSeparator(code: number): boolean {
+  return code === 0x2028 || code === 0x2029;
+}
+
+function isAnnotation(code: number): boolean {
+  return code >= 0xfff9 && code <= 0xfffb;
+}
+
+function c1Introducer(code: number): State | undefined {
+  if (code === 0x9b) return "csi";
+  if (code === 0x9d) return "osc";
+  if (code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f) return "string";
+  return undefined;
+}
+
+/**
+ * Streaming terminal sanitizer shared by shell output and TUI text: strips escape/string sequences,
+ * C1 controls, bidi overrides, line/paragraph separators (normalized to newlines), FFF9-FFFB
+ * annotation controls, and C0/DEL (except tabs, newlines and carriage returns).
+ */
+export function createTerminalStripper(options: TerminalStripperOptions = {}): TerminalStripper {
+  const preserveControls = options.preserveControls === true;
+  let state: State = "text";
+
+  return {
+    push(text: string): string {
+      let out = "";
+      for (let index = 0; index < text.length; index++) {
+        const code = text.charCodeAt(index);
+        switch (state) {
+          case "text":
+            if (code === 0x1b) state = "esc";
+            else if (code >= 0x80 && code <= 0x9f) state = c1Introducer(code) ?? "text";
+            else if (isBidi(code)) break;
+            else if (isLineSeparator(code)) out += "\n";
+            else if (isAnnotation(code)) break;
+            else if (code < 0x20 || code === 0x7f) {
+              if (preserveControls || code === 0x09 || code === 0x0a || code === 0x0d) out += text.charAt(index);
+            } else out += text.charAt(index);
+            break;
+          case "esc":
+            if (code === 0x1b) break;
+            if (code === 0x5b) state = "csi";
+            else if (code === 0x5d) state = "osc";
+            else if (code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f) state = "string";
+            else if (code >= 0x20 && code <= 0x2f) state = "escIntermediate";
+            else if (code >= 0x30 && code <= 0x7e) state = "text";
+            else {
+              state = "text";
+              index--;
+            }
+            break;
+          case "escIntermediate":
+            if (code === 0x1b) state = "esc";
+            else if (code >= 0x20 && code <= 0x2f) break;
+            else if (code >= 0x30 && code <= 0x7e) state = "text";
+            else {
+              state = "text";
+              index--;
+            }
+            break;
+          case "csi":
+            if (code === 0x1b) state = "esc";
+            else if (code >= 0x20 && code <= 0x3f) break;
+            else if (code >= 0x40 && code <= 0x7e) state = "text";
+            else {
+              state = "text";
+              index--;
+            }
+            break;
+          case "osc":
+            if (code === 0x07 || code === 0x9c) state = "text";
+            else if (code === 0x1b) state = "oscEsc";
+            break;
+          case "oscEsc":
+            if (code === 0x5c || code === 0x07 || code === 0x9c) state = "text";
+            else if (code === 0x1b) break;
+            else state = "osc";
+            break;
+          case "string":
+            if (code === 0x9c) state = "text";
+            else if (code === 0x1b) state = "stringEsc";
+            break;
+          case "stringEsc":
+            if (code === 0x5c) state = "text";
+            else if (code === 0x1b) break;
+            else state = "string";
+            break;
+        }
+      }
+      return out;
+    },
+    flush(): string {
+      state = "text";
+      return "";
+    },
+  };
+}
 
 /** Remove terminal sequences, C1 and bidi controls, normalizing line endings while preserving tabs. */
 export function stripTerminalControls(value: string): string {
-  return value
-    .replace(/\r\n?/g, "\n")
-    // normalize c1 sequences before removing complete or streaming terminal controls.
-    .replace(C1, (char) => `\x1b${String.fromCharCode(char.charCodeAt(0) - 0x40)}`)
-    .replace(STRINGS, "")
-    .replace(CSI, "")
-    .replace(ESCAPE, "")
-    .replace(BIDI, "")
-    .replace(LINE_SEPARATORS, "\n");
+  const stripper = createTerminalStripper({ preserveControls: true });
+  return (stripper.push(value) + stripper.flush()).replace(/\r\n?/g, "\n");
 }
 
 /** Multi-line terminal output safe to render: controls removed, line breaks preserved. */

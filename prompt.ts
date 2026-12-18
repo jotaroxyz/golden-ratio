@@ -2,19 +2,11 @@ import { isDeepStrictEqual } from "node:util";
 import type {
   BuildSystemPromptOptions, ContextWithSystemEvent, ExtensionAPI, ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { createEventChannel } from "./registry.ts";
 import { sameTools, isRecord } from "./util.ts";
 import { PERSONA_SECTION, SUBAGENTS_SECTION, SUBAGENT_NOTE, personaPromptSection, personaToolSelection } from "./agents/policy.ts";
 import type { Persona } from "./agents/personas.ts";
 
-export const PROMPT_INPUTS = "golden-ratio:prompt-inputs";
 export type PromptInputs = BuildSystemPromptOptions & { sections: Record<string, string> };
-
-const promptInputs = createEventChannel<PromptInputs>(PROMPT_INPUTS);
-
-export function contributePromptInputs(pi: ExtensionAPI, contribute: (options: PromptInputs) => void): void {
-  promptInputs.on(pi, contribute);
-}
 
 export interface PersonaPromptInput {
   persona?: Persona;
@@ -49,9 +41,8 @@ function ensureInputs(options: BuildSystemPromptOptions): PromptInputs {
 /**
  * The single prompt-assembly pipeline. Stages always run in this order:
  * 1. persona prompt section and persona tool selection
- * 2. extension prompt contributions
- * 3. system-prompt profile tool filter
- * 4. effective selected/active tool reconciliation
+ * 2. system-prompt profile tool filter
+ * 3. effective selected/active tool reconciliation
  */
 export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromptOptions, stages: PromptStages = {}): AssemblyResult {
   const inputs = ensureInputs(options);
@@ -73,8 +64,6 @@ export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromp
       delete inputs.sections[SUBAGENTS_SECTION];
     }
   }
-
-  promptInputs.emit(pi, inputs);
 
   const desired = personaTools ?? [...(inputs.selectedTools ?? [])];
   const disabled = new Set(profile?.disabledTools ?? []);
@@ -164,16 +153,28 @@ interface PipelineProbe {
   state?: PipelineState;
 }
 
-// ExtensionAPI wrappers are per extension; pi.events is the one bus they share.
+// One shared state per event bus (runtime), cached per ExtensionAPI wrapper so repeated
+// lookups do not re-probe. ExtensionAPI wrappers are per extension, so the shared bus is
+// the only runtime-level identity available to all extensions in the same runtime.
+const pipelineStates = new WeakMap<object, PipelineState>();
+
 function stateFor(pi: ExtensionAPI): PipelineState {
+  const key = pi.events as object;
+  const cached = pipelineStates.get(key);
+  if (cached) return cached;
   const probe: PipelineProbe = {};
   pi.events.emit(PIPELINE_CHANNEL, probe);
-  if (probe.state) return probe.state;
-  const state: PipelineState = { beforeInstalled: false, contextInstalled: false };
-  pi.events.on(PIPELINE_CHANNEL, (message) => {
-    const request = message as PipelineProbe;
-    if (!request.state) request.state = state;
-  });
+  let state = probe.state;
+  if (!state) {
+    state = { beforeInstalled: false, contextInstalled: false };
+    // Only the first extension on a bus answers later wrappers' probes; the host runtime
+    // drops this subscription when the extension runtime is replaced or reloaded.
+    pi.events.on(PIPELINE_CHANNEL, (message) => {
+      const request = message as PipelineProbe;
+      if (!request.state) request.state = state;
+    });
+  }
+  pipelineStates.set(key, state);
   return state;
 }
 
@@ -245,12 +246,6 @@ export function usePromptPipeline(pi: ExtensionAPI): PromptPipeline {
     setActiveTools(tools) { applyActiveTools(pi, tools); },
     reset() { state.run = undefined; },
   };
-}
-
-/** Apply the pipeline's prompt stage to live options without changing active tools. */
-export function applyPromptInputs(pi: ExtensionAPI, options: BuildSystemPromptOptions): PromptInputs {
-  const state = stateFor(pi);
-  return assemblePromptInputs(pi, options, { persona: state.personaProvider?.() }).options;
 }
 
 /** Build an isolated preview/editor view from the same pipeline stages the request uses. */

@@ -1,8 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Model } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import type { SidebarProjects } from "./projects.ts";
 import { viewSidebarSession, type SidebarAction } from "./sidebar.ts";
 import type { SidebarService } from "./sidebar-service.ts";
 import { openProjectTerminal } from "./terminal.ts";
+
+/** Every level the host supports, derived from the host itself through a full-capability model. */
+const ALL_THINKING_LEVELS = getSupportedThinkingLevels({
+  reasoning: true,
+  thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+} as unknown as Model<never>);
 
 export interface PiutifyActionDeps {
   pi: ExtensionAPI;
@@ -30,7 +38,7 @@ export class PiutifyActions {
         return;
       }
       case "thinking": {
-        const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+        const levels = ctx.model ? getSupportedThinkingLevels(ctx.model) : ALL_THINKING_LEVELS;
         const choice = await ctx.ui.select("thinking", [...levels]);
         const level = levels.find((level) => level === choice);
         if (level && current() === ctx) this.deps.pi.setThinkingLevel(level);

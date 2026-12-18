@@ -3,19 +3,17 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
 import { test } from "node:test";
-import { assembleHtmlPage } from "../../web.ts";
-import { DEFAULT_CONFIG } from "../config.ts";
-import { buildPanelState, type PanelState } from "../panel-state.ts";
-import { emptyTotals } from "../totals.ts";
-import { buildSessionReview, type SessionSummary, type SessionToolUsage } from "../session-stats.ts";
+import { assembleHtmlPage } from "../web.ts";
+import { DEFAULT_CONFIG } from "./config.ts";
+import { buildPanelState, type PanelState } from "./panel-state.ts";
+import { emptyTotals } from "./totals.ts";
+import { buildSessionReview, type SessionSummary, type SessionToolUsage } from "./session-stats.ts";
 
-const asset = (name: string) => fileURLToPath(new URL(`../web/${name}`, import.meta.url));
+const asset = (name: string) => fileURLToPath(new URL(`./web/${name}`, import.meta.url));
 const markup = readFileSync(asset("page.html"), "utf8");
 const styles = readFileSync(asset("styles.css"), "utf8");
-const page = assembleHtmlPage({ html: asset("page.html"), styles: [asset("styles.css")], scripts: ["format", "state", "charts", "models", "sessions", "presence", "card", "app"].map((name) => asset(`client/${name}.js`)) })();
-const source = /<script>([\s\S]*?)<\/script>/.exec(page)?.[1];
-assert.ok(source);
-const script = new Script(source, { filename: "flex-dashboard.js" });
+const assembled = assembleHtmlPage({ html: asset("page.html"), styles: [asset("styles.css")], scripts: ["format", "state", "charts", "models", "sessions", "presence", "card", "app"].map((name) => asset(`client/${name}.js`)) });
+const script = new Script(assembled.js, { filename: "flex-dashboard.js" });
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 type EventFields = { key?: string; ctrlKey?: boolean; metaKey?: boolean; target?: Element; preventDefault?: () => void };
@@ -141,11 +139,13 @@ function browser(reduce = false) {
 	const element = (id: string) => { const node = elements.get(id); assert.ok(node, `missing #${id}`); return node; };
 	const document = Object.assign(new Target(), { body: root, hidden: false, documentElement: root, getElementById: element, createElement: (tag: string) => new Element(tag.toUpperCase()), createElementNS: (_namespace: string, tag: string) => new Element(tag.toUpperCase()), querySelector: (selector: string) => root.querySelector(selector), querySelectorAll: (selector: string) => root.querySelectorAll(selector) });
 	const media = { matches: reduce };
-	const location = { hash: "", search: "?token=test", pathname: "/" };
+	const location = { hash: "#token=test&keep=1", search: "", pathname: "/" };
+	const replaced: string[] = [];
 	const window = Object.assign(new Target(), { matchMedia: () => media });
 	type Reply = { ok: boolean; status: number; json(): Promise<unknown> };
+	type FetchInit = { method?: string; body?: string; headers?: Record<string, string> };
 	const pending: ((reply: Reply) => void)[] = [];
-	const requests: { path: string; body: unknown }[] = [];
+	const requests: { path: string; method: string; body: unknown; headers: Record<string, string> }[] = [];
 	const frames = new Map<number, (now: number) => void>();
 	const timers = new Map<number, () => void>();
 	const intervals: (() => void)[] = [];
@@ -161,16 +161,16 @@ function browser(reduce = false) {
 	const canvas = element("card-canvas");
 	Object.assign(canvas, { getContext: () => ({ scale() {}, fillRect() {}, strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, roundRect() {}, fill() {}, fillText(text: string) { cardText.push(text); }, measureText(text: string) { return { width: text.length * 8 }; } }), toBlob: (callback: (blob: Blob) => void) => callback(new Blob(["fixture"], { type: "image/png" })) });
 	const context = {
-		document, window, location, HTMLElement: Element, history: { replaceState(_state: unknown, _unused: string, url: string) { location.hash = url.slice(url.indexOf("#")); } },
+		document, window, location, HTMLElement: Element, history: { replaceState(_state: unknown, _unused: string, url: string) { replaced.push(url); const next = new URL(url, "http://127.0.0.1"); location.pathname = next.pathname; location.search = next.search; location.hash = next.hash; } },
 		URL: BrowserURL, URLSearchParams, Blob, ClipboardItem, navigator: { clipboard: { write(items: ClipboardItem[]) { clipboard.push(...items.map((item) => item.data)); return Promise.resolve(); } } },
 		getComputedStyle: () => ({ getPropertyValue: () => "" }), localStorage: { getItem: () => null, setItem() {} }, performance: { now: () => 0 },
 		requestAnimationFrame: (callback: (now: number) => void) => { const id = ++nextId; frames.set(id, callback); return id; }, cancelAnimationFrame: (id: number) => frames.delete(id),
 		setTimeout: (callback: () => void) => { const id = ++nextId; timers.set(id, callback); return id; }, clearTimeout: (id: number) => timers.delete(id), setInterval: (callback: () => void) => { intervals.push(callback); return ++nextId; },
-		fetch: (path: string, init?: { body?: string }) => { const body: unknown = init?.body ? JSON.parse(init.body) : undefined; requests.push({ path, body }); return new Promise<Reply>((resolve) => pending.push(resolve)); },
+		fetch: (path: string, init?: FetchInit) => { const body: unknown = init?.body ? JSON.parse(init.body) : undefined; requests.push({ path, method: init?.method ?? "GET", body, headers: init?.headers ?? {} }); return new Promise<Reply>((resolve) => pending.push(resolve)); },
 	};
 	script.runInNewContext(context);
 	return {
-		element, media, window, document, requests, downloads, clipboard, cardText, timers, intervals,
+		element, media, window, document, location, replaced, requests, downloads, clipboard, cardText, timers, intervals,
 		async reply(body: unknown) { const resolve = pending.shift(); assert.ok(resolve, "no pending request"); resolve({ ok: true, status: 200, json: () => Promise.resolve(body) }); await flush(); assert.notEqual(element("save-status").className, "save-status bad", element("save-status").textContent); },
 		frames() { const batch = [...frames.values()]; frames.clear(); for (const callback of batch) callback(300); },
 		choose(name: string, value: string) { const radio = root.querySelector(`input[name="${name}"][value="${value}"]`); assert.ok(radio); for (const other of root.querySelectorAll(`input[name="${name}"]`)) other.checked = other === radio; radio.emit("change"); },
@@ -179,6 +179,40 @@ function browser(reduce = false) {
 }
 const child = (parent: Element, selector: string) => { const node = parent.querySelector(selector); assert.ok(node, `missing ${selector}`); return node; };
 const at = (parent: Element, index: number) => { const node = parent.children[index]; assert.ok(node); return node; };
+
+test("dashboard reads the token from the URL hash, strips only the token, and authenticates API calls", async () => {
+	const ui = browser();
+	assert.equal(ui.location.hash, "#keep=1");
+	assert.equal(ui.location.search, "");
+	assert.equal(ui.replaced.length, 1);
+	const replacedUrl = ui.replaced[0];
+	assert.equal(replacedUrl, "/#keep=1");
+	assert.equal(replacedUrl.includes("token"), false);
+	await ui.reply(snapshot());
+	const initial = ui.requests[0];
+	assert.ok(initial);
+	assert.equal(initial.path, "/api/state");
+	assert.equal(initial.method, "GET");
+	assert.equal(initial.headers.Authorization, "Bearer test");
+	assert.equal(initial.path.includes("token"), false);
+	ui.element("reload").click();
+	const reload = ui.requests.at(-1);
+	assert.ok(reload);
+	assert.equal(reload.path, "/api/state");
+	assert.equal(reload.headers.Authorization, "Bearer test");
+	await ui.reply(snapshot());
+	ui.element("save").click();
+	const saveRequest = ui.requests.at(-1);
+	assert.ok(saveRequest);
+	assert.equal(saveRequest.path, "/api/config");
+	assert.equal(saveRequest.method, "POST");
+	assert.equal(saveRequest.headers.Authorization, "Bearer test");
+	assert.equal(saveRequest.headers["content-type"], "application/json");
+	await ui.reply({ ok: true });
+	await ui.reply(snapshot());
+	assert.equal(ui.requests.every((request) => request.headers.Authorization === "Bearer test"), true);
+	assert.equal(ui.requests.every((request) => !request.path.includes("token")), true);
+});
 
 test("bars reuse nodes at fixed counts and refresh hover data, zero markers, highlights, and totals", async () => {
 	const ui = browser();

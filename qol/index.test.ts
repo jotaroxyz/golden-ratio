@@ -3,7 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { CustomEditor, initTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  CustomEditor, initTheme,
+  type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { getEditorTheme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
@@ -14,7 +17,7 @@ import qol from "./index.ts";
 initTheme("dark");
 
 const up = "\x1b[A";
-type Handler = (event: { reason: string }, ctx: ExtensionContext) => void | Promise<void>;
+type Handler = (event: any, ctx: ExtensionCommandContext) => unknown;
 
 function prototypeState() {
   return {
@@ -33,6 +36,7 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
   const historyPath = join(dataPath, "qol", "history.jsonl");
   const original = prototypeState();
   const notifications: { message: string; type: string }[] = [];
+  const tools = new Map<string, ToolDefinition>();
   const cleanups: (() => void | Promise<void>)[] = [];
   t.after(async () => {
     try {
@@ -50,26 +54,52 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
   return {
     dataPath, configPath, historyPath, original, notifications,
     runtime(mode: ExtensionContext["mode"] = "tui") {
-      const handlers = new Map<string, Handler>();
+      const handlers = new Map<string, Handler[]>();
       const listeners = new Map<string, (value: unknown) => void>();
+      const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+      let reloads = 0;
       const ctx = {
         mode,
+        cwd: process.cwd(),
+        sessionManager: { getSessionId: () => "qol-test", getSessionFile: () => undefined },
         ui: { notify: (message: string, type: string) => { notifications.push({ message, type }); } },
+        reload: async () => { reloads++; },
       } as unknown as ExtensionCommandContext;
       const pi = {
-        on: (event: string, handler: Handler) => handlers.set(event, handler),
+        on: (event: string, handler: Handler) => {
+          const list = handlers.get(event) ?? [];
+          list.push(handler);
+          handlers.set(event, list);
+        },
         events: {
           on: (event: string, listener: (value: unknown) => void) => listeners.set(event, listener),
           emit: (event: string, value: unknown) => listeners.get(event)?.(value),
         },
         registerToolRenderer() {},
+        registerCommand: (name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) => {
+          commands.set(name, command);
+        },
+        registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
+        getSettings: () => ({}),
       } as unknown as ExtensionAPI;
       qol(pi);
+      const emit = async (event: string, payload: unknown) => {
+        let result: unknown;
+        for (const handler of handlers.get(event) ?? []) {
+          const value = await handler(payload, ctx);
+          if (value !== undefined) result = value;
+        }
+        return result;
+      };
       const runtime = {
         ctx,
         labelFor: collectToolLabels(pi),
-        start: (reason = "startup") => handlers.get("session_start")!({ reason }, ctx),
-        shutdown: (reason = "quit") => handlers.get("session_shutdown")!({ reason }, ctx),
+        tool: (name: string) => tools.get(name),
+        command: (name: string) => commands.get(name),
+        reloads: () => reloads,
+        emit,
+        start: async (reason = "startup") => { await emit("session_start", { reason }); },
+        shutdown: async (reason = "quit") => { await emit("session_shutdown", { reason }); },
         settings() {
           const items: SettingsItem[] = [];
           listeners.get(SETTINGS)!(items);
@@ -210,7 +240,7 @@ for (const source of ["config", "history"] as const) {
     assert.deepEqual(prototypeState(), f.original);
     assert.equal(f.notifications.length, 1);
     assert.equal(f.notifications[0]!.type, "warning");
-    assert.match(f.notifications[0]!.message, /^qol history: /);
+    assert.match(f.notifications[0]!.message, /^qol: /);
     const input = editor();
     input.addToHistory("local after failed startup");
     assert.equal(press(input, up), "local after failed startup");
@@ -263,4 +293,183 @@ test("shell edit counts default on, persist independently, and stop outside TUI 
     await nonTerminal.shutdown();
   }
   assert.deepEqual(f.notifications, []);
+});
+
+function timeoutDescription(tool: ToolDefinition): string {
+  const parameters = tool.parameters as unknown as { properties: { timeout: { description: string } } };
+  return parameters.properties.timeout.description;
+}
+
+test("bash qol defaults on, persists independently, and never overrides the bash tool when disabled", async (t) => {
+  const initial = { piutify: { palette: "terminal" }, qol: { history: false, other: "retained" } };
+  const f = fixture(t, initial);
+  const runtime = f.runtime();
+  const tool = runtime.tool("bash")!;
+  assert.ok(tool.prepareArguments);
+  assert.match(timeoutDescription(tool), /default 300/);
+  assert.deepEqual(tool.prepareArguments({ cmd: "echo hi" }), { command: "echo hi", timeout: 300 });
+  await runtime.start();
+  assert.deepEqual(tool.prepareArguments({ cmd: "echo hi" }), { command: "echo hi", timeout: 300 });
+  assert.equal(readFileSync(f.configPath, "utf8"), JSON.stringify(initial));
+  const toggle = runtime.settings().find((entry) => entry.id === "qol.bashqol");
+  assert.ok(toggle);
+  assert.match(toggle.label, /on$/);
+  await toggle.open(runtime.ctx);
+  assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
+    ...initial, qol: { ...initial.qol, bashqol: false },
+  });
+  assert.match(runtime.settings().find((entry) => entry.id === "qol.bashqol")!.label, /off$/);
+  assert.equal(runtime.reloads(), 1, "disabling reloads the extension runtime so the override is removed");
+  await runtime.shutdown("reload");
+
+  const disabledFixture = fixture(t, { ...initial, qol: { ...initial.qol, bashqol: false } });
+  const disabled = disabledFixture.runtime();
+  assert.equal(disabled.tool("bash"), undefined, "disabled bashqol registers no bash override");
+  await disabled.start();
+  assert.equal(disabled.tool("bash"), undefined);
+  assert.match(disabled.settings().find((entry) => entry.id === "qol.bashqol")!.label, /off$/);
+  await disabled.settings().find((entry) => entry.id === "qol.bashqol")!.open(disabled.ctx);
+  assert.deepEqual(JSON.parse(readFileSync(disabledFixture.configPath, "utf8")), {
+    ...initial, qol: { ...initial.qol, bashqol: true },
+  });
+  const raw = { cmd: "echo hi" };
+  const enabledTool = disabled.tool("bash");
+  assert.ok(enabledTool, "enabling bashqol registers the override immediately");
+  assert.deepEqual(enabledTool.prepareArguments!(raw), { command: "echo hi", timeout: 300 });
+  assert.match(timeoutDescription(enabledTool), /default 300/);
+  await disabled.shutdown();
+
+  for (const mode of ["rpc", "json", "print"] as const) {
+    const nonTerminal = f.runtime(mode);
+    const nonTerminalTool = nonTerminal.tool("bash")!;
+    await nonTerminal.start();
+    assert.deepEqual(nonTerminalTool.prepareArguments!({ cmd: "echo hi" }), { command: "echo hi", timeout: 300 });
+    await nonTerminal.shutdown();
+  }
+
+  const off = fixture(t, { qol: { bashqol: false } });
+  const offRuntime = off.runtime("rpc");
+  assert.equal(offRuntime.tool("bash"), undefined);
+  await offRuntime.start();
+  assert.equal(offRuntime.tool("bash"), undefined);
+  await offRuntime.shutdown();
+  assert.deepEqual(f.notifications, []);
+  assert.deepEqual(off.notifications, []);
+});
+
+test("repeat guard is off by default, configurable, persisted, and documented by the settings item", async (t) => {
+  const initial = { qol: { history: false, other: "retained" } };
+  const f = fixture(t, initial);
+  const runtime = f.runtime();
+  await runtime.start();
+  const input = { command: "false", timeout: 300 };
+  const failed = async () => runtime.emit("tool_result", {
+    type: "tool_result",
+    toolName: "bash",
+    toolCallId: "call",
+    input,
+    content: [{ type: "text", text: "exit 1" }],
+    isError: true,
+  });
+  const call = async () => runtime.emit("tool_call", {
+    type: "tool_call",
+    toolName: "bash",
+    toolCallId: "call",
+    input,
+  }) as { block?: boolean } | undefined;
+  await failed();
+  assert.equal(await call(), undefined, "repeat guard is disabled by default");
+  const toggle = runtime.settings().find((entry) => entry.id === "qol.repeatGuard");
+  assert.ok(toggle);
+  assert.match(toggle.label, /off$/);
+  await toggle.open(runtime.ctx);
+  assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
+    ...initial, qol: { ...initial.qol, repeatGuard: true },
+  });
+  assert.match(runtime.settings().find((entry) => entry.id === "qol.repeatGuard")!.label, /on$/);
+  await failed();
+  assert.equal((await call())?.block, true, "enabling the setting blocks identical retries");
+  await runtime.shutdown("new");
+
+  const restarted = f.runtime();
+  await restarted.start("new");
+  assert.match(restarted.settings().find((entry) => entry.id === "qol.repeatGuard")!.label, /on$/);
+  await restarted.settings().find((entry) => entry.id === "qol.repeatGuard")!.open(restarted.ctx);
+  assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
+    ...initial, qol: { ...initial.qol, repeatGuard: false },
+  });
+  await restarted.shutdown();
+  assert.deepEqual(f.notifications, []);
+});
+
+async function waitFor(check: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("condition was not met in time");
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+  }
+}
+
+function processGone(pid: number): boolean {
+  return !existsSync(`/proc/${pid}`);
+}
+
+const linux = process.platform === "linux";
+
+async function startBackgroundJob(runtime: ReturnType<ReturnType<typeof fixture>["runtime"]>, pidFile: string): Promise<number> {
+  const tool = runtime.tool("bash");
+  assert.ok(tool);
+  await tool.execute(
+    "bg-call",
+    { command: `sleep 300 & echo $! > '${pidFile}'` },
+    undefined,
+    undefined,
+    runtime.ctx as never,
+  );
+  return Number(readFileSync(pidFile, "utf8").trim());
+}
+
+test("/jobs lists and kills tracked background jobs", { skip: !linux }, async (t) => {
+  const f = fixture(t);
+  const runtime = f.runtime("rpc");
+  await runtime.start();
+  const dir = mkdtempSync(join(tmpdir(), "qol-jobs-"));
+  const pidFile = join(dir, "bg.pid");
+  t.after(() => {
+    if (existsSync(pidFile)) {
+      try { process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGKILL"); } catch { /* already gone */ }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const pid = await startBackgroundJob(runtime, pidFile);
+  const jobs = runtime.command("jobs");
+  assert.ok(jobs);
+  await jobs.handler("", runtime.ctx);
+  assert.match(f.notifications.at(-1)!.message, new RegExp(`${pid} sleep 300`));
+  await jobs.handler(`kill ${pid}`, runtime.ctx);
+  assert.match(f.notifications.at(-1)!.message, new RegExp(`killed background job ${pid}`));
+  await waitFor(() => processGone(pid));
+  await jobs.handler("", runtime.ctx);
+  assert.equal(f.notifications.at(-1)!.message, "no background jobs");
+  await runtime.shutdown();
+});
+
+test("agent_settled kills tracked background jobs", { skip: !linux }, async (t) => {
+  const f = fixture(t);
+  const runtime = f.runtime("rpc");
+  await runtime.start();
+  const dir = mkdtempSync(join(tmpdir(), "qol-settle-"));
+  const pidFile = join(dir, "bg.pid");
+  t.after(() => {
+    if (existsSync(pidFile)) {
+      try { process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGKILL"); } catch { /* already gone */ }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const pid = await startBackgroundJob(runtime, pidFile);
+  assert.equal(processGone(pid), false);
+  await runtime.emit("agent_settled", { type: "agent_settled", aborted: false });
+  await waitFor(() => processGone(pid));
+  assert.equal(processGone(pid), true);
+  await runtime.shutdown();
 });

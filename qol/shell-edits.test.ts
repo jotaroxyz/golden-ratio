@@ -146,9 +146,25 @@ test("in-place sed and perl substitutions count literals once and omit unsupport
     [`sed -i -e 's/old/new/g' -e 's/first/second/' a.txt`, { path: "a.txt", added: 2, removed: 2 }],
     [`sed -i 's/old/new/; s/first/second/' a.txt`, { path: "a.txt", added: 2, removed: 2 }],
     [`perl -pi -e 's/old/new/g' a.txt`, { path: "a.txt", added: 1, removed: 1 }],
+    [`perl -i -pe "s/a/b/" f`, { path: "f", added: 1, removed: 1 }],
+    [`perl -pie 's/a/b/' f`, { path: "f", added: 1, removed: 1 }],
+    [`perl -i -pes/a/b/ f`, { path: "f", added: 1, removed: 1 }],
+    [`perl -i -E 's/a/b/' f`, { path: "f", added: 1, removed: 1 }],
     [`sed -i 's/old.*$/new/g' a.txt`, { path: "a.txt", added: 1 }],
     [`sed -i 'd' a.txt`, { path: "a.txt" }],
     [`perl -pi -e 'transform($_)' a.txt`, { path: "a.txt" }],
+  ] as const) assert.deepEqual(summarizeShellEdit(command), expected, command);
+});
+
+test("fd-prefixed redirects attach to the operator and stderr writes are not stdout edits", () => {
+  for (const [command, expected] of [
+    [`echo hi 2> f`, undefined],
+    [`echo hi 2>> f`, undefined],
+    [`echo hi 2>&1`, undefined],
+    [`echo hi 1> f`, { path: "f", added: 1 }],
+    [`echo hi &> f`, { path: "f", added: 1 }],
+    [`echo hi 2> err > out`, { path: "out", added: 1 }],
+    [`echo hi 2>&1 > out`, { path: "out", added: 1 }],
   ] as const) assert.deepEqual(summarizeShellEdit(command), expected, command);
 });
 

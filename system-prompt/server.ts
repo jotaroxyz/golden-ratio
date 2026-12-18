@@ -48,10 +48,10 @@ export async function startEditor(deps: {
       if (!(error instanceof ConfigError)) throw error;
       json(res, error.status, { error: error.message });
     }
-  }));
+  }, { publicPaths: ["/"] }));
   const port = await listenLoopback(server);
   return {
-    url: `http://127.0.0.1:${port}/?token=${token}`,
+    url: `http://127.0.0.1:${port}/#token=${encodeURIComponent(token)}`,
     close() {
       if (closed) return;
       closed = true;

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import { SessionManager, type CustomEntry, type SessionEntry, type SessionMessageEntry } from "@earendil-works/pi-coding-agent";
-import { METRICS_ENTRY, sessionMetrics } from "./metrics.ts";
+import { METRICS_ENTRY, sessionMetrics } from "../session.ts";
 
 const iso = (timestamp: number) => new Date(timestamp).toISOString();
 

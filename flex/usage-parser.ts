@@ -216,8 +216,6 @@ export function parseSessionBuffer(buf: Buffer): ParsedSession {
 	};
 }
 
-export const parseSession = (text: string): ParsedSession => parseSessionBuffer(Buffer.from(text, "utf8"));
-
 export const parseFilesLocal = (
 	files: readonly SessionFile[],
 ): Promise<Array<{ file: SessionFile; parsed: ParsedSession | undefined }>> =>

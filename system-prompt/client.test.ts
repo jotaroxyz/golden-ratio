@@ -167,9 +167,11 @@ function browser(width = 1400) {
 	}
 	const element = (id: string) => { const found = elements.get(id); assert.ok(found, `unknown element #${id}`); return found; };
 	const document = Object.assign(doc, { getElementById: element, createElement: (tag: string) => new Element(tag.toUpperCase(), doc), createTextNode: (text: string) => { const item = new Element("#TEXT", doc); item.textContent = text; return item; }, body: root });
-	const window = Object.assign(new Target(), { location: { origin, search: `?token=${encodeURIComponent(token)}&ignored=1` }, getComputedStyle: () => ({ lineHeight: width <= 620 ? "28px" : "26px" }), matchMedia: (query: string) => ({ matches: width <= Number(query.match(/\d+/)![0]) }) });
+	const location = { origin, pathname: "/", search: "?ignored=1", hash: `#token=${encodeURIComponent(token)}` };
+	const replaced: string[] = [];
+	const window = Object.assign(new Target(), { location, history: { replaceState(_state: unknown, _title: string, url: string) { replaced.push(url); location.hash = ""; } }, getComputedStyle: () => ({ lineHeight: width <= 620 ? "28px" : "26px" }), matchMedia: (query: string) => ({ matches: width <= Number(query.match(/\d+/)![0]) }) });
 	type Reply = { ok: boolean; status: number; json(): Promise<unknown> };
-	type FetchOptions = { method?: string; body?: string; cache?: string; credentials?: string; redirect?: string; referrerPolicy?: string };
+	type FetchOptions = { method?: string; body?: string; cache?: string; credentials?: string; redirect?: string; referrerPolicy?: string; headers?: Record<string, string> };
 	const requests: { url: URL; method: string; body: { config: PromptConfig; revision: string }; options: FetchOptions }[] = [];
 	const pending: { resolve(reply: Reply): void; reject(error: Error): void }[] = [];
 	const intervals: { handler(): void; ms: number }[] = [];
@@ -187,7 +189,7 @@ function browser(width = 1400) {
 	client.runInNewContext(context);
 	const probe = context.probe as { draft: PromptConfig; revision: string; composition: { prompt: string; blocks: { id: string; live: boolean }[] }; isDirty(): boolean; indentationEdit(text: string, start: number, end: number, outdent: boolean): { start: number; end: number; text: string; anchor: number; focus: number }; literalMatches(text: string, query: string, sensitive: boolean): number[] };
 	return {
-		element, document, window, requests, intervals, downloads, clipboard, probe,
+		element, document, window, replaced, requests, intervals, downloads, clipboard, probe,
 		async reply(body: unknown, status = 200, index = 0) { const next = pending.splice(index, 1)[0]; assert.ok(next, "expected pending request"); next.resolve({ ok: status >= 200 && status < 300, status, json: async () => body }); await flush(); },
 		async fail(index = 0) { const next = pending.splice(index, 1)[0]; assert.ok(next); next.reject(new Error(`network at ${origin}/api/config?token=${token}`)); await flush(); },
 		type(id: string, value: string) { const input = element(id); input.focus(); input.value = value; input.setSelectionRange(value.length, value.length); input.emit("input"); },
@@ -227,9 +229,12 @@ test("gates initial loading, retries failures, and authenticates only same-origi
 	assert.equal(ui.element("feedback-bar").hidden, true);
 	assert.equal(ui.guarded(), false);
 	assert.equal(ui.intervals[0]!.ms, 5000);
+	assert.equal(ui.window.location.hash, "");
+	assert.deepEqual(ui.replaced, ["/?ignored=1"]);
 	for (const request of ui.requests) {
 		assert.equal(request.url.origin, origin);
-		assert.deepEqual([...request.url.searchParams], [["token", token]]);
+		assert.deepEqual([...request.url.searchParams], []);
+		assert.equal(request.options.headers?.Authorization, `Bearer ${token}`);
 		assert.equal(request.options.cache, "no-store");
 		assert.equal(request.options.credentials, "same-origin");
 		assert.equal(request.options.redirect, "error");
@@ -514,7 +519,8 @@ test("changes, sources, and versions show actual data; recovery is local, undoab
 	ui.element("tab-versions").click(); ui.element("version-list").querySelector("button")!.click(); ui.confirm();
 	assert.equal(ui.requests.at(-1)!.url.pathname, "/api/history");
 	assert.equal(ui.requests.at(-1)!.url.searchParams.get("id"), "previous /+");
-	assert.equal(ui.requests.at(-1)!.url.searchParams.get("token"), token);
+	assert.equal(ui.requests.at(-1)!.url.searchParams.get("token"), null);
+	assert.equal(ui.requests.at(-1)!.options.headers?.Authorization, `Bearer ${token}`);
 	ui.type("editor", "typed while recovering");
 	const oldConfig = state().config; oldConfig.profiles[0]!.blocks[0]!.text = "historical";
 	await ui.reply({ config: oldConfig });

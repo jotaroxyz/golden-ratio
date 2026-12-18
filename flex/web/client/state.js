@@ -8,7 +8,13 @@
 /** @typedef {readonly [Period, string, string]} PeriodEntry */
 /** @typedef {readonly ["cacheRead" | "input" | "output" | "cacheWrite" | "reasoning", string, string]} MixEntry */
 
-export const token = new URLSearchParams(location.search).get("token") || "";
+const fragment = new URLSearchParams(location.hash.replace(/^#/, ""));
+export const token = fragment.get("token") || "";
+if (token) {
+	fragment.delete("token");
+	const remaining = fragment.toString();
+	history.replaceState(null, "", `${location.pathname}${location.search}${remaining ? `#${remaining}` : ""}`);
+}
 /**
  * @template {keyof Elements} Id
  * @param {Id} id
@@ -96,8 +102,12 @@ const heroAnim = { raf: 0, tokens: 0, cost: 0, initialized: false };
  * @returns {Promise<import("./client.d.ts").PanelApiResult>}
  */
 export const api = async (path, body) => {
-	const init = body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
-	const response = await fetch(`${path}?token=${encodeURIComponent(token)}`, init);
+	/** @type {Record<string, string>} */
+	const headers = token ? { Authorization: `Bearer ${token}` } : {};
+	const init = body === undefined
+		? { headers }
+		: { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) };
+	const response = await fetch(path, init);
 	const data = await response.json().catch(() => ({}));
 	if (!response.ok) throw new Error(data.error || `request failed (${response.status})`);
 	return data;

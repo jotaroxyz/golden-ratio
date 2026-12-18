@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   Container,
+  Editor,
   ScrollView,
   Spacer,
   TuiAltScreen,
@@ -25,7 +26,11 @@ import {
 
 // Every private host detail piutify and qol depend on lives in this adapter.
 
-/** native TUI children ordered transcript, pending, status, prompt dock, editor, below, footer. */
+/**
+ * Compatibility aliases for callers that still index the native child array directly.
+ * host.ts discovers the dock and editor structurally; these positions stay truthful only
+ * inside the supported pi range declared in package.json.
+ */
 export const TUI_CHILD_COUNT = 7;
 export const TRANSCRIPT_CHILD = 0;
 export const PROMPT_DOCK_CHILD = 3;
@@ -67,42 +72,162 @@ const unsupportedDock = () => new Error("piutify: unsupported native input dock 
 export interface DockHost {
   readonly children: Container[];
   readonly above: Container;
-}
-
-export function dockHost(tui: TUI): DockHost | undefined {
-  const children = [...tui.children];
-  if (children.length !== TUI_CHILD_COUNT || new Set(children).size !== TUI_CHILD_COUNT) return undefined;
-  const containers = children.filter((child): child is Container => child instanceof Container);
-  if (containers.length !== TUI_CHILD_COUNT) return undefined;
-  const above = containers[PROMPT_DOCK_CHILD];
-  if (!above || above.render !== Container.prototype.render || above.handleMouse !== Container.prototype.handleMouse || !Object.isExtensible(above)) {
-    return undefined;
-  }
-  for (const key of ["render", "handleMouse"] as const) {
-    const descriptor = Object.getOwnPropertyDescriptor(above, key);
-    if (descriptor && !descriptor.configurable) return undefined;
-  }
-  return { children: containers, above };
+  readonly editor: Container;
 }
 
 const isArray = (value: unknown): value is readonly unknown[] => Array.isArray(value);
 
-export function dockEditorEntry(tui: TUI, root: unknown): StackEntry | undefined {
-  // pi 1.8 has no public layout-root getter; validate the whole native dock before editing it.
+function asStackEntry(value: unknown): StackEntry | undefined {
+  if (typeof value !== "object" || value === null || !("component" in value)) return undefined;
+  const component: unknown = value.component;
+  if (typeof component !== "object" || component === null) return undefined;
+  return value as StackEntry;
+}
+
+function stackNode(component: Component): { entries: StackEntry[] } | undefined {
+  const node = describe(component);
+  if (node?.type !== "vstack" || node.gap !== 0 || !isArray(node.entries)) return undefined;
+  const entries: StackEntry[] = [];
+  for (const value of node.entries) {
+    const entry = asStackEntry(value);
+    if (!entry) return undefined;
+    entries.push(entry);
+  }
+  return { entries };
+}
+
+function* layoutComponents(component: Component): Generator<Component> {
+  const seen = new Set<Component>();
+  const visit = function* (current: Component): Generator<Component> {
+    if (seen.has(current)) return;
+    seen.add(current);
+    yield current;
+    const node = describe(current);
+    if (!node || !isArray(node.entries)) return;
+    for (const value of node.entries) {
+      const entry = asStackEntry(value);
+      if (entry) yield* visit(entry.component);
+    }
+  };
+  yield* visit(component);
+}
+
+function isEditorComponent(component: Component): boolean {
+  if (component instanceof Editor) return true;
+  const candidate = component as unknown as Record<string, unknown>;
+  return typeof candidate.getText === "function" && typeof candidate.setText === "function" &&
+    typeof candidate.handleInput === "function";
+}
+
+function subtreeHasEditor(component: Component): boolean {
+  if (isEditorComponent(component)) return true;
+  if (!(component instanceof Container)) return false;
+  return component.children.some((child) => subtreeHasEditor(child));
+}
+
+/** Locate the native direct child that holds the active editor by identity, not child index. */
+function findEditorChild(tui: TUI): Container | undefined {
+  const matches = tui.children.filter((child): child is Container => child instanceof Container && subtreeHasEditor(child));
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) return undefined;
+  // Fixtures and custom editors without an Editor instance still follow the supported native order.
+  const fallback = tui.children[EDITOR_CHILD];
+  return fallback instanceof Container ? fallback : undefined;
+}
+
+function isPatchableContainer(component: Container | undefined): component is Container {
+  if (!component) return false;
+  if (component.render !== Container.prototype.render || component.handleMouse !== Container.prototype.handleMouse || !Object.isExtensible(component)) {
+    return false;
+  }
+  for (const key of ["render", "handleMouse"] as const) {
+    const descriptor = Object.getOwnPropertyDescriptor(component, key);
+    if (descriptor && !descriptor.configurable) return false;
+  }
+  return true;
+}
+
+function startsWithNativeSpacer(container: Container): boolean {
+  const first = container.children[0];
+  return first instanceof Spacer && first.constructor === Spacer && first.render === Spacer.prototype.render;
+}
+
+function findAboveFromRoot(tui: TUI, editor: Container): Container | undefined {
+  const root = layoutRoot(tui);
   if (!(root instanceof VStack)) return undefined;
-  const node = describe(root);
-  if (node?.type !== "vstack" || node.gap !== 0 || !isArray(node.entries) || node.entries.length !== 2) return undefined;
-  const transcript = node.entries[0]?.component;
-  const dock = node.entries[1]?.component;
-  if (!(transcript instanceof ScrollView) || describe(transcript)?.component !== tui.children[TRANSCRIPT_CHILD] || !(dock instanceof VStack)) {
-    return undefined;
+  const entry = dockEditorEntry(tui, root);
+  if (!entry || entry.component !== editor) return undefined;
+  const rootStack = stackNode(root);
+  if (!rootStack) return undefined;
+  for (const rootEntry of rootStack.entries) {
+    if (!(rootEntry.component instanceof VStack)) continue;
+    const dockStack = stackNode(rootEntry.component);
+    if (!dockStack) continue;
+    const index = dockStack.entries.indexOf(entry);
+    if (index < 0) continue;
+    const candidate = dockStack.entries[index - 1]?.component;
+    return candidate instanceof Container && isPatchableContainer(candidate) ? candidate : undefined;
   }
-  const layout = describe(dock);
-  if (layout?.type !== "vstack" || layout.gap !== 0 || !isArray(layout.entries) || layout.entries.length !== 6 ||
-      layout.entries.some((entry: unknown, index) => !entry || typeof entry !== "object" || !("component" in entry) || entry.component !== tui.children[index + 1])) {
-    return undefined;
+  return undefined;
+}
+
+/** The widget-above container keeps its identity even when the native child array is reordered. */
+function findAboveContainer(tui: TUI, children: readonly Container[], editor: Container): Container | undefined {
+  const fromRoot = findAboveFromRoot(tui, editor);
+  if (fromRoot) return fromRoot;
+  const spaced = children.filter((child) => child !== editor && isPatchableContainer(child) && startsWithNativeSpacer(child));
+  if (spaced.length === 1) return spaced[0];
+  const predecessor = children[children.indexOf(editor) - 1];
+  return isPatchableContainer(predecessor) ? predecessor : undefined;
+}
+
+export function dockHost(tui: TUI): DockHost | undefined {
+  const children = [...tui.children];
+  if (children.length === 0 || new Set(children).size !== children.length) return undefined;
+  if (!children.every((child): child is Container => child instanceof Container)) return undefined;
+  const editor = findEditorChild(tui);
+  if (!editor) return undefined;
+  const above = findAboveContainer(tui, children, editor);
+  if (!above) return undefined;
+  return { children, above, editor };
+}
+
+export function dockEditorEntry(tui: TUI, root: unknown): StackEntry | undefined {
+  // pi has no public layout-root getter; locate the transcript and dock structurally before editing them.
+  if (!(root instanceof VStack)) return undefined;
+  const rootStack = stackNode(root);
+  if (!rootStack) return undefined;
+  const directChildren = new Set<Component>(tui.children);
+  let transcript: ScrollView | undefined;
+  let dock: VStack | undefined;
+  for (const entry of rootStack.entries) {
+    const component = entry.component;
+    if (component instanceof ScrollView) {
+      const scroll = describe(component);
+      if (scroll?.type !== "scroll" || !scroll.component || !directChildren.has(scroll.component) || transcript) return undefined;
+      transcript = component;
+    } else if (component instanceof VStack) {
+      if (dock) return undefined;
+      dock = component;
+    } else {
+      return undefined;
+    }
   }
-  return layout.entries.find((entry) => entry.component === tui.children[EDITOR_CHILD]);
+  if (!transcript || !dock) return undefined;
+  const layout = stackNode(dock);
+  if (!layout || layout.entries.length < 4) return undefined;
+  const editorChild = findEditorChild(tui);
+  if (!editorChild) return undefined;
+  const transcriptChild = describe(transcript)?.component;
+  const seen = new Set<Component>();
+  let editorEntry: StackEntry | undefined;
+  for (const entry of layout.entries) {
+    const component = entry.component;
+    if (!directChildren.has(component) || seen.has(component) || component === transcriptChild) return undefined;
+    seen.add(component);
+    if (component === editorChild) editorEntry = entry;
+  }
+  return editorEntry;
 }
 
 export function bindLayoutEntryBasis(component: Component, index: number, basis: () => number): void {
@@ -314,16 +439,41 @@ function hookRegistry<L>(install: (listeners: Map<Component, L>) => () => void):
 export type DockMountListener = (tui: TuiAltScreen, root: Component) => Component;
 export type DockRenderListener = (tui: TuiMainScreen, width: number, render: Component["render"]) => readonly string[];
 
+function listenerFor<L>(listeners: Map<Component, L>, tui: TUI, root?: Component): L | undefined {
+  const editor = findEditorChild(tui);
+  if (editor) {
+    const listener = listeners.get(editor);
+    if (listener) return listener;
+  }
+  for (const child of tui.children) {
+    const listener = listeners.get(child);
+    if (listener) return listener;
+  }
+  if (root) {
+    for (const component of layoutComponents(root)) {
+      const listener = listeners.get(component);
+      if (listener) return listener;
+    }
+  }
+  return undefined;
+}
+
 const mountRegistry = hookRegistry<DockMountListener>((listeners) => {
   const prototype = TuiAltScreen.prototype;
   const descriptor = Object.getOwnPropertyDescriptor(prototype, "setLayoutRoot");
-  if (!descriptor?.writable || typeof descriptor.value !== "function") throw unsupportedDock();
-  return replaceMethod<TuiAltScreen, [Component | undefined], void>(prototype, "setLayoutRoot", (original) =>
-    function (this: TuiAltScreen, root: Component | undefined) {
-      const editor = this.children[EDITOR_CHILD];
-      if (root && editor) root = listeners.get(editor)?.(this, root) ?? root;
-      original.call(this, root);
-    });
+  if (!descriptor?.writable || typeof descriptor.value !== "function") return () => {};
+  try {
+    return replaceMethod<TuiAltScreen, [Component | undefined], void>(prototype, "setLayoutRoot", (original) =>
+      function (this: TuiAltScreen, root: Component | undefined) {
+        if (root) {
+          const listener = listenerFor(listeners, this, root);
+          if (listener) root = listener(this, root);
+        }
+        original.call(this, root);
+      });
+  } catch {
+    return () => {};
+  }
 });
 
 export function watchDockMount(editor: Component, listener: DockMountListener): () => void {
@@ -333,13 +483,16 @@ export function watchDockMount(editor: Component, listener: DockMountListener): 
 const renderRegistry = hookRegistry<DockRenderListener>((listeners) => {
   const prototype = TuiMainScreen.prototype;
   const descriptor = Object.getOwnPropertyDescriptor(prototype, "render");
-  if ((descriptor && !descriptor.configurable) || !Object.isExtensible(prototype)) throw unsupportedDock();
-  return replaceMethod<TuiMainScreen, [number], readonly string[]>(prototype, "render", (original) =>
-    function (this: TuiMainScreen, width: number) {
-      const editor = this.children[EDITOR_CHILD];
-      const listener = editor && listeners.get(editor);
-      return listener ? listener(this, width, original) : original.call(this, width);
-    }, () => ({ configurable: true, writable: true }));
+  if ((descriptor && !descriptor.configurable) || !Object.isExtensible(prototype)) return () => {};
+  try {
+    return replaceMethod<TuiMainScreen, [number], readonly string[]>(prototype, "render", (original) =>
+      function (this: TuiMainScreen, width: number) {
+        const listener = listenerFor(listeners, this);
+        return listener ? listener(this, width, original) : original.call(this, width);
+      }, () => ({ configurable: true, writable: true }));
+  } catch {
+    return () => {};
+  }
 });
 
 export function watchDockRender(editor: Component, listener: DockRenderListener): () => void {

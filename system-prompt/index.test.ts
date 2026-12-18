@@ -31,17 +31,27 @@ async function isolated(run: (root: string) => Promise<void>) {
   }
 }
 
+function editorToken(editor: string): string {
+  return new URLSearchParams(new URL(editor).hash.replace(/^#/, "")).get("token") ?? "";
+}
+
 function endpoint(editor: string, path: string): string {
-  const url = new URL(path, editor);
-  for (const [key, value] of new URL(editor).searchParams) url.searchParams.set(key, value);
-  return url.href;
+  const base = new URL(editor);
+  base.hash = "";
+  base.search = "";
+  return new URL(path, base).href;
+}
+
+function withAuth(editor: string, init: RequestInit = {}): RequestInit {
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${editorToken(editor)}` };
+  return { ...init, headers };
 }
 
 const request = (url: string, init?: RequestInit) => fetch(url, { ...init, signal: AbortSignal.timeout(5000) });
-const post = (url: string, value: unknown) => request(endpoint(url, "/api/config"), {
+const post = (url: string, value: unknown) => request(endpoint(url, "/api/config"), withAuth(url, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value),
-});
-const stateAt = async (url: string) => await (await request(endpoint(url, "/api/state"))).json() as EditorState;
+}));
+const stateAt = async (url: string) => await (await request(endpoint(url, "/api/state"), withAuth(url))).json() as EditorState;
 
 function editorUrl(session: AgentSession): string {
   const message = session.messages.findLast((item) => item.role === "custom" && item.customType === "system-prompt");
@@ -60,18 +70,51 @@ test("authenticated workspace routes assemble both clients, validate saves, dete
     const editor = await startEditor({ state: async () => ({ ...await loadConfig(), snapshot, applied: null }), save: saveConfig, history: loadRevision });
     try {
       const origin = new URL(editor.url).origin;
-      for (const route of ["/", "/api/state", "/api/history"]) assert.equal((await request(`${origin}${route}`)).status, 403);
+      const token = editorToken(editor.url);
+      assert.ok(token);
+      assert.equal(new URL(editor.url).searchParams.get("token"), null);
+      assert.match(editor.url, /#token=/);
+      for (const route of ["/api/state", "/api/history"]) {
+        assert.equal((await request(`${origin}${route}`)).status, 403);
+        assert.equal((await request(`${origin}${route}?token=${encodeURIComponent(token)}`)).status, 403, "tokens in URLs must not authenticate");
+      }
       assert.equal((await request(`${origin}/api/config`, { method: "POST", body: "{}" })).status, 403);
+      const authenticated = await request(`${origin}/api/state`, withAuth(editor.url));
+      assert.equal(authenticated.status, 200);
+      const setCookie = authenticated.headers.get("set-cookie") ?? "";
+      assert.match(setCookie, /HttpOnly/i);
+      assert.match(setCookie, /SameSite=Strict/i);
+      const cookie = setCookie.split(";")[0]!;
+      assert.equal((await request(`${origin}/api/state`, { headers: { cookie } })).status, 200);
+      assert.equal((await request(`${origin}/api/history?id=absent`, { headers: { cookie } })).status, 404);
       const page = await request(editor.url);
       assert.equal(page.status, 200);
       assert.equal(page.headers.get("cache-control"), "no-store");
       assert.equal(page.headers.get("referrer-policy"), "no-referrer");
       assert.equal(page.headers.get("x-frame-options"), "DENY");
+      const csp = page.headers.get("content-security-policy") ?? "";
+      assert.match(csp, /default-src 'none'/);
+      assert.match(csp, /script-src 'self'/);
+      assert.match(csp, /style-src 'self'/);
+      assert.doesNotMatch(csp, /unsafe-inline/);
       const html = await page.text();
-      assert.doesNotMatch(html, /__INLINE_(CSS|JS)__/);
-      const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
-      assert.ok(script);
-      new Script(script, { filename: "system-prompt-workbench.js" });
+      assert.doesNotMatch(html, /__PAGE_(?:STYLE|SCRIPT)__|__INLINE_(?:CSS|JS)__/);
+      assert.doesNotMatch(html, /<style[\s>]/);
+      const scriptTag = /<script\s+src="([^"]+)"\s+defer><\/script>/.exec(html);
+      assert.ok(scriptTag);
+      const scriptPath = scriptTag[1]!;
+      assert.ok(scriptPath.startsWith("/assets/"), "page must load scripts as static assets");
+      const scriptResponse = await request(`${origin}${scriptPath}`);
+      assert.equal(scriptResponse.status, 200);
+      assert.match(scriptResponse.headers.get("content-type") ?? "", /javascript/);
+      new Script(await scriptResponse.text(), { filename: "system-prompt-workbench.js" });
+      const styleTag = /<link\s+rel="stylesheet"\s+href="([^"]+)">/.exec(html);
+      assert.ok(styleTag);
+      const stylePath = styleTag[1]!;
+      assert.ok(stylePath.startsWith("/assets/"), "page must load styles as static assets");
+      const styleResponse = await request(`${origin}${stylePath}`);
+      assert.equal(styleResponse.status, 200);
+      assert.match(styleResponse.headers.get("content-type") ?? "", /text\/css/);
       const initial = await stateAt(editor.url);
       assert.equal(initial.config.version, 2);
       assert.equal(initial.config.enabled, false);
@@ -79,8 +122,9 @@ test("authenticated workspace routes assemble both clients, validate saves, dete
       for (const value of [null, [], {}, { enabled: true, prompt: "old API shape" }, { config: initial.config }]) {
         assert.equal((await post(editor.url, value)).status, 400);
       }
-      assert.equal((await request(endpoint(editor.url, "/api/config"), { method: "POST", body: "{broken" })).status, 400);
-      assert.equal((await request(endpoint(editor.url, "/missing"))).status, 404);
+      assert.equal((await request(endpoint(editor.url, "/api/config"), withAuth(editor.url, { method: "POST", body: "{broken" }))).status, 400);
+      assert.equal((await request(endpoint(editor.url, "/missing"))).status, 403);
+      assert.equal((await request(endpoint(editor.url, "/missing"), withAuth(editor.url))).status, 404);
       const config = structuredClone(initial.config);
       const prompt = `  </textarea><script>literal()</script> {{literal}}\n${"界".repeat(100_000)}\n `;
       config.enabled = true;
@@ -92,11 +136,11 @@ test("authenticated workspace routes assemble both clients, validate saves, dete
       assert.deepEqual(saved.config, config);
       assert.deepEqual((await loadConfig()).config, config);
       assert.equal((await post(editor.url, { config: initial.config, revision: initial.revision })).status, 409);
-      const recovered = await request(endpoint(editor.url, `/api/history?id=${saved.history[0]!.id}`));
+      const recovered = await request(endpoint(editor.url, `/api/history?id=${saved.history[0]!.id}`), withAuth(editor.url));
       assert.equal(recovered.status, 200);
       assert.deepEqual(await recovered.json(), { config: initial.config });
-      assert.equal((await request(endpoint(editor.url, "/api/history?id=absent"))).status, 404);
-      assert.equal((await request(endpoint(editor.url, "/api/config"), { method: "POST", body: "x".repeat(4 * 1024 * 1024 + 1) })).status, 413);
+      assert.equal((await request(endpoint(editor.url, "/api/history?id=absent"), withAuth(editor.url))).status, 404);
+      assert.equal((await request(endpoint(editor.url, "/api/config"), withAuth(editor.url, { method: "POST", body: "x".repeat(4 * 1024 * 1024 + 1) }))).status, 413);
       assert.deepEqual((await loadConfig()).config, config, "invalid requests must preserve the winning configuration");
     } finally { editor.close(); editor.close(); }
     await assert.rejects(request(editor.url));

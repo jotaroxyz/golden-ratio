@@ -9,11 +9,11 @@ import {
 	DefaultResourceLoader, SettingsManager,
 	type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { readConfig, updateConfig } from "../../config.ts";
-import settings from "../../settings/index.ts";
-import flex from "../index.ts";
-import { listProcesses } from "../processes.ts";
-import { isRecord } from "../../util.ts";
+import { readConfig, updateConfig } from "../config.ts";
+import settings from "../settings/index.ts";
+import flex from "./index.ts";
+import { listProcesses } from "./processes.ts";
+import { isRecord } from "../util.ts";
 
 // lifecycle events use different payload shapes; this harness forwards them unchanged.
 type Hook = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -74,7 +74,7 @@ test("the bundle manifest exposes one golden-ratio entry", { timeout: 15000 }, a
 		const resources = new DefaultResourceLoader({
 			cwd: root, agentDir: root, noContextFiles: true,
 			settingsManager: SettingsManager.inMemory({ packages: [] }),
-			additionalExtensionPaths: [fileURLToPath(new URL("../../", import.meta.url))],
+			additionalExtensionPaths: [fileURLToPath(new URL("../", import.meta.url))],
 		});
 		await resources.reload();
 		assert.deepEqual(resources.getExtensions().errors, []);

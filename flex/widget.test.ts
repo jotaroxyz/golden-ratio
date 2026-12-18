@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_CONFIG, DEFAULT_WIDGET, generateWidgetKey, sanitizeConfig, sanitizeWidget } from "../config.ts";
-import { buildPanelState } from "../panel-state.ts";
-import { buildWidgetPayload, startWidgetServer, widgetLocalUrl, WIDGET_PATH } from "../widget.ts";
-import { startPanel } from "../web/server.ts";
-import type { UsageTotals } from "../totals.ts";
-import type { VariableContext } from "../variables.ts";
+import { DEFAULT_CONFIG, DEFAULT_WIDGET, generateWidgetKey, sanitizeConfig, sanitizeWidget } from "./config.ts";
+import { buildPanelState } from "./panel-state.ts";
+import { buildWidgetPayload, startWidgetServer, widgetLocalUrl, WIDGET_PATH } from "./widget.ts";
+import { startPanel } from "./web/server.ts";
+import type { UsageTotals } from "./totals.ts";
+import type { VariableContext } from "./variables.ts";
 
 const totals = (overrides: Partial<UsageTotals> = {}): UsageTotals => ({
 	input: 0,
@@ -171,15 +171,31 @@ test("panel state carries the widget endpoint and panel widget route rotates wit
 	assert.equal(bare.widget.running, false);
 	assert.equal(bare.widget.url, "");
 
+	const panelToken = (url: string) => new URLSearchParams(new URL(url).hash.replace(/^#/, "")).get("token") ?? "";
+	const widgetPost = (token: string) => ({
+		method: "POST",
+		headers: { "content-type": "application/json", Authorization: `Bearer ${token}` },
+		body: JSON.stringify({ action: "regenerate" }),
+	});
 	const panel = await startPanel({ state: async () => ({ ok: true }), save: async () => ({ ok: true }), source: async () => ({ ok: true }), reconnect: () => {} });
 	const url = new URL(panel.url);
 	try {
-		const token = url.searchParams.get("token");
-		const missing = await fetch(`${url.origin}/api/widget?token=${token}`, {
+		const token = panelToken(panel.url);
+		assert.ok(token);
+		assert.equal(url.searchParams.get("token"), null);
+		assert.match(panel.url, /#token=/);
+		const unauthenticated = await fetch(`${url.origin}/api/widget`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({ action: "regenerate" }),
 		});
+		assert.equal(unauthenticated.status, 403);
+		assert.equal((await fetch(`${url.origin}/api/widget?token=${encodeURIComponent(token)}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ action: "regenerate" }),
+		})).status, 403, "tokens in URLs must not authenticate");
+		const missing = await fetch(`${url.origin}/api/widget`, widgetPost(token));
 		assert.equal(missing.status, 501);
 	} finally {
 		panel.close();
@@ -194,12 +210,10 @@ test("panel state carries the widget endpoint and panel widget route rotates wit
 	});
 	const rotatingUrl = new URL(rotating.url);
 	try {
-		const token = rotatingUrl.searchParams.get("token");
-		const rotated = await fetch(`${rotatingUrl.origin}/api/widget?token=${token}`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ action: "regenerate" }),
-		});
+		const token = panelToken(rotating.url);
+		assert.ok(token);
+		assert.equal(rotatingUrl.searchParams.get("token"), null);
+		const rotated = await fetch(`${rotatingUrl.origin}/api/widget`, widgetPost(token));
 		assert.equal(rotated.status, 200);
 		assert.deepEqual(await rotated.json(), { ok: true, key: "rotated" });
 	} finally {

@@ -35,6 +35,7 @@ To add a subsystem, export its descriptor from its entry module and add it to `S
 | `/gr`, `/golden-ratio` | settings menu. `/gr piutify` opens one group; `/gr piutify.sidebar off` acts directly. tab completes item ids and their arguments. |
 | `/persona` | select the main-agent persona; `/persona <name>` applies one, `none` clears it |
 | `/subagents` | view, resume, or interrupt subagents |
+| `/jobs` | list background jobs; `/jobs kill [pid]` terminates them |
 | `/system-prompt` | open the system prompt workbench |
 | `ctrl+shift+b` | focus or unfocus the piutify sidebar, enabling it if needed |
 
@@ -61,6 +62,8 @@ qol:
 
 - `qol.history` — persistent prompt history
 - `qol.shellEdits` — shell edit counts
+- `qol.bashqol` — shell argument aliases, 300s default timeout, ANSI stripping, progress cleanup, repeated-line folding, and PowerShell parity on Windows. Background jobs are preserved on timeout and tracked by `/jobs` on Linux only; on other platforms `/jobs` stays empty and timeouts kill the whole command instead of preserving background jobs
+- `qol.repeatGuard` — block an identical retry of the last failed tool call until new input or a successful tool result (off by default)
 
 flex:
 

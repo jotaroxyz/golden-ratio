@@ -181,12 +181,44 @@ function substitution(expression: string, result: ShellEditSummary): void {
   if (!/[&$]|\\[1-9]/.test(newText)) count(result, "added", unescape(newText));
 }
 
-function shellSummary(words: string[], body?: string): ShellEditSummary | undefined {
+function redirectSpec(word: string): { file: boolean; stdout: boolean } | undefined {
+  if (/^[0-9]*>&[0-9-]+$/.test(word)) return { file: false, stdout: false };
+  if (/^&>>?$/.test(word)) return { file: true, stdout: true };
+  const match = /^([0-9]*)(>>?)$/.exec(word);
+  if (!match) return undefined;
+  return { file: true, stdout: (match[1] || "1") === "1" };
+}
+
+function shellSummary(input: string[], body?: string): ShellEditSummary | undefined {
+  const markerIndex = input.findIndex((word) => word === "<<" || word === "<<-");
+  const marker = markerIndex < 0 ? "" : (input[markerIndex + 1] ?? "");
+  let stdoutRedirect: string | undefined;
+  let hasStdoutRedirect = false;
+  const words: string[] = input[0] === undefined ? [] : [input[0]];
+  for (let index = 1; index < input.length; index++) {
+    const word = input[index] ?? "";
+    if (word === "<<" || word === "<<-") {
+      index++;
+      continue;
+    }
+    const redirect = redirectSpec(word);
+    if (redirect !== undefined) {
+      if (redirect.file) {
+        const target = input[index + 1];
+        index++;
+        if (redirect.stdout) {
+          hasStdoutRedirect = true;
+          stdoutRedirect = target;
+        }
+      }
+      continue;
+    }
+    words.push(word);
+  }
   const executable = shellLiteral(words[0])?.split("/").at(-1) ?? "";
   const python = /^python(?:\d+(?:\.\d+)*)?$/.test(executable);
   const node = executable === "node";
   let script: ShellEditSummary | undefined;
-  const marker = words[words.findIndex((word) => word === "<<" || word === "<<-") + 1] ?? "";
   if (python || node) {
     const flag = words.findIndex((word) => python ? word === "-c" : word === "-e" || word === "--eval");
     const raw = flag < 0 ? undefined : words[flag + 1];
@@ -207,11 +239,17 @@ function shellSummary(words: string[], body?: string): ShellEditSummary | undefi
       const word = words[index] ?? "";
       if (word === "-i" && shellLiteral(words[index + 1]) === "") {
         index++;
-      } else if (word === "-e" || word === "--expression") {
+      } else if (word === "-e" || word === "--expression" || (executable === "perl" && word === "-E")) {
         const expression = shellLiteral(words[++index]);
         if (expression !== undefined) expressions.push(expression);
       } else if (word.startsWith("--expression=")) {
         const expression = shellLiteral(word.slice(13));
+        if (expression !== undefined) expressions.push(expression);
+      } else if (executable === "perl" && /^-[^-]*[eE]/.test(word)) {
+        const bundle = word.slice(1);
+        const flag = bundle.search(/[eE]/);
+        const attached = bundle.slice(flag + 1);
+        const expression = shellLiteral(attached || words[++index]);
         if (expression !== undefined) expressions.push(expression);
       } else if (!word.startsWith("-")) {
         const literal = shellLiteral(word);
@@ -226,13 +264,12 @@ function shellSummary(words: string[], body?: string): ShellEditSummary | undefi
       for (const part of expression.split(";")) substitution(part.trim(), script);
     }
   }
-  const redirect = words.findIndex((word) => word === ">" || word === ">>");
-  if (redirect < 0) return script;
+  if (!hasStdoutRedirect) return script;
   const result: ShellEditSummary = {};
-  const path = shellLiteral(words[redirect + 1]);
+  const path = shellLiteral(stdoutRedirect);
   if (path === "/dev/null" || path === "/dev/stdout" || path === "/dev/stderr") return script;
   if (path !== undefined) result.path = path;
-  const args = words.slice(1, redirect).filter((word, index, all) => word !== "<<" && word !== "<<-" && all[index - 1] !== "<<" && all[index - 1] !== "<<-");
+  const args = words.slice(1);
   let content: string | undefined;
   if (executable === "cat" && body !== undefined) {
     if (/^['"]/.test(marker) || !/[$`\\]/.test(body)) content = body;
@@ -257,7 +294,7 @@ function shellSummary(words: string[], body?: string): ShellEditSummary | undefi
 }
 
 export function summarizeShellEdit(command: string): ShellEditSummary | undefined {
-  const tokens = /#[^\n]*|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s'"<>;&|]+|<<-?|>>?|[;&|\n]/g;
+  const tokens = /#[^\n]*|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[0-9]*>&[0-9-]+|&>>?|(?:[0-9]+)?>>?|<<-?|[^\s'"<>;&|]+|[;&|\n]/g;
   const summaries: ShellEditSummary[] = [];
   let words: string[] = [];
   for (let match; (match = tokens.exec(command));) {

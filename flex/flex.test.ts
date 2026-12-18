@@ -4,23 +4,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { Script } from "node:vm";
-import { subagentSessionsDir } from "../../paths.ts";
-import { DEFAULT_CONFIG, DEFAULT_PRESENCE, sanitizeConfig, sanitizePresence } from "../config.ts";
-import { compactTokens, dateKey, formatCost, renderTemplate } from "../../format.ts";
-import { createPresenceLock } from "../lock.ts";
-import { buildPanelState } from "../panel-state.ts";
-import { buildActivity, remainingFrames } from "../presence.ts";
-import { listProcesses, publish, selectProcess, type ProcessInfo } from "../processes.ts";
-import { gitBranch } from "../runtime.ts";
-import { isRecord } from "../../util.ts";
-import { listSessionFiles, projectKey, sameSessionRevision } from "../sessions.ts";
-import { transcriptTotals, usageTotal } from "../totals.ts";
-import { createUsageStore } from "../usage.ts";
-import { parseSession } from "../usage-parser.ts";
-import { buildSessionReview, type SessionSummary } from "../session-stats.ts";
-import { buildVariables, VARIABLE_INFO } from "../variables.ts";
-import { startPanel } from "../web/server.ts";
-import { buildHeatmapSlots, cents, compact, heatmapLevel, localDateKey, substituteTemplate } from "../web/client/format.js";
+import { subagentSessionsDir } from "../paths.ts";
+import { DEFAULT_CONFIG, DEFAULT_PRESENCE, sanitizeConfig, sanitizePresence } from "./config.ts";
+import { compactTokens, dateKey, formatCost, renderTemplate } from "../format.ts";
+import { createPresenceLock } from "../storage.ts";
+import { buildPanelState } from "./panel-state.ts";
+import { buildActivity, remainingFrames } from "./presence.ts";
+import { listProcesses, publish, selectProcess, type ProcessInfo } from "./processes.ts";
+import { gitBranch } from "./runtime.ts";
+import { isRecord } from "../util.ts";
+import { listSessionFiles, projectKey, sameSessionRevision } from "./sessions.ts";
+import { transcriptTotals, usageTotal } from "./totals.ts";
+import { createUsageStore } from "./usage.ts";
+import { parseSessionBuffer } from "./usage-parser.ts";
+import { buildSessionReview, type SessionSummary } from "./session-stats.ts";
+import { buildVariables, VARIABLE_INFO } from "./variables.ts";
+import { startPanel } from "./web/server.ts";
+import { buildHeatmapSlots, cents, compact, heatmapLevel, localDateKey, substituteTemplate } from "./web/client/format.js";
 
 const tempDirs: string[] = [];
 after(async () => {
@@ -42,6 +42,7 @@ const isolateAgentDir = (dir: string) => {
 	};
 };
 
+const parseSession = (text: string) => parseSessionBuffer(Buffer.from(text, "utf8"));
 const entry = (value: object) => JSON.stringify(value);
 const required = <T>(value: T | null | undefined): T => {
 	assert.ok(value !== undefined && value !== null);
@@ -570,20 +571,44 @@ test("a corrupt frame header stops parsing instead of looping forever", () => {
 	assert.equal(corrupt.rest.length, 0);
 });
 
-test("the panel rejects a wrong token and an oversized body", async () => {
+test("the panel rejects unauthenticated requests, a wrong token, and an oversized body", async () => {
 	const panel = await startPanel({ state: async () => ({ ok: true }), save: async () => ({ ok: true }), source: async () => ({ ok: true }), reconnect: () => {} });
-	const url = new URL(panel.url);
-	const withToken = (route: string) => `${url.origin}${route}?token=${url.searchParams.get("token")}`;
+	const parsed = new URL(panel.url);
+	const origin = parsed.origin;
+	const token = new URLSearchParams(parsed.hash.replace(/^#/, "")).get("token") ?? "";
+	const route = (path: string) => `${origin}${path}`;
+	const withAuth = (path: string, init: RequestInit = {}) => fetch(route(path), {
+		...init,
+		headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${token}` },
+	});
 	try {
-		const denied = await fetch(`${url.origin}/api/state?token=wrong`);
-		assert.equal(denied.status, 403);
-		const page = await fetch(withToken("/"));
+		assert.ok(token);
+		assert.equal(parsed.searchParams.get("token"), null);
+		assert.match(panel.url, /#token=/);
+		assert.equal((await fetch(route("/api/state"))).status, 403);
+		assert.equal((await fetch(route("/api/state"), { headers: { Authorization: "Bearer wrong" } })).status, 403);
+		assert.equal((await fetch(route(`/api/state?token=${encodeURIComponent(token)}`))).status, 403, "tokens in URLs must not authenticate");
+		const page = await fetch(route("/"));
 		assert.equal(page.status, 200);
 		const html = await page.text();
-		assert.doesNotMatch(html, /__INLINE_(CSS|JS)__/);
-		const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
-		assert.ok(script);
-		new Script(script, { filename: "flex-panel.js" });
+		assert.doesNotMatch(html, /__PAGE_(?:STYLE|SCRIPT)__|__INLINE_(?:CSS|JS)__/);
+		assert.doesNotMatch(html, /<style[\s>]/);
+		const scriptSrc = /<script\s+src="([^"]+)"\s+defer><\/script>/.exec(html)?.[1];
+		assert.ok(scriptSrc);
+		assert.ok(scriptSrc.startsWith("/assets/"));
+		const scriptResponse = await fetch(route(scriptSrc));
+		assert.equal(scriptResponse.status, 200);
+		assert.match(scriptResponse.headers.get("content-type") ?? "", /javascript/);
+		const scriptText = await scriptResponse.text();
+		new Script(scriptText, { filename: "flex-panel.js" });
+		assert.match(scriptText, /slide-ink/);
+		const styleSrc = /<link\s+rel="stylesheet"\s+href="([^"]+)">/.exec(html)?.[1];
+		assert.ok(styleSrc);
+		assert.ok(styleSrc.startsWith("/assets/"));
+		const styleResponse = await fetch(route(styleSrc));
+		assert.equal(styleResponse.status, 200);
+		assert.match(styleResponse.headers.get("content-type") ?? "", /text\/css/);
+		assert.match(await styleResponse.text(), /\.slide-ink/);
 		assert.match(html, /id="page-usage"/);
 		assert.match(html, /id="page-sessions"/);
 		assert.match(html, /id="page-presence"/);
@@ -596,7 +621,6 @@ test("the panel rejects a wrong token and an oversized body", async () => {
 		assert.match(html, /value="cumulative"/);
 		assert.match(html, /value="heatmap"/);
 		assert.match(html, /value="rhythm"/);
-		assert.match(html, /slide-ink/);
 		assert.match(html, /id="hero-cents"/);
 		assert.match(html, /name="breakdownView"/);
 		assert.match(html, /id="export-card"/);
@@ -604,10 +628,13 @@ test("the panel rejects a wrong token and an oversized body", async () => {
 		assert.doesNotMatch(html, /value="stacked"/);
 		assert.doesNotMatch(html, /value="trend"/);
 		assert.doesNotMatch(html, /name="chartMetric"/);
-		const state = await fetch(withToken("/api/state"));
+		const indexPage = await fetch(route("/index.html"));
+		assert.equal(indexPage.status, 200);
+		assert.equal(await indexPage.text(), html);
+		const state = await withAuth("/api/state");
 		assert.equal(state.status, 200);
 		assert.deepEqual(await state.json(), { ok: true });
-		const big = await fetch(withToken("/api/config"), { method: "POST", body: "x".repeat(300 * 1024) });
+		const big = await withAuth("/api/config", { method: "POST", body: "x".repeat(300 * 1024) });
 		assert.equal(big.status, 413);
 	} finally {
 		panel.close();

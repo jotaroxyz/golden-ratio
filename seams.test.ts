@@ -22,27 +22,27 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { Container, TuiAltScreen, TuiMainScreen, type TUI } from "@earendil-works/pi-tui";
-import agentsExtension from "../agents/index.ts";
-import { loadPersonas, parsePersona } from "../agents/personas.ts";
-import { blockedToolReason, personaPromptSection, personaToolSelection, PERSONA_SECTION, SUBAGENT_NOTE, SUBAGENTS_SECTION } from "../agents/policy.ts";
-import { Subagents } from "../agents/subagents.ts";
-import { configPath, readConfig, readSection, updateConfig, updateSection } from "../config.ts";
+import agentsExtension from "./agents/index.ts";
+import { loadPersonas, parsePersona } from "./agents/personas.ts";
+import { blockedToolReason, personaPromptSection, personaToolSelection, PERSONA_SECTION, SUBAGENT_NOTE, SUBAGENTS_SECTION } from "./agents/policy.ts";
+import { Subagents } from "./agents/subagents.ts";
+import { configPath, readConfig, readSection, updateConfig, updateSection } from "./config.ts";
 import {
   DEFAULT_CONFIG as DEFAULT_FLEX_CONFIG,
   loadConfigSnapshot as loadFlexSnapshot,
   sanitizeConfig as sanitizeFlexConfig,
   saveConfig as saveFlexConfig,
-} from "../flex/config.ts";
-import "../piutify/config.ts";
-import { installConversationColumn } from "../piutify/conversation.ts";
-import { installCompactDock } from "../piutify/dock.ts";
-import { sidebarCost } from "../piutify/sidebar.ts";
-import { installThinkingPanels } from "../piutify/thinking.ts";
-import { installCollapsedToolImages } from "../piutify/tools.ts";
-import { installUserPrompts } from "../piutify/user.ts";
-import { assemblePromptInputs, usePromptPipeline, type PromptInputs } from "../prompt.ts";
-import "../qol/index.ts";
-import { installHistory } from "../qol/history.ts";
+} from "./flex/config.ts";
+import "./piutify/config.ts";
+import { installConversationColumn } from "./piutify/conversation.ts";
+import { installCompactDock } from "./piutify/dock.ts";
+import { sidebarCost } from "./piutify/sidebar.ts";
+import { installThinkingPanels } from "./piutify/thinking.ts";
+import { installCollapsedToolImages } from "./piutify/tools.ts";
+import { installUserPrompts } from "./piutify/user.ts";
+import { assemblePromptInputs, usePromptPipeline, type PromptInputs } from "./prompt.ts";
+import "./qol/index.ts";
+import { installHistory } from "./qol/history.ts";
 import {
   CHILD_STATE,
   METRICS_ENTRY,
@@ -57,15 +57,15 @@ import {
   sessionMetrics,
   transcriptTotals,
   type ChildState,
-} from "../session.ts";
+} from "./session.ts";
 import {
   ConfigError,
   loadConfig as loadPromptConfig,
   loadRevision as loadPromptRevision,
   saveConfig as savePromptConfig,
-} from "../system-prompt/config.ts";
-import systemPromptExtension from "../system-prompt/index.ts";
-import type { PromptConfig } from "../system-prompt/model.ts";
+} from "./system-prompt/config.ts";
+import systemPromptExtension from "./system-prompt/index.ts";
+import type { PromptConfig } from "./system-prompt/model.ts";
 
 type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
 type BeforeStartHook = (event: { systemPromptOptions: PromptInputs }, context: ExtensionContext) => unknown;
@@ -316,7 +316,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     assert.deepEqual(await readSection("piutify"), {
       sidebar: false, centerConversation: false, conversationWidth: 100, minimalPrompt: true, toolPreviews: true,
     });
-    assert.deepEqual(await readSection("qol"), { history: true, shellEdits: true });
+    assert.deepEqual(await readSection("qol"), { history: true, shellEdits: true, bashqol: true, repeatGuard: false });
     assert.deepEqual(await readSection("flex"), DEFAULT_FLEX_CONFIG);
     assert.deepEqual(await readSection("system-prompt"), {
       config: {
@@ -349,7 +349,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
       sidebar: true, centerConversation: false, conversationWidth: 120, minimalPrompt: false, toolPreviews: true,
     });
     await updateSection("qol", { history: false });
-    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: true });
+    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: true, bashqol: true, repeatGuard: false });
 
     const flexNext = sanitizeFlexConfig({
       source: "longest",
@@ -388,7 +388,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     assert.deepEqual(await readSection("piutify"), {
       sidebar: true, centerConversation: false, conversationWidth: 120, minimalPrompt: false, toolPreviews: false,
     });
-    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: false });
+    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: false, bashqol: true, repeatGuard: false });
     assert.equal((await readSection("system-prompt")).config.enabled, true);
 
     const snapshot = loadFlexSnapshot();

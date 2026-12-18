@@ -1,0 +1,22 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createTerminalStripper, sanitizeTerminal, singleLine, stripTerminalControls, terminalLine } from "./text.ts";
+
+test("stripTerminalControls removes C1, bidi, strings, and normalizes line endings", () => {
+  assert.equal(stripTerminalControls("a\r\nb\rc\td"), "a\nb\nc\td");
+  assert.equal(stripTerminalControls("\u009b31mred\u009b0m\u202e\u2066\u2028x\u2029\u009dtitle\u009c"), "red\nx\n");
+  assert.equal(stripTerminalControls("\x1b]0;title\x07ok\x1bPpayload\x1b\\"), "ok");
+});
+
+test("display sanitizers share the same safety rules while preserving their formatting", () => {
+  assert.equal(sanitizeTerminal("\u009b31mred\u009b0m\u202e\tb", 2), "red  b");
+  assert.equal(sanitizeTerminal(42), "");
+  assert.equal(terminalLine("\u202etext\u2066\nnext\tcol"), "text next col");
+  assert.equal(singleLine("  a\u00a0\u2028b  "), "a b");
+});
+
+test("shared stripper can preserve C0 controls for wrappers that format them", () => {
+  const stripper = createTerminalStripper({ preserveControls: true });
+  assert.equal(stripper.push("a\x08b\x1b[31mc"), "a\x08bc");
+  assert.equal(stripper.flush(), "");
+});

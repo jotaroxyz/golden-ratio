@@ -17,7 +17,13 @@ const listen = (id, event, handler) => byId(id).addEventListener(event, /** @typ
 const copyValue = (value) => structuredClone(value);
 /** @param {unknown} value */
 const serialized = (value) => JSON.stringify(value);
-const authToken = new URLSearchParams(window.location.search).get("token") ?? "";
+const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+const authToken = fragment.get("token") ?? "";
+if (authToken) {
+	fragment.delete("token");
+	const remaining = fragment.toString();
+	window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${remaining ? `#${remaining}` : ""}`);
+}
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 /** @param {unknown} value @returns {value is unknown[]} */
@@ -267,10 +273,10 @@ class RequestError extends Error {
 async function request(path, options = {}) {
 	const url = new URL(path, window.location.origin);
 	if (url.origin !== window.location.origin) throw new Error("invalid API origin");
-	url.searchParams.set("token", authToken);
+	const headers = authToken ? { Authorization: `Bearer ${authToken}`, ...(options.headers ?? {}) } : options.headers;
 	let response;
 	try {
-		response = await fetch(url.href, { cache: "no-store", credentials: "same-origin", redirect: "error", referrerPolicy: "no-referrer", ...options });
+		response = await fetch(url.href, { cache: "no-store", credentials: "same-origin", redirect: "error", referrerPolicy: "no-referrer", ...options, headers });
 	} catch {
 		throw new Error("could not reach the server");
 	}

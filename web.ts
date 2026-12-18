@@ -1,9 +1,12 @@
 import { spawn } from "node:child_process";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, RequestListener, Server, ServerResponse } from "node:http";
 
 const BODY_LIMIT = 256 * 1024;
 const LOOPBACK_PEERS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const ASSET_PREFIX = "/assets/";
+const PAGE_ASSETS = new Map<string, { body: string; type: string }>();
 const RESPONSE_HEADERS = {
 	"cache-control": "no-store",
 	"x-content-type-options": "nosniff",
@@ -23,8 +26,43 @@ class HttpError extends Error {
 export const htmlHeaders = () => ({
 	...RESPONSE_HEADERS,
 	"content-type": "text/html; charset=utf-8",
-	"content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+	"content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
 });
+
+function registerAsset(body: string, extension: "css" | "js"): string {
+	const hash = createHash("sha256").update(body).digest("hex").slice(0, 16);
+	const pathname = `${ASSET_PREFIX}${hash}.${extension}`;
+	PAGE_ASSETS.set(pathname, { body, type: extension === "css" ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8" });
+	return pathname;
+}
+
+function tokenMatches(expected: string, candidate: string | undefined): boolean {
+	if (!candidate) return false;
+	const expectedBytes = Buffer.from(expected);
+	const candidateBytes = Buffer.from(candidate);
+	return expectedBytes.length === candidateBytes.length && timingSafeEqual(expectedBytes, candidateBytes);
+}
+
+function readCookie(req: IncomingMessage, name: string): string | undefined {
+	const header = req.headers.cookie;
+	if (!header) return undefined;
+	for (const part of header.split(";")) {
+		const index = part.indexOf("=");
+		if (index < 0) continue;
+		if (part.slice(0, index).trim() !== name) continue;
+		try { return decodeURIComponent(part.slice(index + 1).trim()); }
+		catch { return undefined; }
+	}
+	return undefined;
+}
+
+function sameOrigin(req: IncomingMessage): boolean {
+	const origin = req.headers.origin;
+	if (!origin) return true;
+	const host = req.headers.host;
+	if (!host) return false;
+	return origin === `http://${host}` || origin === `https://${host}`;
+}
 
 export function json(res: ServerResponse, status: number, body: unknown): void {
 	const text = JSON.stringify(body ?? null);
@@ -59,19 +97,53 @@ export function readBody(req: IncomingMessage, limit = BODY_LIMIT): Promise<unkn
 	});
 }
 
+export type LoopbackAuthOptions = {
+	/** GET/HEAD paths served without authentication (the static page shell). */
+	publicPaths?: readonly string[];
+};
+
 export function withLoopbackAuth(
 	token: string,
 	touch: () => void,
 	handle: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void>,
+	options: LoopbackAuthOptions = {},
 ): RequestListener {
+	const cookieName = `panel_${createHash("sha256").update(token).digest("hex").slice(0, 12)}`;
+	const cookieHeader = `${cookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`;
+	const publicPaths = new Set(options.publicPaths ?? []);
 	async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		try {
 			const peer = req.socket.remoteAddress;
 			const url = new URL(req.url || "/", "http://127.0.0.1");
-			if (!LOOPBACK_PEERS.has(peer ?? "") || url.searchParams.get("token") !== token) {
+			if (!LOOPBACK_PEERS.has(peer ?? "") || !sameOrigin(req) || req.headers["sec-fetch-site"] === "cross-site") {
 				json(res, 403, { error: "forbidden" });
 				req.resume();
 				return;
+			}
+			if (url.pathname.startsWith(ASSET_PREFIX)) {
+				const asset = PAGE_ASSETS.get(url.pathname);
+				if (req.method !== "GET" || !asset) {
+					json(res, 404, { error: "not found" });
+					req.resume();
+					return;
+				}
+				touch();
+				res.writeHead(200, { ...RESPONSE_HEADERS, "content-type": asset.type });
+				res.end(asset.body);
+				return;
+			}
+			const publicPage = (req.method === "GET" || req.method === "HEAD") && publicPaths.has(url.pathname);
+			if (!publicPage) {
+				const authorization = req.headers.authorization ?? "";
+				const bearer = authorization.toLowerCase().startsWith("bearer ") ? authorization.slice(7) : undefined;
+				const bearerValid = tokenMatches(token, bearer);
+				const cookieValid = tokenMatches(token, readCookie(req, cookieName));
+				if (!bearerValid && !cookieValid) {
+					json(res, 403, { error: "forbidden" });
+					req.resume();
+					return;
+				}
+				if (bearerValid && !cookieValid) res.setHeader("set-cookie", cookieHeader);
 			}
 			touch();
 			await handle(req, res, url);
@@ -373,7 +445,28 @@ function insertMarker(template: string, marker: string, value: string): string {
 	return template.slice(0, first) + value + template.slice(first + marker.length);
 }
 
-export function assembleHtmlPage(options: { html: string; styles: readonly string[]; scripts: readonly (string | PageScript)[] }): () => string {
+function renderPageAssets(template: string, stylePath: string, scriptPath: string): string {
+	const styleTag = /<style>\s*\/\* __INLINE_CSS__ \*\/\s*<\/style>/i;
+	const scriptTag = /<script>\s*\/\* __INLINE_JS__ \*\/\s*<\/script>/i;
+	let html = template;
+	html = styleTag.test(html)
+		? html.replace(styleTag, `<link rel="stylesheet" href="${stylePath}">`)
+		: insertMarker(html, "__PAGE_STYLE__", stylePath);
+	html = scriptTag.test(html)
+		? html.replace(scriptTag, `<script src="${scriptPath}" defer></script>`)
+		: insertMarker(html, "__PAGE_SCRIPT__", scriptPath);
+	return html;
+}
+
+export type AssembledPage = {
+	(): string;
+	readonly css: string;
+	readonly js: string;
+	readonly cssPath: string;
+	readonly jsPath: string;
+};
+
+export function assembleHtmlPage(options: { html: string; styles: readonly string[]; scripts: readonly (string | PageScript)[] }): AssembledPage {
 	const css = options.styles.map((path) => readFileSync(path, "utf8")).join("\n");
 	const declarations = new Map<string, string>();
 	const included = new Set<string>();
@@ -398,10 +491,10 @@ export function assembleHtmlPage(options: { html: string; styles: readonly strin
 	}
 	const js = chunks.join("\n;\n");
 	const script = `(() => {\n"use strict";\n${js}\n})();`;
-	let html = readFileSync(options.html, "utf8");
-	html = insertMarker(html, "/* __INLINE_CSS__ */", css);
-	html = insertMarker(html, "/* __INLINE_JS__ */", script.replace(/<\/script/gi, "<\\/script"));
-	return () => html;
+	const cssPath = registerAsset(css, "css");
+	const jsPath = registerAsset(script, "js");
+	const html = renderPageAssets(readFileSync(options.html, "utf8"), cssPath, jsPath);
+	return Object.assign(() => html, { css, js: script, cssPath, jsPath });
 }
 
 export function openBrowser(url: string): boolean {
