@@ -19,12 +19,12 @@
 		</span>
 	</button>
 
-	<button type="button" class="edge-nav edge-next" id="nav-next" aria-label="Go to Discord rich presence" title="Discord rich presence">
+	<button type="button" class="edge-nav edge-next" id="nav-next" aria-label="Go to session statistics" title="Sessions">
 		<span class="edge-inner">
 			<svg class="edge-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 				<path d="M6 3l5 5-5 5"/>
 			</svg>
-			<span class="edge-label">presence</span>
+			<span class="edge-label">sessions</span>
 		</span>
 	</button>
 
@@ -33,7 +33,8 @@
 			<div class="brand"><span class="brand-mark">φ</span><span>flex</span></div>
 			<nav class="page-tabs" aria-label="pages">
 				<button type="button" class="page-tab" data-page-tab="0" aria-selected="true"><span class="tab-num">01</span><span>usage</span></button>
-				<button type="button" class="page-tab" data-page-tab="1" aria-selected="false"><span class="tab-num">02</span><span>presence</span></button>
+				<button type="button" class="page-tab" data-page-tab="1" aria-selected="false"><span class="tab-num">02</span><span>sessions</span></button>
+				<button type="button" class="page-tab" data-page-tab="2" aria-selected="false"><span class="tab-num">03</span><span>presence</span></button>
 			</nav>
 			<div class="mast-right">
 				<span class="pill off" id="presence-pill"><span class="dot"></span><span id="presence-text">checking</span></span>
@@ -166,7 +167,95 @@
 				</div>
 			</section>
 
-			<!-- Page 2: Discord Rich Presence -->
+			<!-- Page 2: Sessions -->
+			<section class="page-view page-sessions" id="page-sessions" aria-label="Session statistics">
+				<div class="sheet">
+					<section class="sec">
+						<div class="margin"><span class="mnum">01</span><span class="mnote">scopes</span></div>
+						<div class="content">
+							<div class="hero">
+								<div class="hero-group">
+									<span class="hero-figure" id="session-hero-count">0</span>
+									<span class="hero-sep" aria-hidden="true"></span>
+									<span class="hero-unit">sessions</span>
+								</div>
+								<div class="hero-group hero-group-cost">
+									<span class="hero-unit">cost</span>
+									<span class="hero-sep" aria-hidden="true"></span>
+									<span class="hero-figure hero-cost" id="session-hero-cost">—</span>
+								</div>
+							</div>
+							<div class="hero-sub">
+								<span id="session-hero-sub">0 turns</span>
+								<span class="hero-cents" id="session-hero-tokens">0 tokens</span>
+							</div>
+							<div class="periods" id="session-periods"></div>
+							<div class="periods periods-session" id="session-counts"></div>
+						</div>
+					</section>
+
+					<section class="sec">
+						<div class="margin"><span class="mnum">02</span><span class="mnote" id="session-shape-note">all time</span></div>
+						<div class="content">
+							<div class="records session-records" id="session-records"></div>
+							<div class="time-ledger" id="session-time"></div>
+						</div>
+					</section>
+
+					<section class="sec">
+						<div class="margin"><span class="mnum">03</span><span class="mnote">tools</span></div>
+						<div class="content">
+							<div class="breakdown-head">
+								<span class="mini-label">tool calls</span>
+								<span class="breakdown-count" id="session-tools-count"></span>
+							</div>
+							<table class="ledger-table session-tools-table">
+								<thead><tr><th>tool</th><th class="n">share</th><th class="n">calls</th><th class="n">errors</th><th class="n">avg</th><th class="n">time</th></tr></thead>
+								<tbody id="session-tools"></tbody>
+							</table>
+							<div class="models-foot">
+								<button type="button" class="tbtn" id="session-tools-toggle" hidden></button>
+								<p class="more" id="session-tools-more"></p>
+							</div>
+						</div>
+					</section>
+
+					<section class="sec">
+						<div class="margin"><span class="mnum">04</span><span class="mnote" id="session-breakdown-note">projects</span></div>
+						<div class="content">
+							<div class="breakdown-head">
+								<div class="seg seg-inline" role="radiogroup" aria-label="session breakdown view">
+									<label><input type="radio" name="sessionBreakdown" value="projects" checked><span>projects</span></label>
+									<label><input type="radio" name="sessionBreakdown" value="models"><span>models</span></label>
+								</div>
+								<span class="breakdown-count" id="session-breakdown-count"></span>
+							</div>
+							<table class="ledger-table session-breakdown-table">
+								<thead id="session-breakdown-head"></thead>
+								<tbody id="session-breakdown"></tbody>
+							</table>
+						</div>
+					</section>
+
+					<section class="sec">
+						<div class="margin"><span class="mnum">05</span><span class="mnote">last 20</span></div>
+						<div class="content">
+							<div class="breakdown-head">
+								<span class="mini-label">sessions · newest first</span>
+								<span class="breakdown-count" id="session-list-count"></span>
+							</div>
+							<div class="session-list" id="session-list"></div>
+						</div>
+					</section>
+
+					<footer class="colophon">
+						<span id="session-cf"></span>
+						<span id="session-cf-meta"></span>
+					</footer>
+				</div>
+			</section>
+
+			<!-- Page 3: Discord Rich Presence -->
 			<section class="page-view page-presence" id="page-presence" aria-label="Discord rich presence settings">
 				<div class="sheet">
 					<div class="presence-layout">
@@ -250,6 +339,31 @@
 											<input type="text" id="btn2Url" placeholder="https://" spellcheck="false" aria-label="button 2 url">
 										</div>
 										<p class="hint">https only. Discord shows buttons to other people, not to you.</p>
+									</fieldset>
+								</div>
+							</section>
+
+							<section class="sec">
+								<div class="margin"><span class="mnum">05</span><span class="mnote">widget</span></div>
+								<div class="content">
+									<fieldset class="group">
+										<legend class="group-label">discord widget endpoint</legend>
+										<label class="check"><input type="checkbox" id="widget-enabled"> serve stats JSON for a widget site</label>
+										<div class="field-row">
+											<label for="widget-port">port</label>
+											<input type="number" id="widget-port" min="1024" max="65535" step="1" spellcheck="false">
+										</div>
+										<div class="field-row">
+											<label for="widget-key">key</label>
+											<input type="text" id="widget-key" spellcheck="false" autocomplete="off">
+											<button type="button" class="tbtn" id="widget-regenerate">new key</button>
+										</div>
+										<div class="field-row">
+											<label for="widget-url">url</label>
+											<input type="text" id="widget-url" class="widget-url" readonly spellcheck="false">
+										</div>
+										<p class="hint" id="widget-status"></p>
+										<p class="hint">Tunnel the port to a public https host (cloudflared or ngrok), then paste that https URL — same path, same key — into the widget site. Anyone with the full URL can read these stats, so treat the key like a password. It stops answering when this pc or pi stops.</p>
 									</fieldset>
 								</div>
 							</section>

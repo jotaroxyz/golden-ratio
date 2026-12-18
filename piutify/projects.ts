@@ -1,9 +1,12 @@
 import { randomUUID, createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
-import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join, resolve, win32 } from "node:path";
+import { mkdir, open, readFile, readdir, rm, stat } from "node:fs/promises";
+import { join, win32 } from "node:path";
 import { getAgentDir, withFileMutationQueue, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { dataDir } from "../config.ts";
+import { atomicWriteFile, isAlive } from "../fs.ts";
+import { projectKey } from "../paths.ts";
+import { isRecord } from "../util.ts";
 
 export interface SidebarSession {
   id: string;
@@ -34,29 +37,24 @@ interface Session extends Project {
 }
 
 const RESULT_TTL = 30_000;
+const STALE_RECORD_MS = 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const timestamp = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const cwd = (value: unknown): value is string => text(value) && (value.startsWith("/") || win32.isAbsolute(value));
 
-function key(directory: string): string {
-  const windows = process.platform === "win32" || /^[a-z]:[\\/]|^[\\/]{2}/i.test(directory);
-  const normalized = windows ? win32.normalize(directory).replaceAll("\\", "/").toLowerCase() : resolve(directory);
-  return normalized.replace(/\/+$/, "") || "/";
-}
-
 function project(value: unknown): value is Project & Record<string, unknown> {
-  return object(value) && cwd(value.cwd) && timestamp(value.updatedAt) && (value.file === undefined || text(value.file));
+  return isRecord(value) && cwd(value.cwd) && timestamp(value.updatedAt) && (value.file === undefined || text(value.file));
 }
 
 function session(value: unknown): value is Session {
-  if (!object(value) || !project(value) || !text(value.id) || typeof value.name !== "string" || !text(value.owner)
+  if (!isRecord(value) || !project(value) || !text(value.id) || typeof value.name !== "string" || !text(value.owner)
     || typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0 || value.pid > 0x7fffffff
     || !value.id.startsWith(`${value.pid}:`) || value.id.length <= `${value.pid}:`.length
     || (value.running !== undefined && !text(value.running))) return false;
   const result = value.result;
-  return result === undefined || (object(result) && (result.state === "done" || result.state === "failed")
+  return result === undefined || (isRecord(result) && (result.state === "done" || result.state === "failed")
     && text(result.completion) && timestamp(result.updatedAt));
 }
 
@@ -66,21 +64,7 @@ async function json(path: string): Promise<unknown> {
 
 const entries = (path: string) => readdir(path, { withFileTypes: true }).catch(() => []);
 
-async function atomic(path: string, value: unknown): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporary, JSON.stringify(value) + "\n", { mode: 0o600 });
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
-}
-
-function alive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return !object(error) || error.code !== "ESRCH"; }
-}
+const atomic = (path: string, value: unknown): Promise<void> => atomicWriteFile(path, JSON.stringify(value) + "\n");
 
 async function historical(directory: string): Promise<Project | undefined> {
   let newest: { file: string; updatedAt: number } | undefined;
@@ -101,7 +85,7 @@ async function historical(directory: string): Promise<Project | undefined> {
       const end = header.indexOf("\n");
       if (end < 0 && bytesRead === buffer.length) return undefined;
       const value: unknown = JSON.parse(end < 0 ? header : header.slice(0, end));
-      if (object(value) && value.type === "session" && text(value.id) && cwd(value.cwd)
+      if (isRecord(value) && value.type === "session" && text(value.id) && cwd(value.cwd)
         && text(value.timestamp) && Number.isFinite(Date.parse(value.timestamp))) return { ...newest, cwd: value.cwd };
     } finally { await handle.close(); }
   } catch { /* incomplete or inaccessible history is optional. */ }
@@ -183,6 +167,11 @@ class JsonDirectory {
     this.cache.set(name, { stamp, value });
   }
 
+  forget(name: string): void {
+    this.cache.delete(name);
+    this.changed.delete(name);
+  }
+
   close(): void {
     this.closed = true;
     this.watcher?.close();
@@ -211,11 +200,12 @@ export class SidebarProjects {
   private readonly sessions = new Map<string, Session>();
   private readonly projects = new Map<string, Project>();
   private readonly directories = new Set<string>();
-  private readonly acknowledged = new Set<string>();
+  private readonly acknowledged = new Map<string, number>();
   private readonly historyRoot = join(getAgentDir(), "sessions");
-  private readonly childrenRoot = key(join(dataDir(), "subagents"));
+  private readonly childrenRoot = projectKey(join(dataDir(), "subagents"));
   private current?: string;
   private bootstrapped = false;
+  private lastPruned = 0;
   private closed = false;
   private closing?: Promise<void>;
 
@@ -275,7 +265,7 @@ export class SidebarProjects {
       }
       const projects = new Map<string, SidebarProject>();
       const add = (metadata: Project) => {
-        const id = key(metadata.cwd);
+        const id = projectKey(metadata.cwd);
         const previous = projects.get(id);
         if (!previous) projects.set(id, { ...metadata, sessions: [] });
         else if (metadata.updatedAt >= previous.updatedAt) Object.assign(previous, metadata, { file: metadata.file ?? previous.file });
@@ -283,8 +273,14 @@ export class SidebarProjects {
       };
       for (const metadata of this.projects.values()) add(metadata);
       const now = Date.now();
+      await this.prune(now);
       for (const record of records.values()) {
         const current = await this.recover(record);
+        if (!current.running && now - current.updatedAt > STALE_RECORD_MS && !this.sessions.has(current.id)) {
+          await rm(this.path(current.id), { force: true }).catch(() => {});
+          this.records.forget(`${hash(current.id)}.json`);
+          continue;
+        }
         const target = add({ cwd: current.cwd, file: current.file, updatedAt: current.updatedAt });
         const base = { id: current.id, cwd: current.cwd, name: current.name, file: current.file };
         if (current.running) target.sessions.push({ ...base, state: "running", updatedAt: current.updatedAt });
@@ -294,7 +290,7 @@ export class SidebarProjects {
           });
         }
       }
-      const result = [...projects.values()].sort((a, b) => b.updatedAt - a.updatedAt || key(a.cwd).localeCompare(key(b.cwd)));
+      const result = [...projects.values()].sort((a, b) => b.updatedAt - a.updatedAt || projectKey(a.cwd).localeCompare(projectKey(b.cwd)));
       for (const item of result) item.sessions.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
       return result.filter((item, index) => index < 6 || item.sessions.length > 0);
     });
@@ -305,7 +301,7 @@ export class SidebarProjects {
     if (state === "running" || !completion) return Promise.resolve();
     return this.queue(async () => {
       const marker = this.marker(id, completion);
-      this.acknowledged.add(marker);
+      this.acknowledged.set(marker, Date.now());
       await atomic(join(this.root, "acks", marker), { id, completion });
       await this.acks.remember(marker, { id, completion });
     });
@@ -348,15 +344,32 @@ export class SidebarProjects {
     const marker = this.marker(id, completion);
     if (this.acknowledged.has(marker)) return true;
     const value = await this.acks.get(marker);
-    return object(value) && value.id === id && value.completion === completion;
+    return isRecord(value) && value.id === id && value.completion === completion;
+  }
+
+  private async prune(now: number): Promise<void> {
+    if (now - this.lastPruned < PRUNE_INTERVAL_MS) return;
+    this.lastPruned = now;
+    for (const [marker, at] of this.acknowledged) {
+      if (now - at > STALE_RECORD_MS) this.acknowledged.delete(marker);
+    }
+    const directory = join(this.root, "acks");
+    for (const entry of await entries(directory)) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const file = join(directory, entry.name);
+      const info = await stat(file).catch(() => undefined);
+      if (!info || now - info.mtimeMs <= STALE_RECORD_MS) continue;
+      await rm(file, { force: true }).catch(() => {});
+      this.acks.forget(entry.name);
+    }
   }
 
   private async recover(record: Session): Promise<Session> {
-    if (!record.running || alive(record.pid)) return record;
+    if (!record.running || isAlive(record.pid)) return record;
     // recheck after the pid has died: it may have persisted a completion before exiting.
     const value = await json(this.path(record.id));
     const latest = session(value) ? value : record;
-    if (!latest.running || alive(latest.pid)) {
+    if (!latest.running || isAlive(latest.pid)) {
       await this.records.remember(`${hash(latest.id)}.json`, latest);
       return latest;
     }
@@ -370,7 +383,7 @@ export class SidebarProjects {
   }
 
   private remember(metadata: Project): boolean {
-    const id = key(metadata.cwd);
+    const id = projectKey(metadata.cwd);
     const previous = this.projects.get(id);
     if (previous && previous.updatedAt >= metadata.updatedAt) return false;
     this.projects.set(id, metadata);
@@ -387,15 +400,15 @@ export class SidebarProjects {
     for (const entry of await entries(this.historyRoot)) {
       if (entry.isDirectory()) {
         const directory = join(this.historyRoot, entry.name);
-        directories.set(key(directory), directory);
+        directories.set(projectKey(directory), directory);
       }
     }
-    for (const directory of this.directories) directories.set(key(directory), directory);
+    for (const directory of this.directories) directories.set(projectKey(directory), directory);
     for (const [id, directory] of directories) {
       if (id === this.childrenRoot || id.startsWith(`${this.childrenRoot}/`)) continue;
       const metadata = await historical(directory);
       if (metadata && this.remember(metadata)) {
-        await atomic(join(this.root, "projects", `${hash(key(metadata.cwd))}.json`), metadata).catch(() => {});
+        await atomic(join(this.root, "projects", `${hash(projectKey(metadata.cwd))}.json`), metadata).catch(() => {});
       }
     }
   }

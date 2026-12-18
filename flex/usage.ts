@@ -1,13 +1,14 @@
 import { readFile, stat } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { Worker } from "node:worker_threads";
-import { atomicWriteFile, isRecord, isRecordOf } from "./runtime.ts";
+import { atomicWriteFile } from "../fs.ts";
+import { isRecord, isRecordOf } from "../util.ts";
 import { listSessionFiles, sameSessionRevision, type SessionFile } from "./sessions.ts";
-import { dateKey } from "./format.ts";
+import { dateKey } from "../format.ts";
 import { aggregate, aggregateLight, type DetailedUsageStats, type UsageStats, type UsageSummary } from "./usage-aggregate.ts";
 import { isFileRecord, parseFilesLocal, toFileRecord, type FileRecord, type ParsedSession } from "./usage-parser.ts";
 
-const CACHE_VERSION = 7;
+const CACHE_VERSION = 10;
 const WORKER_MIN_FILES = 32;
 const WORKER_MIN_BYTES = 4 * 1024 * 1024;
 type Cache = { version: typeof CACHE_VERSION; files: Record<string, FileRecord> };

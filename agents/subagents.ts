@@ -8,8 +8,9 @@ import {
   type AgentSession, type ExtensionAPI, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { dataDir } from "../config.ts";
-import { checkTool } from "./capabilities.ts";
-import { capabilityPrompt, type Persona } from "./personas.ts";
+import { isRecord } from "../util.ts";
+import type { Persona } from "./personas.ts";
+import { blockedToolReason, PERSONA_SECTION, personaPromptSection, personaToolSelection, SUBAGENT_BLOCKED_TOOLS } from "./policy.ts";
 
 export const CHILD_STATE = "golden-ratio:subagent";
 const WAKE = "golden-ratio:wake";
@@ -21,7 +22,6 @@ export interface ChildState {
   persona: Persona;
   sessionFile: string;
   status: "idle" | "running" | "done" | "paused" | "interrupted" | "error";
-  paused: boolean;
   error?: string;
   elapsedMs?: number;
   startedAt?: number;
@@ -29,7 +29,22 @@ export interface ChildState {
   lastToolAt?: number;
 }
 
-export interface Child extends Omit<ChildState, "paused"> {
+type ChildIndex = Pick<ChildState, "id" | "parentId" | "persona" | "sessionFile">;
+const CHILD_STATUSES: ReadonlySet<unknown> = new Set(["idle", "running", "done", "paused", "interrupted", "error"]);
+
+const isChildState = (value: unknown): value is ChildState =>
+  isRecord(value)
+  && typeof value.id === "string" && typeof value.parentId === "string" && typeof value.sessionFile === "string"
+  && isRecord(value.persona) && typeof value.persona.name === "string"
+  && CHILD_STATUSES.has(value.status);
+
+const childIndexOf = (value: unknown): ChildIndex | undefined =>
+  isRecord(value) && typeof value.id === "string" && typeof value.parentId === "string"
+  && typeof value.sessionFile === "string" && isRecord(value.persona) && typeof value.persona.name === "string"
+    ? { id: value.id, parentId: value.parentId, persona: value.persona as unknown as Persona, sessionFile: value.sessionFile }
+    : undefined;
+
+export interface Child extends ChildState {
   manager: SessionManager;
   session?: AgentSession;
   streaming?: AssistantMessage;
@@ -88,41 +103,50 @@ export class Subagents {
   private save(child: Child): void {
     const state: ChildState = {
       id: child.id, parentId: child.parentId, persona: child.persona, sessionFile: child.sessionFile,
-      status: child.status, paused: child.status === "paused", error: child.error,
+      status: child.status, error: child.error,
       elapsedMs: child.elapsedMs, startedAt: child.startedAt, finishedAt: child.finishedAt, lastToolAt: child.lastToolAt,
     };
     child.manager.appendCustomEntry(CHILD_STATE, state);
-    if (!this.closing) this.pi.appendEntry(CHILD_STATE, state);
     this.changed(child);
+  }
+
+  private indexParent(child: Child): void {
+    if (this.closing) return;
+    const index: ChildIndex = { id: child.id, parentId: child.parentId, persona: child.persona, sessionFile: child.sessionFile };
+    this.pi.appendEntry(CHILD_STATE, index);
   }
 
   restore(): void {
     const ctx = this.context();
     this.closing = false;
     this.children.clear();
-    const states = new Map<string, ChildState>();
+    const indexes = new Map<string, ChildIndex>();
+    let sessionId: string | undefined;
     for (const entry of ctx.sessionManager.getBranch()) {
       if (entry.type !== "custom" || entry.customType !== CHILD_STATE) continue;
-      const state = entry.data as ChildState | undefined;
-      if (state?.parentId === ctx.sessionManager.getSessionId() && typeof state.id === "string") states.set(state.id, state);
+      const index = childIndexOf(entry.data);
+      if (!index) continue;
+      sessionId ??= ctx.sessionManager.getSessionId();
+      if (index.parentId === sessionId) indexes.set(index.id, index);
     }
-    for (const stored of states.values()) {
+    for (const stored of indexes.values()) {
       const manager = existsSync(stored.sessionFile)
         ? SessionManager.open(stored.sessionFile, dirname(stored.sessionFile))
         : SessionManager.create(ctx.cwd, dirname(stored.sessionFile), { id: stored.id, parentSession: ctx.sessionManager.getSessionFile() });
       const branch = manager.getBranch();
       const latest = branch.findLast((entry) => entry.type === "custom" && entry.customType === CHILD_STATE);
-      const state = latest?.type === "custom" ? { ...stored, ...latest.data as ChildState } : stored;
+      const state: ChildState = latest?.type === "custom" && isChildState(latest.data)
+        ? { ...latest.data }
+        : { id: stored.id, parentId: stored.parentId, persona: stored.persona, sessionFile: stored.sessionFile, status: "idle" };
       if (state.status === "running") {
-        state.status = state.paused ? "paused" : "interrupted";
+        state.status = "interrupted";
         state.finishedAt = Date.parse(branch.at(-1)?.timestamp ?? "") || state.startedAt;
       }
       if (state.lastToolAt === undefined) {
         const tool = branch.findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((part) => part.type === "toolCall"));
         if (tool?.type === "message" && tool.message.role === "assistant") state.lastToolAt = tool.message.timestamp;
       }
-      const { paused, ...restored } = state;
-      this.children.set(state.id, { ...restored, status: paused ? "paused" : state.status, sessionFile: manager.getSessionFile()!, manager, revision: 0 });
+      this.children.set(state.id, { ...state, sessionFile: manager.getSessionFile()!, manager, revision: 0 });
     }
   }
 
@@ -145,6 +169,7 @@ export class Subagents {
       };
       this.children.set(task.id, child);
       this.save(child);
+      this.indexParent(child);
     }
     if (task.persona && task.persona !== child.persona.name) return Promise.reject(new Error(`${task.id} already uses persona ${child.persona.name}`));
     if (child.status === "paused") return Promise.reject(new Error(`${task.id} is paused by the user; only manual resume in /subagents can release it`));
@@ -158,9 +183,10 @@ export class Subagents {
 
   async interrupt(child: Child): Promise<void> {
     const run = child.run;
+    if (!run) return;
     child.status = "paused";
     this.save(child);
-    await run?.cancel();
+    await run.cancel();
   }
 
   private start(child: Child, task?: string, signal?: AbortSignal): Promise<ChildResult> {
@@ -213,15 +239,14 @@ export class Subagents {
       extensionFactories: [(pi) => {
         pi.on("context", (event) => ({ messages: event.messages.filter((message) => message.role !== "custom" || message.customType !== WAKE) }));
         pi.on("before_agent_start", (event) => {
-          event.systemPromptOptions.sections["golden_ratio_persona"] = [
-            child.persona.prompt, capabilityPrompt(child.persona), "you are a subagent. complete the assigned task without delegating to other agents.",
-          ].filter(Boolean).join("\n\n");
-          if (child.persona.tools) event.systemPromptOptions.selectedTools = child.persona.tools.filter((name) => !["delegate", "subagent"].includes(name));
+          event.systemPromptOptions.sections[PERSONA_SECTION] = personaPromptSection(
+            child.persona, "you are a subagent. complete the assigned task without delegating to other agents.",
+          );
+          const tools = personaToolSelection(child.persona, true);
+          if (tools) event.systemPromptOptions.selectedTools = tools;
         });
         pi.on("tool_call", (event) => {
-          const reason = ["delegate", "subagent"].includes(event.toolName)
-            ? "subagents cannot delegate"
-            : checkTool(child.persona, event.toolName, event.input);
+          const reason = blockedToolReason(child.persona, event.toolName, event.input, true);
           if (reason) return { block: true, reason };
         });
       }],
@@ -233,7 +258,7 @@ export class Subagents {
     const { session } = await createAgentSession({
       cwd: child.manager.getCwd(), agentDir: getAgentDir(), resourceLoader: resources, settingsManager,
       modelRuntime: await this.getRuntime(), model: ctx.model, thinkingLevel: ctx.thinkingLevel,
-      sessionManager: child.manager, tools: child.persona.tools ?? undefined, excludeTools: ["delegate", "subagent"],
+      sessionManager: child.manager, tools: child.persona.tools ?? undefined, excludeTools: [...SUBAGENT_BLOCKED_TOOLS],
     });
     child.session = session;
     try {
@@ -252,16 +277,6 @@ export class Subagents {
         if (event.message.role === "assistant") child.streaming = event.message;
       } else if (event.type === "message_end") {
         child.streaming = undefined;
-        const message = event.message;
-        if (message.role === "assistant" && !this.closing) {
-          this.pi.appendUsage({ kind: "subagent", provider: message.provider, model: message.model, usage: message.usage, note: child.id });
-        } else if (message.role === "toolResult" && message.usage && !this.closing) {
-          const model = session.model;
-          if (model) this.pi.appendUsage({ kind: "subagent-tool", provider: model.provider, model: model.id, usage: message.usage, note: child.id });
-        }
-      } else if (event.type === "entry_appended" && (event.entry.type === "compaction" || event.entry.type === "branch_summary") && event.entry.usage) {
-        const model = session.model;
-        if (model && !this.closing) this.pi.appendUsage({ kind: "subagent-summary", provider: model.provider, model: model.id, usage: event.entry.usage, note: child.id });
       }
       this.changed(child);
     });

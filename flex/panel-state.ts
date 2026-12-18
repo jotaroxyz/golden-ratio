@@ -4,7 +4,9 @@ import { emptyTotals } from "./totals.ts";
 import type { FlexConfig } from "./config.ts";
 import type { ModelUsage } from "./usage-parser.ts";
 import type { ProjectUsage, UsageStats } from "./usage-aggregate.ts";
+import { emptySessionReview, type SessionReview } from "./session-stats.ts";
 import { buildVariables, VARIABLE_INFO, type VariableContext } from "./variables.ts";
+import { widgetLocalUrl } from "./widget.ts";
 
 export interface PanelModelRow extends ModelUsage {
 	model: string;
@@ -26,8 +28,17 @@ export interface PanelWindowRow {
 	selected: boolean;
 }
 
+export type PanelWidgetState = FlexConfig["widget"] & {
+	running: boolean;
+	error?: string;
+	snapshotAt?: number;
+	/** Loopback endpoint; swap the host for the tunnel host before pasting it into the widget site. */
+	url: string;
+};
+
 export interface PanelState {
 	config: FlexConfig["presence"];
+	widget: PanelWidgetState;
 	usage: FlexConfig["usage"];
 	vars: Record<string, string>;
 	varInfo: typeof VARIABLE_INFO;
@@ -50,6 +61,7 @@ export interface PanelState {
 		sessionsByPeriod: UsageStats["sessionsByPeriod"];
 		updatedAt: number;
 	};
+	sessions: SessionReview;
 	presence: {
 		status: PresenceState;
 		error?: string;
@@ -97,6 +109,7 @@ export function buildPanelState(input: {
 	cwd?: string;
 	presenceState: PresenceState;
 	presenceError?: string;
+	widgetStatus?: { running: boolean; error?: string; snapshotAt?: number };
 	startOfSession: number;
 	configPath: string;
 	cachePath: string;
@@ -124,6 +137,13 @@ export function buildPanelState(input: {
 	const projects = sortProjects(stats.projects);
 	return {
 		config: config.presence,
+		widget: {
+			...config.widget,
+			running: input.widgetStatus?.running ?? false,
+			error: input.widgetStatus?.error,
+			snapshotAt: input.widgetStatus?.snapshotAt,
+			url: config.widget.key ? widgetLocalUrl(config.widget.port, config.widget.key) : "",
+		},
 		usage: config.usage,
 		vars,
 		varInfo: VARIABLE_INFO,
@@ -160,6 +180,7 @@ export function buildPanelState(input: {
 			sessionsByPeriod: stats.sessionsByPeriod,
 			updatedAt: stats.updatedAt,
 		},
+		sessions: stats.sessionReview ?? emptySessionReview(),
 		presence: {
 			status: local ? input.presenceState : selected?.presence ?? "off",
 			error: local ? input.presenceError : selected?.presenceError || undefined,

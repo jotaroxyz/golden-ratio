@@ -1,9 +1,8 @@
-import { readFileSync, statSync, unlinkSync } from "node:fs";
-import { isAlive } from "./processes.ts";
-import { atomicWriteFileSync } from "./runtime.ts";
+import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { isAlive } from "../fs.ts";
 
 const LOCK_STALE_MS = 60_000;
-const LOCK_TOUCH_MS = 20_000;
 
 export interface PresenceLock {
 	claim(): boolean;
@@ -12,7 +11,6 @@ export interface PresenceLock {
 
 export function createPresenceLock(lockPath: () => string, pid = process.pid): PresenceLock {
 	let ownsLock = false;
-	let lastLockTouch = 0;
 
 	const lockFresh = (): boolean => {
 		try {
@@ -34,26 +32,38 @@ export function createPresenceLock(lockPath: () => string, pid = process.pid): P
 	return {
 		claim(): boolean {
 			const owner = lockOwner();
-			if (owner !== undefined && owner !== pid && isAlive(owner) && lockFresh()) {
+			if (owner === pid) {
+				// Refreshing our own lock doubles as the liveness heartbeat other windows check.
+				try { writeFileSync(lockPath(), String(pid), { mode: 0o600 }); } catch {}
+				ownsLock = true;
+				return true;
+			}
+			if (owner !== undefined && isAlive(owner) && lockFresh()) {
 				ownsLock = false;
 				return false;
 			}
-			const now = Date.now();
-			if (owner === pid && ownsLock && now - lastLockTouch < LOCK_TOUCH_MS) return true;
+			if (owner !== undefined) {
+				try { unlinkSync(lockPath()); } catch {}
+			}
+			const path = lockPath();
 			try {
-				atomicWriteFileSync(lockPath(), String(pid));
-				ownsLock = true;
-				lastLockTouch = now;
-				return true;
+				mkdirSync(dirname(path), { recursive: true });
+				// Exclusive create is the claim; two processes cannot both win.
+				writeFileSync(path, String(pid), { flag: "wx", mode: 0o600 });
 			} catch {
 				ownsLock = false;
 				return false;
 			}
+			if (lockOwner() !== pid) {
+				ownsLock = false;
+				return false;
+			}
+			ownsLock = true;
+			return true;
 		},
 		release(): void {
 			if (!ownsLock) return;
 			ownsLock = false;
-			lastLockTouch = 0;
 			if (lockOwner() !== pid) return;
 			try {
 				unlinkSync(lockPath());

@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { type Child, elapsedTime, Subagents } from "./subagents.ts";
 import { borderText } from "./border.ts";
-import { formatDuration } from "../flex/format.ts";
+import { formatDuration } from "../format.ts";
 
 function cached<K, C extends Component>(cache: Map<K, C>, key: K, create: () => C): C {
   const component = cache.get(key) ?? create();
@@ -162,7 +162,7 @@ export class SubagentsWindow implements Component {
     if (this.input) this.input.control.handleInput(data);
     else if (this.keys.matches(data, "tui.select.cancel") || matchesKey(data, "ctrl+c")) this.done();
     else if (matchesKey(data, "r")) this.beginResume();
-    else if (matchesKey(data, "i") && this.selected) {
+    else if (matchesKey(data, "i") && this.selected?.run) {
       void this.agents.interrupt(this.selected).catch((error) => { this.error = String(error); this.tui.requestRender(); });
     } else if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) this.rightFocus = !this.rightFocus;
     else if (matchesKey(data, "pageUp")) this.scrollBy(-this.pageSize);
@@ -252,7 +252,8 @@ export class SubagentsWindow implements Component {
       lines.push(border(`╰${"─".repeat(inner)}╯`));
     } else {
       const navigation = this.leftWidth >= 26 ? "↑↓ select · tab focus" : this.leftWidth >= 16 ? "↑↓ · tab focus" : "tab";
-      const controls = rightWidth >= 60 ? "pgup/pgdn scroll · r resume · i interrupt · esc close" : rightWidth >= 44 ? "r resume · i interrupt · esc close" : rightWidth >= 32 ? "r resume · i stop · esc close" : "r · i · esc";
+      const stop = this.selected?.run ? " · i interrupt" : "";
+      const controls = rightWidth >= 60 ? `pgup/pgdn scroll · r resume${stop} · esc close` : rightWidth >= 44 ? `r resume${stop} · esc close` : rightWidth >= 32 ? `r resume${stop} · esc close` : `r${this.selected?.run ? " · i" : ""} · esc`;
       lines.push(border("╰") + borderText(this.theme, this.leftWidth, label(navigation))
         + border("┴") + borderText(this.theme, rightWidth, label(this.error || controls)) + border("╯"));
     }

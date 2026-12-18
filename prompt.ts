@@ -7,9 +7,16 @@ export function contributePromptInputs(pi: ExtensionAPI, contribute: (options: P
   pi.events.on(PROMPT_INPUTS, (options) => { contribute(options as PromptInputs); });
 }
 
-export function collectPromptInputs(pi: ExtensionAPI, base: BuildSystemPromptOptions): PromptInputs {
-  const options = structuredClone(base);
-  const inputs: PromptInputs = { ...options, sections: options.sections ?? {} };
+/** Apply every registered input contributor to a live options object the host is about to render. */
+export function applyPromptInputs(pi: ExtensionAPI, options: BuildSystemPromptOptions): PromptInputs {
+  const live = options as BuildSystemPromptOptions & { sections?: Record<string, string> };
+  live.sections ??= {};
+  const inputs = live as PromptInputs;
   pi.events.emit(PROMPT_INPUTS, inputs);
   return inputs;
+}
+
+/** Build an isolated preview/editor view from the same contributors without touching live options. */
+export function collectPromptInputs(pi: ExtensionAPI, base: BuildSystemPromptOptions): PromptInputs {
+  return applyPromptInputs(pi, structuredClone(base));
 }

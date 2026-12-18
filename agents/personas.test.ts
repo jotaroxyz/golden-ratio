@@ -28,7 +28,7 @@ test("agent-files expose exactly the supported fields and default to main-agent 
 test("capabilities distinguish unrestricted tools from an empty bash command list", () => {
   for (const value of [undefined, null, "", "   ", "all"]) assert.deepEqual(parseCapabilities(value), { tools: null, bash: null });
   assert.deepEqual(parseCapabilities("read bash"), { tools: ["read", "bash"], bash: null });
-  assert.deepEqual(parseCapabilities("bash()"), { tools: ["bash"], bash: [] });
+  assert.deepEqual(parseCapabilities("bash()"), { tools: [], bash: null });
   assert.throws(() => parseCapabilities("read read"));
   assert.throws(() => parseCapabilities("read(ls)"));
   assert.match(checkTool(parseCapabilities("read bash(ls)"), "write", {})!, /not allowed/);

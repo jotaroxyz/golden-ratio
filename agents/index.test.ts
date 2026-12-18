@@ -114,3 +114,44 @@ test("main persona selection reconciles catalog edits, directory changes, and to
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a persona that does not narrow tools never restores a stale loadout", async () => {
+  const root = await mkdtemp(join(tmpdir(), "golden-ratio-agents-"));
+  const priorAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  const branch = [{ type: "custom", customType: "golden-ratio:persona", data: { name: "writer" } }];
+  const events = new EventEmitter();
+  const commands = new Map<string, Command>();
+  let activeTools = ["read", "bash"];
+  const pi = {
+    events,
+    on: events.on.bind(events),
+    registerCommand: (name: string, command: Command) => commands.set(name, command),
+    registerTool: () => {},
+    appendEntry: () => {},
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (tools: string[]) => { activeTools = [...tools]; },
+    getSettings: () => ({}),
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    cwd: root, mode: "rpc", hasUI: true,
+    ui: { notify: () => {}, setStatus: () => {}, select: async () => undefined, input: async () => undefined },
+    sessionManager: { getBranch: () => branch },
+  } as unknown as ExtensionContext & ExtensionCommandContext;
+  agents(pi);
+  try {
+    await mkdir(join(root, "agents"));
+    await writeFile(join(root, "agents", "writer.md"), personaFile("write prose"));
+    await mkdir(join(root, "agents", "unused"));
+    const start = events.listeners("session_start")[0] as (event: unknown, context: ExtensionContext) => Promise<void>;
+    await start({ reason: "startup" }, ctx);
+    assert.deepEqual(activeTools, ["read", "bash"], "an unrestricted persona must not touch the host tool set");
+    activeTools = ["read"];
+    await commands.get("persona")!.handler("", ctx);
+    assert.deepEqual(activeTools, ["read"], "reloading the catalog must not re-enable tools the user disabled");
+  } finally {
+    if (priorAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = priorAgentDir;
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -86,3 +86,25 @@ const renderPresence = () => {
 		edit();
 		renderPreview("input");
 	};
+
+	const readWidget = () => ({
+		enabled: $("widget-enabled").checked,
+		port: Number($("widget-port").value) || 8787,
+		key: $("widget-key").value.trim(),
+	});
+
+	const writeWidgetForm = (widget) => {
+		$("widget-enabled").checked = widget?.enabled === true;
+		$("widget-port").value = widget?.port ?? 8787;
+		$("widget-key").value = widget?.key || "";
+	};
+
+	const renderWidget = () => {
+		const widget = state?.widget || {};
+		$("widget-url").value = widget.url || "";
+		const status = $("widget-status");
+		if (!widget.enabled) status.textContent = "off";
+		else if (widget.error) status.textContent = `error: ${widget.error}`;
+		else if (widget.running) status.textContent = widget.snapshotAt ? `running · snapshot ${clock(widget.snapshotAt)}` : "running · snapshot pending";
+		else status.textContent = "starting";
+	};

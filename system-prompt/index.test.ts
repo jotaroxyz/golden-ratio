@@ -147,6 +147,7 @@ test("real SDK previews live inputs before a run and keeps global composition ac
               if (event.messageType !== "user") return;
               rewriteContext = event.prompt.startsWith("context rewrite");
               if (event.prompt === "upstream") event.systemPromptOptions.sections.fixture_upstream = "UPSTREAM_EXTENSION";
+              if (event.prompt === "late section") event.systemPromptOptions.sections.late_section = "LATE_SECTION_TEXT";
               if (event.prompt === "upstream force") return { systemPrompt: event.systemPrompt + "\n\nUPSTREAM_FORCE" };
             });
             pi.on("context_with_system", (event) => {
@@ -263,6 +264,9 @@ test("real SDK previews live inputs before a run and keeps global composition ac
       assert.match(composedPrompt, /CUSTOM_RESPONSE/);
       assert.deepEqual(requests.at(-1)!.tools, tools, "removing prompt guidance must not remove executable tools");
       assert.equal((await stateAt(url)).applied!.prompt, composedPrompt);
+      await first.prompt("late section");
+      assert.match(requests.at(-1)!.prompt, /LATE_SECTION_TEXT/, "a section added after system-prompt must reach the provider");
+      assert.ok((await stateAt(url)).snapshot.sources.some((source) => source.id === "late_section" && source.text.includes("LATE_SECTION_TEXT")), "the preview must read the finalized sections");
       await first.prompt("late");
       assert.match(requests.at(-1)!.prompt, /LATE_PROMPT$/);
       assert.equal((await stateAt(url)).applied!.prompt, requests.at(-1)!.prompt, "agent_start observes later run-hook overrides");
@@ -303,7 +307,7 @@ test("real SDK previews live inputs before a run and keeps global composition ac
       assert.equal((await stateAt(secondUrl)).applied!.prompt, requests.at(-1)!.prompt);
       const literal = "  ONLY_MY_PROMPT\n{{cwd}} ${literal}\n</textarea><script>literal()</script>\n ";
       await persist(secondUrl, (config) => {
-        config.profiles.push({ id: "raw", name: "Raw", mode: "raw", raw: literal, blocks: [], includeNew: false, interpolate: false, variables: {} });
+        config.profiles.push({ id: "raw", name: "Raw", mode: "raw", raw: literal, blocks: [], includeNew: false, interpolate: false, variables: {}, disabledTools: [] });
         config.active = "raw";
       });
       await second.prompt("literal profile");
@@ -332,6 +336,21 @@ test("real SDK previews live inputs before a run and keeps global composition ac
       await second.prompt("late");
       assert.match(requests.at(-1)!.prompt, /LATE_PROMPT$/);
       assert.equal((await stateAt(secondUrl)).applied!.prompt, requests.at(-1)!.prompt);
+      await persist(secondUrl, (config) => {
+        config.enabled = true; config.active = config.profiles[0]!.id; config.profiles[0]!.disabledTools = ["bash"];
+      });
+      const disabledPreview = await stateAt(secondUrl);
+      assert.deepEqual(new Set(disabledPreview.snapshot.tools), new Set(["read", "delegate"]), "the preview reflects profile-disabled tools");
+      await second.prompt("disabled bash");
+      assert.deepEqual(new Set(requests.at(-1)!.tools), new Set(["read", "delegate"]));
+      await persist(secondUrl, (config) => { config.profiles[0]!.disabledTools = []; });
+      const restoredPreview = await stateAt(secondUrl);
+      assert.deepEqual(new Set(restoredPreview.snapshot.tools), new Set(["read", "bash", "delegate"]), "clearing disabled tools restores the preview");
+      await second.prompt("restored bash");
+      assert.deepEqual(new Set(requests.at(-1)!.tools), new Set(["read", "bash", "delegate"]));
+      await persist(secondUrl, (config) => { config.enabled = false; config.profiles[0]!.disabledTools = ["bash"]; });
+      await second.prompt("inactive disabled tools");
+      assert.deepEqual(new Set(requests.at(-1)!.tools), new Set(["read", "bash", "delegate"]));
       const stored = await readConfig();
       assert.deepEqual(stored.agents, { persona: "fixture", retained: "keep" });
       assert.deepEqual(stored.piutify, { theme: "keep" });

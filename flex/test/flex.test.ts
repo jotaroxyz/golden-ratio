@@ -6,16 +6,18 @@ import { after, test } from "node:test";
 import { Script } from "node:vm";
 import { dataDir } from "../../config.ts";
 import { DEFAULT_CONFIG, DEFAULT_PRESENCE, sanitizeConfig, sanitizePresence } from "../config.ts";
-import { compactTokens, dateKey, formatCost, renderTemplate } from "../format.ts";
+import { compactTokens, dateKey, formatCost, renderTemplate } from "../../format.ts";
 import { createPresenceLock } from "../lock.ts";
 import { buildPanelState } from "../panel-state.ts";
 import { buildActivity, remainingFrames } from "../presence.ts";
 import { listProcesses, publish, selectProcess, type ProcessInfo } from "../processes.ts";
-import { gitBranch, isRecord } from "../runtime.ts";
+import { gitBranch } from "../runtime.ts";
+import { isRecord } from "../../util.ts";
 import { listSessionFiles, projectKey, sameSessionRevision } from "../sessions.ts";
 import { transcriptTotals, usageTotal } from "../totals.ts";
 import { createUsageStore } from "../usage.ts";
 import { parseSession } from "../usage-parser.ts";
+import { buildSessionReview, type SessionSummary } from "../session-stats.ts";
 import { buildVariables, VARIABLE_INFO } from "../variables.ts";
 import { startPanel } from "../web/server.ts";
 import { buildHeatmapSlots, cents, compact, heatmapLevel, localDateKey, substituteTemplate } from "../web/client/format.js";
@@ -204,7 +206,7 @@ test("parseSession counts assistant, usage, and compaction entries by local day 
 	assert.ok(Math.abs(dayTwo.cost - 0.015) < 1e-9);
 	// Compaction summaries carry usage but no model, so they land under "unknown".
 	assert.equal(required(models["test-provider/test-model"]).total, 1180);
-	assert.equal(required(models["test-provider/test-model"]).messages, 2);
+	assert.equal(required(models["test-provider/test-model"]).messages, 1);
 	assert.equal(required(models.unknown).total, 40);
 });
 
@@ -221,7 +223,7 @@ test("parseSession skips the copied history of a forked session", () => {
 	assert.equal(required(totals[0]).total, 7);
 });
 
-test("parseSession skips toolResult usage so delegate runs are not double-counted", () => {
+test("toolResult usage is real spend: the ledger and the session agree on it", () => {
 	const time = "2026-01-10T01:00:00.000Z";
 	const entries = [
 		{ type: "session", version: 3, id: "s3", timestamp: time, cwd: "/x" },
@@ -231,12 +233,14 @@ test("parseSession skips toolResult usage so delegate runs are not double-counte
 	const { days, models } = parseSession(entries.map((value) => entry(value)).join("\n"));
 	const totals = Object.values(days);
 	assert.equal(totals.length, 1);
-	assert.equal(required(totals[0]).total, 100);
+	assert.equal(required(totals[0]).total, 600);
+	assert.equal(required(totals[0]).messages, 1, "a tool result is spend, not a turn");
 	assert.equal(transcriptTotals(entries).total, 600);
-	assert.equal(models.unknown, undefined);
+	assert.equal(transcriptTotals(entries).messages, 1);
+	assert.equal(required(models.unknown).total, 500);
 });
 
-test("transcriptTotals includes delegated replays the ledger drops", () => {
+test("summary and non-turn usage contribute tokens but never turns", () => {
 	const entries = [
 		{ type: "message", timestamp: "2026-01-05T10:00:00.000Z", message: { role: "assistant", model: "m", usage: usage() } },
 		{ type: "message", timestamp: "2026-01-05T10:00:00.000Z", message: { role: "user", content: "hi" } },
@@ -245,11 +249,11 @@ test("transcriptTotals includes delegated replays the ledger drops", () => {
 	];
 	const transcript = transcriptTotals(entries);
 	assert.equal(transcript.total, 700);
-	assert.equal(transcript.messages, 3);
+	assert.equal(transcript.messages, 1);
 	const ledger = required(parseSession(entries.map((value) => entry(value)).join("\n")).days["2026-01-05"]);
-	assert.equal(ledger.total, 200);
-	assert.equal(ledger.messages, 2);
-	assert.ok(Math.abs(ledger.cost - 0.021) < 1e-9);
+	assert.equal(ledger.total, 700);
+	assert.equal(ledger.messages, 1);
+	assert.ok(Math.abs(ledger.cost - 0.071) < 1e-9);
 });
 
 test("usage totals derive missing token totals without adding reasoning twice", () => {
@@ -272,14 +276,14 @@ test("subagent assistant and summary replays count live while child files supply
 			{ type: "usage", timestamp: time, kind: "subagent-tool", provider: "p", model: "child", usage: usage({ totalTokens: 20, cost: { total: 0.002 } }) },
 			{ type: "usage", timestamp: time, kind: "future-kind", provider: "p", model: "parent", usage: usage({ totalTokens: 10, cost: { total: 0.001 } }) },
 		];
-		assert.equal(transcriptTotals(records).total, 570);
-		assert.equal(transcriptTotals(records).messages, 4);
+		assert.equal(transcriptTotals(records).total, 10, "legacy subagent copies are owned by child files");
+		assert.equal(transcriptTotals(records).messages, 0);
 		const parent = [
 			entry({ type: "session", timestamp: time, cwd: "/parent" }),
 			assistant(time, usage({ totalTokens: 100, cost: { total: 0.01 } })),
 			...records.map(entry),
 		].join("\n");
-		assert.equal(required(Object.values(parseSession(parent).days)[0]).total, 130);
+		assert.equal(required(Object.values(parseSession(parent).days)[0]).total, 110);
 		await writeFile(join(parentDir, "parent.jsonl"), parent);
 		await writeFile(join(childDir, "child.jsonl"), [
 			entry({ type: "session", timestamp: time, cwd: "/child", parentSession: join(parentDir, "parent.jsonl") }),
@@ -299,9 +303,9 @@ test("subagent assistant and summary replays count live while child files supply
 		const stats = await createUsageStore({ dirs: () => dirs, cachePath: join(root, "cache.json"), maxAgeMs: 0 }).get();
 		assert.equal(stats.sessions, 2);
 		assert.equal(stats.allTime.total, 670);
-		assert.equal(stats.allTime.messages, 5);
+		assert.equal(stats.allTime.messages, 2);
 		assert.ok(Math.abs(stats.allTime.cost - 0.067) < 1e-9);
-		assert.equal(required(stats.models["p/child"]).total, 520);
+		assert.equal(required(stats.models["p/child"]).total, 500);
 	} finally {
 		restore();
 	}
@@ -464,11 +468,14 @@ test("usage store scans session files, reuses its cache, and picks up changes", 
 	assert.equal(required(first.recentDays[29]).cacheRead, 0);
 	const cached: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 	assert.ok(isRecord(cached) && isRecord(cached.files));
-	assert.equal(cached.version, 7);
+	assert.equal(cached.version, 10);
 	assert.equal(Object.keys(cached.files).length, 1);
 
 	const again = await store.get();
 	assert.equal(again.allTime.total, 180);
+	const reloaded = await createUsageStore({ dirs: () => dirs, cachePath, maxAgeMs: 0 }).get();
+	assert.equal(reloaded.sessionReview?.recent.length, 1);
+	assert.equal(reloaded.sessionReview.recent[0]?.label, "x");
 
 	await writeFile(
 		file,
@@ -579,7 +586,9 @@ test("the panel rejects a wrong token and an oversized body", async () => {
 		assert.ok(script);
 		new Script(script, { filename: "flex-panel.js" });
 		assert.match(html, /id="page-usage"/);
+		assert.match(html, /id="page-sessions"/);
 		assert.match(html, /id="page-presence"/);
+		assert.match(html, /id="session-counts"/);
 		assert.match(html, /id="nav-prev"/);
 		assert.match(html, /id="nav-next"/);
 		assert.match(html, /name="chartType"/);
@@ -773,10 +782,142 @@ test("parseSession ignores nested usage in content and long toolResults", () => 
 	const { days, models } = parseSession(text);
 	const totals = Object.values(days);
 	assert.equal(totals.length, 1);
-	assert.equal(required(totals[0]).total, 120);
+	assert.equal(required(totals[0]).total, 7897);
 	assert.equal(required(totals[0]).messages, 1);
 	assert.equal(required(models["p1/m1"]).total, 120);
 	assert.equal(required(models["p1/m1"]).messages, 1);
+});
+
+test("parseSession records tool calls, errors, runs, context peaks, and compaction events", () => {
+	const first = "2026-01-10T01:00:00.000Z";
+	const second = "2026-01-10T01:05:00.000Z";
+	const text = [
+		entry({ type: "session", version: 3, id: "s-meta", timestamp: first, cwd: "/work/app" }),
+		entry({ type: "message", id: "u1", timestamp: first, message: { role: "user", content: "hi" } }),
+		entry({
+			type: "message", id: "a1", timestamp: first,
+			message: {
+				role: "assistant", provider: "p", model: "m", stopReason: "toolUse", durationMs: 1000,
+				usage: usage({ input: 10, cacheRead: 90, cacheWrite: 5, totalTokens: 125, cost: { total: 0.1 } }),
+				content: [{ type: "toolCall", name: "edit", arguments: {} }],
+			},
+		}),
+		entry({ type: "message", id: "r1", timestamp: first, message: { role: "toolResult", toolName: "edit", isError: true, durationMs: 40, content: [] } }),
+		entry({
+			type: "message", id: "a2", timestamp: first,
+			message: {
+				role: "assistant", provider: "p", model: "m", stopReason: "stop", durationMs: 2000,
+				usage: usage({ input: 5, cacheRead: 1000, totalTokens: 1005, cost: { total: 0.05 } }),
+				content: [{ type: "toolCall", name: "bash", arguments: {} }, { type: "text", text: "done" }],
+			},
+		}),
+		entry({ type: "message", id: "r2", timestamp: first, message: { role: "toolResult", toolName: "bash", isError: false, durationMs: 60, content: [] } }),
+		entry({ type: "message", id: "u2", timestamp: first, message: { role: "user", content: "again" } }),
+		entry({ type: "compaction", id: "c1", timestamp: second, usage: usage({ totalTokens: 10, cost: { total: 0.01 } }) }),
+		entry({ type: "message", id: "a3", timestamp: second, message: { role: "assistant", provider: "p", model: "m", stopReason: "aborted", durationMs: 500, content: [] } }),
+	].join("\n");
+	const parsed = parseSession(text);
+	assert.equal(parsed.id, "s-meta");
+	assert.equal(parsed.userMessages, 2);
+	assert.equal(parsed.longestRun, 2);
+	assert.equal(parsed.peakContext, 1010);
+	assert.equal(parsed.compactions, 1);
+	assert.equal(parsed.assistantOutput, true);
+	assert.equal(parsed.assistantMs, 3500);
+	assert.deepEqual(parsed.tools.edit, { calls: 1, errors: 1, durationMs: 40 });
+	assert.deepEqual(parsed.tools.bash, { calls: 1, errors: 0, durationMs: 60 });
+	assert.deepEqual(parsed.stops, { toolUse: 1, stop: 1, aborted: 1 });
+	assert.equal(parsed.startedAt, Date.parse(first));
+});
+
+test("buildSessionReview aggregates scopes, records, and recent session rows", () => {
+	const now = new Date(2026, 1, 15, 12, 0, 0);
+	const at = (daysAgo: number, hour: number) => new Date(2026, 1, 15 - daysAgo, hour, 0, 0).getTime();
+	const totals = (total: number, cost: number, messages: number) => ({
+		input: 10, output: 20, cacheRead: 50, cacheWrite: 5, reasoning: 2, total, cost, messages,
+	});
+	const summary = (id: string, daysAgo: number, total: number, cost: number, messages: number, tools: SessionSummary["tools"], extra: Partial<SessionSummary> = {}): SessionSummary => ({
+		id, project: `/p/${id}`, label: id, startedAt: at(daysAgo, 9), endedAt: at(daysAgo, 10),
+		totals: totals(total, cost, messages),
+		models: { "p/m": { total, cost, messages } },
+		tools, userMessages: 2, assistantMs: 4000, longestRun: 3, peakContext: 50_000, compactions: 1,
+		assistantOutput: true, stops: { stop: 2 }, activeDays: 1, ...extra,
+	});
+	const sessions = [
+		summary("today", 0, 3000, 0.3, 6, { read: { calls: 3, errors: 1, durationMs: 100 }, edit: { calls: 1, errors: 0, durationMs: 50 } }, { longestRun: 5, peakContext: 70_000, compactions: 2 }),
+		summary("yesterday", 1, 1000, 0.1, 2, { bash: { calls: 2, errors: 0, durationMs: 200 } }),
+		summary("tendays", 10, 500, 0.05, 1, {}),
+		summary("fortydays", 40, 200, 0.02, 1, {}),
+	];
+	const review = buildSessionReview(sessions, now);
+	assert.equal(review.scopes.today.sessions, 1);
+	assert.equal(review.scopes.week.sessions, 2);
+	assert.equal(review.scopes.month.sessions, 3);
+	assert.equal(review.scopes.allTime.sessions, 4);
+	assert.equal(review.scopes.last7.sessions, 4);
+	assert.equal(review.scopes.last30.sessions, 4);
+	assert.equal(review.scopes.last90.sessions, 4);
+	const all = review.scopes.allTime;
+	assert.equal(all.totals.total, 4700);
+	assert.equal(all.totals.messages, 10);
+	assert.equal(all.toolCalls, 6);
+	assert.equal(all.toolErrors, 1);
+	assert.equal(all.toolDurationMs, 350);
+	assert.equal(all.assistantMs, 16_000);
+	assert.equal(all.longestRun, 5);
+	assert.equal(all.peakContext, 70_000);
+	assert.equal(all.compactions, 5);
+	assert.deepEqual(all.tools.map((tool) => tool.tool), ["read", "bash", "edit"]);
+	assert.equal(all.tools[0]?.calls, 3);
+	assert.deepEqual(all.projects.map((project) => project.label), ["today", "yesterday", "tendays", "fortydays"]);
+	assert.equal(all.models[0]?.sessions, 4);
+	assert.equal(all.records.heaviest?.label, "today");
+	assert.equal(all.records.longest?.label, "today");
+	assert.equal(all.records.tooliest?.label, "today");
+	assert.equal(all.records.turniest?.label, "today");
+	assert.deepEqual(review.recent.map((row) => row.label), ["today", "yesterday", "tendays", "fortydays"]);
+	assert.equal(review.recent[0]?.durationMs, 3_600_000);
+	assert.equal(review.recent[0].tools[0]?.tool, "read");
+	assert.equal(review.recent[0].models[0]?.model, "p/m");
+});
+
+test("buildSessionReview drops zero-usage failure shells but keeps zero-token text and tool sessions", () => {
+	const now = new Date(2026, 1, 15, 12, 0, 0).getTime();
+	const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0, cost: 0, messages: 1 };
+	const base = (id: string, extra: Partial<SessionSummary> = {}): SessionSummary => ({
+		id, project: "/p/x", label: id, startedAt: now - 1000, endedAt: now,
+		totals, models: {}, tools: {}, userMessages: 1, assistantMs: 100, longestRun: 1,
+		peakContext: 0, compactions: 0, assistantOutput: false, stops: { error: 1 }, activeDays: 1, ...extra,
+	});
+	const review = buildSessionReview([
+		base("shell"),
+		base("text", { assistantOutput: true }),
+		base("tools", { tools: { bash: { calls: 1, errors: 0, durationMs: 10 } } }),
+		base("spend", { totals: { ...totals, total: 50, cost: 0.01 } }),
+	], new Date(now));
+	assert.deepEqual(review.recent.map((row) => row.id).sort(), ["spend", "text", "tools"]);
+	assert.equal(review.scopes.allTime.sessions, 3);
+	assert.equal(review.scopes.allTime.totals.messages, 3);
+});
+
+test("buildSessionReview caps recent rows at 20 and session-count scopes at 7, 30, and 90", () => {
+	const now = new Date(2026, 1, 15, 12, 0, 0);
+	const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 1, cost: 0, messages: 1 };
+	const sessions: SessionSummary[] = Array.from({ length: 95 }, (_, index) => ({
+		id: `s${index}`, project: "/p/x", label: "x",
+		startedAt: now.getTime() - (index + 1) * 86_400_000,
+		endedAt: now.getTime() - index * 86_400_000,
+		totals, models: {}, tools: {}, userMessages: 1, assistantMs: 0, longestRun: 1,
+		peakContext: 0, compactions: 0, assistantOutput: false, stops: {}, activeDays: 1,
+	}));
+	const review = buildSessionReview(sessions, now);
+	assert.equal(review.recent.length, 20);
+	assert.equal(review.scopes.last7.sessions, 7);
+	assert.equal(review.scopes.last30.sessions, 30);
+	assert.equal(review.scopes.last90.sessions, 90);
+	assert.equal(review.scopes.allTime.sessions, 95);
+	assert.equal(review.recent[0]?.id, "s0");
+	assert.equal(review.recent[19]?.id, "s19");
 });
 
 test("usage store retains in-memory cache across foreign cache versions and restores the current version", async () => {
@@ -799,13 +940,13 @@ test("usage store retains in-memory cache across foreign cache versions and rest
 	assert.equal((await store.get()).allTime.total, 300);
 	const restored: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 	assert.ok(isRecord(restored) && isRecord(restored.files));
-	assert.equal(restored.version, 7);
+	assert.equal(restored.version, 10);
 	assert.equal(Object.keys(restored.files).length, 1);
 
 	store.invalidate();
 	const [file, record] = required(Object.entries(restored.files)[0]);
 	assert.ok(isRecord(record));
-	await writeFile(cachePath, JSON.stringify({ version: 7, files: { [file]: { ...record, days: "invalid" } } }));
+	await writeFile(cachePath, JSON.stringify({ version: 10, files: { [file]: { ...record, days: "invalid" } } }));
 	assert.equal((await store.get()).allTime.total, 300);
 });
 

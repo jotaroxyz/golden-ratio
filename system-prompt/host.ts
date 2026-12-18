@@ -24,8 +24,12 @@ const NAMES: Record<string, string> = {
   golden_ratio_persona: "Persona", golden_ratio_subagents: "Subagents",
 };
 
-export async function capturePrompt(options: BuildSystemPromptOptions, ctx: Pick<ExtensionContext, "model">): Promise<PromptSnapshot> {
-  const sections = options.forceSystemPrompt === undefined ? await nativeSections(options) : { upstream: options.forceSystemPrompt };
+export async function capturePrompt(
+  options: BuildSystemPromptOptions,
+  ctx: Pick<ExtensionContext, "model">,
+  rendered?: Record<string, string>,
+): Promise<PromptSnapshot> {
+  const sections = rendered ?? (options.forceSystemPrompt === undefined ? await nativeSections(options) : { upstream: options.forceSystemPrompt });
   const files = (options.contextFiles ?? []).map((file) => ({ ...file }));
   const skills = (options.skills ?? []).map(({ name, description, filePath }) => ({ name, description, filePath }));
   const sources: PromptSource[] = Object.entries(sections).map(([id, text]) => ({

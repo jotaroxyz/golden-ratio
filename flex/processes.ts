@@ -1,7 +1,9 @@
 import { readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { atomicWriteFileSync, isRecord } from "./runtime.ts";
+import { atomicWriteFileSync, isAlive } from "../fs.ts";
+import { isRecord } from "../util.ts";
+export { isAlive };
 
 export type PresenceState = "off" | "connecting" | "connected" | "error";
 export type SessionSource = "latest" | "longest";
@@ -38,12 +40,6 @@ const isProcessInfo = (value: unknown): value is ProcessInfo =>
 
 const directory = () => join(getAgentDir(), "flex", "processes");
 const snapshotPath = (pid: number) => join(directory(), `${pid}.json`);
-
-export function isAlive(pid: number): boolean {
-	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-	try { process.kill(pid, 0); return true; }
-	catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
-}
 
 export function publish(info: ProcessInfo): void {
 	atomicWriteFileSync(snapshotPath(info.pid), JSON.stringify({ ...info, updatedAt: Date.now() }));

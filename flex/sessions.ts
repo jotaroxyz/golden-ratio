@@ -1,6 +1,8 @@
 import { readdir, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { isRecord } from "./runtime.ts";
+import { isRecord } from "../util.ts";
+import { projectKey, projectLabel } from "../paths.ts";
+export { projectKey, projectLabel };
 
 export const READ_CONCURRENCY = 16;
 export type SessionRevision = { size: number; mtimeMs: number };
@@ -83,11 +85,3 @@ export function sessionBufferHeader(buf: Buffer): { header?: SessionHeader; entr
 	}
 	return { entriesStart: 0 };
 }
-
-export function projectKey(cwd: string): string {
-	const path = cwd.replace(/\\/g, "/").replace(/\/+$/, "") || (cwd.startsWith("/") ? "/" : "");
-	return /^[a-z]:/i.test(path) || path.startsWith("//") ? path.toLowerCase() : path;
-}
-
-export const projectLabel = (cwd: string): string =>
-	cwd.replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop() || "unknown";

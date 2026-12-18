@@ -88,7 +88,7 @@ function createProfile(name, native) {
 	return {
 		id: crypto.randomUUID(), name, mode: native.sources.length ? "blocks" : "raw", raw: native.defaultPrompt,
 		blocks: native.sources.map((source) => ({ id: crypto.randomUUID(), name: source.name, source: source.id, enabled: true, text: null })),
-		includeNew: true, interpolate: false, variables: {},
+		includeNew: true, interpolate: false, variables: {}, disabledTools: [],
 	};
 }
 
@@ -99,7 +99,7 @@ function importedProfiles(text, filename, native) {
 	const value = JSON.parse(text);
 	const profiles = validConfig(value) ? value.profiles : validProfile(value) ? [value] : null;
 	if (!profiles) throw new Error("expected a version 2 config or a complete prompt profile");
-	return profiles.map((profile) => ({ ...copyValue(profile), id: crypto.randomUUID(), blocks: profile.blocks.map((block) => ({ ...block, id: crypto.randomUUID() })) }));
+	return profiles.map((profile) => ({ ...copyValue(profile), disabledTools: [...(profile.disabledTools ?? [])], id: crypto.randomUUID(), blocks: profile.blocks.map((block) => ({ ...block, id: crypto.randomUUID() })) }));
 }
 
 /** @template {keyof HTMLElementTagNameMap} Tag
@@ -153,6 +153,8 @@ let remoteState = null;
 /** @type {Failure | null} */
 let failure = null;
 let notice = "";
+/** @type {string[]} */
+let knownTools = [];
 let draftGeneration = 0;
 /** @type {DocumentOperation | null} */
 let documentOperation = null;
@@ -297,6 +299,7 @@ function resetDraft(state) {
 	undoStack = [];
 	redoStack = [];
 	editGroup = "";
+	knownTools = [...new Set([...state.snapshot.tools, ...state.config.profiles.flatMap((profile) => profile.disabledTools ?? [])])];
 	noteDraftChange();
 	conflict = false;
 	remoteState = null;
@@ -765,6 +768,25 @@ function renderVariables() {
 	});
 }
 
+function renderTools() {
+	const profile = activeProfile();
+	const disabled = new Set(profile.disabledTools ?? []);
+	const names = [...new Set([...knownTools, ...nativeSnapshot.tools, ...disabled])];
+	knownTools = names;
+	renderCached("disabled-tools", [profile.id, names, [...disabled]], () => {
+		byId("disabled-tools").replaceChildren(...(names.length ? names.map((name) => {
+			const input = node("input", { type: "checkbox", checked: disabled.has(name), dataset: { tool: name }, attrs: { "aria-label": `Disable ${name}` } });
+			input.addEventListener("change", () => changeConfig(() => {
+				const target = activeProfile();
+				const next = new Set(target.disabledTools ?? []);
+				if (input.checked) next.add(name); else next.delete(name);
+				target.disabledTools = [...next];
+			}, `tools:${profile.id}`));
+			return node("label", { className: "check-label" }, input, name);
+		}) : [node("span", { className: "muted" }, "No tools")]));
+	});
+}
+
 function renderStats() {
 	const prompt = displayedPrompt();
 	const stats = { tokens: estimateTokens(prompt), characters: prompt.length, lines: prompt ? prompt.split("\n").length : 0 };
@@ -904,7 +926,7 @@ function render() {
 	if (!loaded) return;
 	composition = compose(activeProfile(), nativeSnapshot);
 	if (!composition.blocks.some((block) => block.id === selections.get(draftConfig.active))) selections.set(draftConfig.active, composition.blocks[0]?.id);
-	renderProfiles(); renderNavigator(); renderEditor(); renderVariables(); renderStats(); renderInspector();
+	renderProfiles(); renderNavigator(); renderEditor(); renderVariables(); renderTools(); renderStats(); renderInspector();
 }
 
 /** @param {ElementId[]} ids @param {number} selected */
@@ -1059,7 +1081,7 @@ profileAction("profile-rename", () => {
 profileAction("profile-new", () => ask({ title: "New profile from Pi", value: "New profile" }, (name) => changeConfig(() => { const profile = createProfile(name, nativeSnapshot); draftConfig.profiles.push(profile); draftConfig.active = profile.id; })));
 profileAction("profile-duplicate", () => {
 	const original = copyValue(activeProfile());
-	ask({ title: "Duplicate profile", value: `${original.name} copy`, confirm: "Duplicate" }, (name) => changeConfig(() => { const profile = { ...original, id: crypto.randomUUID(), name, blocks: original.blocks.map((block) => ({ ...block, id: crypto.randomUUID() })) }; draftConfig.profiles.push(profile); draftConfig.active = profile.id; }));
+	ask({ title: "Duplicate profile", value: `${original.name} copy`, confirm: "Duplicate" }, (name) => changeConfig(() => { const profile = { ...original, id: crypto.randomUUID(), name, disabledTools: [...(original.disabledTools ?? [])], blocks: original.blocks.map((block) => ({ ...block, id: crypto.randomUUID() })) }; draftConfig.profiles.push(profile); draftConfig.active = profile.id; }));
 });
 profileAction("profile-delete", () => {
 	const next = draftConfig.profiles.find((profile) => profile.id !== draftConfig.active);

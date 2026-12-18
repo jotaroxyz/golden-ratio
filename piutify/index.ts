@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { Container, type TUI } from "@earendil-works/pi-tui";
 import { readConfig, updateConfig } from "../config.ts";
 import { contributeSettings } from "../settings.ts";
+import { isRecord } from "../util.ts";
 import { TerminalCanvas } from "./canvas.ts";
 import { installConversationColumn } from "./conversation.ts";
 import { installThinCursor, PiutifyEditor } from "./editor.ts";
@@ -11,9 +12,12 @@ import { installThinkingPanels } from "./thinking.ts";
 import { installCollapsedToolImages, registerToolReceipts } from "./tools.ts";
 import { installUserPrompts } from "./user.ts";
 import { SidebarProjects, type SidebarProject } from "./projects.ts";
-import { METRICS_ENTRY, sessionMetrics } from "./metrics.ts";
 import { openProjectTerminal } from "./terminal.ts";
-import { directoryLabel, PiutifySidebar, sidebarContext, sidebarCost, viewSidebarSession, type SidebarAction } from "./sidebar.ts";
+import { PiutifySidebar, viewSidebarSession, type SidebarAction } from "./sidebar.ts";
+import { createFooter } from "./footer.ts";
+import { SessionTracker } from "./tracker.ts";
+
+export { footerLine, footerShimmer } from "./footer.ts";
 
 type EditorFactory = NonNullable<ReturnType<ExtensionContext["ui"]["getEditorComponent"]>>;
 interface PiutifyConfig {
@@ -28,7 +32,7 @@ const defaults: PiutifyConfig = { sidebar: false, centerConversation: false, con
 const validWidth = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
 function configFrom(value: unknown): PiutifyConfig {
-  const stored = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const stored = isRecord(value) ? value : {};
   return {
     sidebar: typeof stored.sidebar === "boolean" ? stored.sidebar : defaults.sidebar,
     centerConversation: typeof stored.centerConversation === "boolean" ? stored.centerConversation : defaults.centerConversation,
@@ -36,45 +40,6 @@ function configFrom(value: unknown): PiutifyConfig {
     minimalPrompt: typeof stored.minimalPrompt === "boolean" ? stored.minimalPrompt : defaults.minimalPrompt,
     toolPreviews: typeof stored.toolPreviews === "boolean" ? stored.toolPreviews : defaults.toolPreviews,
   };
-}
-
-export function footerLine(left: string, right: string, width: number): string[] {
-  width = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
-  if (!width) return [];
-  const singleLine = (text: string) => text.replace(/[\r\n\t\u2028\u2029]+/g, " ");
-  const rightText = truncateToWidth(singleLine(right), width, "…");
-  const leftText = truncateToWidth(singleLine(left), Math.max(0, width - visibleWidth(rightText) - 2), "…");
-  if (!visibleWidth(leftText)) return [rightText];
-  return [leftText + " ".repeat(width - visibleWidth(leftText) - visibleWidth(rightText)) + rightText];
-}
-
-const FOOTER_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const shimmerColors = ["thinkingHigh", "accent", "muted", "dim"] as const;
-
-export function footerShimmer(text: string, theme: Theme, frame: number): string {
-  const cells = Array.from(FOOTER_SEGMENTER.segment(text), ({ segment }) => segment);
-  if (!cells.length) return "";
-  const center = frame % cells.length;
-  let output = "";
-  for (let start = 0; start < cells.length;) {
-    const distance = Math.abs(start - center);
-    const color = shimmerColors[Math.min(distance, shimmerColors.length - 1)]!;
-    let end = start + 1;
-    while (end < cells.length && shimmerColors[Math.min(Math.abs(end - center), shimmerColors.length - 1)] === color) end++;
-    output += theme.fg(color, cells.slice(start, end).join(""));
-    start = end;
-  }
-  return output;
-}
-
-function contextLabel(ctx: ExtensionContext): string {
-  const usage = ctx.getContextUsage();
-  const tokens = usage?.tokens;
-  const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow;
-  const amount = typeof tokens === "number" && Number.isFinite(tokens) ? Math.round(tokens).toLocaleString("en-US") : "?";
-  const limit = typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
-    ? Math.round(contextWindow).toLocaleString("en-US") : "";
-  return limit ? `${amount}/${limit} ctx` : amount === "?" ? "" : `${amount} ctx`;
 }
 
 export default function piutify(pi: ExtensionAPI): void {
@@ -88,11 +53,6 @@ export default function piutify(pi: ExtensionAPI): void {
   const disposers: (() => void)[] = [];
   let previousEditor: { factory: EditorFactory | undefined } | undefined;
   const projects = new SidebarProjects();
-  let tracking = false;
-  let runStarted: number | undefined;
-  let elapsed = 0;
-  let turns = 0;
-  let failed = false;
   let sidebar: PiutifySidebar | undefined;
   let sidebarTimer: NodeJS.Timeout | undefined;
   let refreshSidebar: (() => void) | undefined;
@@ -105,6 +65,7 @@ export default function piutify(pi: ExtensionAPI): void {
     if (!metadataError && currentContext) currentContext.ui.notify(`piutify: ${String(error)}`, "warning");
     metadataError = true;
   };
+  const tracker = new SessionTracker(pi, reportError);
   const unfocusSidebar = () => {
     const editor = activeTui?.children[EDITOR_CHILD];
     if (sidebar?.focused && editor instanceof Container) activeTui?.setFocus(editor.children[0] ?? null);
@@ -137,7 +98,7 @@ export default function piutify(pi: ExtensionAPI): void {
       let ticks = 0;
       sidebarTimer = setInterval(() => {
         if (!sidebarVisible()) return;
-        if (runStarted !== undefined) { refreshSidebar?.(); activeTui?.requestRender(); }
+        if (tracker.working) { refreshSidebar?.(); activeTui?.requestRender(); }
         if (++ticks % 2 === 0) void pollProjects().catch(reportError);
       }, 1000);
       sidebarTimer.unref();
@@ -220,18 +181,10 @@ export default function piutify(pi: ExtensionAPI): void {
     if (project && currentContext === ctx) await act({ type: "project", project }, ctx);
   };
 
-  const finishRun = () => {
-    if (runStarted === undefined) return;
-    elapsed += Math.max(0, Date.now() - runStarted);
-    runStarted = undefined;
-    try { pi.appendEntry(METRICS_ENTRY, { elapsed, turns }); }
-    catch (error) { reportError(error); }
-  };
   const cleanup = async () => {
-    finishRun();
+    tracker.stop();
     clearInterval(sidebarTimer);
     sidebarTimer = undefined;
-    tracking = false;
     unfocusSidebar();
     sidebar?.update(undefined);
     refreshSidebar = undefined;
@@ -310,8 +263,7 @@ export default function piutify(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    tracking = true;
-    ({ elapsed, turns } = sessionMetrics(ctx.sessionManager.getEntries()));
+    tracker.start(ctx.sessionManager.getEntries());
     if (ctx.mode !== "tui") {
       await projects.enter(ctx).catch(reportError);
       return;
@@ -334,66 +286,20 @@ export default function piutify(pi: ExtensionAPI): void {
       }, unfocusSidebar);
       ctx.ui.setFooter((tui, theme, footerData) => {
         activeTui = tui;
-        const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
-        let usageKey: string | undefined;
-        let usageLabel = "";
-        let sidebarUsageKey: string | undefined;
-        let sidebarUsage = "";
-        let sidebarSignature = "";
-        refreshSidebar = () => {
-          if (!sidebarVisible()) return;
-          const key = `${ctx.sessionManager.getLeafId()}:${currentModel?.provider}/${currentModel?.id}`;
-          if (key !== sidebarUsageKey) {
-            sidebarUsageKey = key;
-            sidebarUsage = sidebarContext(ctx, sidebarCost(ctx.sessionManager.getEntries()));
-          }
-          const data = {
-            cwd: ctx.cwd, elapsed: elapsed + (runStarted === undefined ? 0 : Math.max(0, Date.now() - runStarted)), working: runStarted !== undefined, turns,
-            model: currentModel?.name ?? currentModel?.id ?? "no model", thinking: pi.getThinkingLevel(), context: sidebarUsage,
-            statuses: [...footerData.getExtensionStatuses().values()].filter(Boolean).join(" · "), projects: projectRows,
-          };
-          const signature = JSON.stringify([data.working, Math.floor(data.elapsed / 1000), data.turns, data.model, data.thinking, data.context, data.statuses, projectSignature]);
-          if (signature === sidebarSignature) return;
-          sidebarSignature = signature;
-          sidebar?.update(data);
-        };
-        let shimmerFrame = 0;
-        const shimmer = setInterval(() => {
-          if (!currentContext || ctx.isIdle()) return;
-          if (sidebarVisible()) { sidebar?.animate(); return; }
-          shimmerFrame++;
-          tui.requestRender();
-        }, 80);
-        shimmer.unref();
-        let dispose = () => { clearInterval(shimmer); unsubscribe(); };
-        const stop = () => { dispose(); dispose = () => {}; };
-        disposers.push(stop);
-        return {
-          dispose: stop,
-          invalidate() {
-            canvas?.apply(theme);
-          },
-          render(width: number): string[] {
-            if (!currentContext) return [];
-            // pi reapplies its saved cursor setting after session_start during /reload.
-            if (restoreTerminal && !tui.getShowHardwareCursor()) tui.setShowHardwareCursor(true);
-            if (sidebarVisible()) { refreshSidebar?.(); return []; }
-            unfocusSidebar();
-            const statuses = [...footerData.getExtensionStatuses().values()].filter(Boolean).join(" · ");
-            const level = pi.getThinkingLevel();
-            const model = currentModel?.name ?? currentModel?.id ?? "no model";
-            const key = `${ctx.sessionManager.getSessionId()}:${ctx.sessionManager.getLeafId()}:${currentModel?.provider}/${currentModel?.id}`;
-            if (key !== usageKey) {
-              usageKey = key;
-              usageLabel = contextLabel(ctx);
-            }
-            const directory = directoryLabel(ctx.cwd);
-            const left = [directory, footerData.getGitBranch(), statuses].filter(Boolean).join(" · ");
-            const right = [model, level === "off" ? "" : level, usageLabel].filter(Boolean).join(" · ");
-            const lines = footerLine(left, right, width);
-            return lines.map((line) => ctx.isIdle() ? theme.fg("dim", line) : footerShimmer(line, theme, shimmerFrame));
-          },
-        };
+        return createFooter({
+          ctx, tui, theme, footerData, pi, tracker,
+          currentModel: () => currentModel,
+          isCurrent: () => currentContext === ctx,
+          sidebarVisible,
+          sidebar: () => sidebar,
+          projectRows: () => projectRows,
+          projectSignature: () => projectSignature,
+          unfocusSidebar,
+          canvas: () => canvas,
+          restoreTerminal: () => restoreTerminal,
+          onRefresh: (refresh) => { refreshSidebar = refresh; },
+          disposers,
+        });
       });
       const colors = activeTui ? await activeTui.queryTerminalColors({ timeoutMs: 100 }) : {};
       if (activeTui) {
@@ -427,28 +333,28 @@ export default function piutify(pi: ExtensionAPI): void {
   });
   pi.on("thinking_level_select", () => { refreshSidebar?.(); activeTui?.requestRender(); });
   pi.on("agent_start", (_event, ctx) => {
-    if (!tracking) return;
-    if (runStarted === undefined) { runStarted = Date.now(); failed = false; }
+    if (!tracker.tracking) return;
+    tracker.beginRun();
     void projects.update("running", ctx).catch(reportError);
     refreshSidebar?.();
     activeTui?.requestRender();
   });
   pi.on("turn_start", () => {
-    if (!tracking) return;
-    turns++;
+    if (!tracker.tracking) return;
+    tracker.incrementTurns();
     refreshSidebar?.();
     activeTui?.requestRender();
   });
   pi.on("message_end", (event) => {
-    if (event.message.role === "assistant") failed = event.message.stopReason === "error";
+    if (event.message.role === "assistant") tracker.noteAssistantStop(event.message.stopReason);
   });
-  pi.on("session_compact_failed", (event) => { if (!event.willRetry && !event.aborted) failed = true; });
+  pi.on("session_compact_failed", (event) => { tracker.noteCompactFailed(event.willRetry, event.aborted); });
   pi.on("turn_end", () => { refreshSidebar?.(); activeTui?.requestRender(); });
-  pi.on("session_info_changed", (_event, ctx) => { if (tracking) void projects.enter(ctx).catch(reportError); });
+  pi.on("session_info_changed", (_event, ctx) => { if (tracker.tracking) void projects.enter(ctx).catch(reportError); });
   pi.on("agent_settled", async (event, ctx) => {
-    if (!tracking) return;
-    finishRun();
-    await projects.update(failed || event.aborted ? "failed" : "done", ctx).catch(reportError);
+    if (!tracker.tracking) return;
+    tracker.finishRun();
+    await projects.update(tracker.outcome(event.aborted), ctx).catch(reportError);
     refreshSidebar?.();
     await pollProjects().catch(reportError);
     activeTui?.requestRender();

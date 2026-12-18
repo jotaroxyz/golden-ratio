@@ -7,7 +7,9 @@ import {
   Container, matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { SidebarProject, SidebarSession } from "./projects.ts";
-import { formatCost, formatDuration } from "../flex/format.ts";
+import { formatDuration } from "../format.ts";
+export { sidebarContext } from "./context.ts";
+import { projectLabel } from "../paths.ts";
 
 const PROJECT_CLICK_DELAY = 550;
 const clean = (text: string) => stripTerminalSequences(text).replace(/[\r\n\t\u0000-\u001f\u007f\u2028\u2029]/g, " ");
@@ -16,15 +18,6 @@ export const directoryLabel = (cwd: string) => cwd.split(/[\\/]+/).filter(Boolea
 export function sectionLine(label: string, width: number): string {
   const prefix = truncateToWidth(`${label} `, width, "");
   return prefix + "─".repeat(Math.max(0, width - visibleWidth(prefix)));
-}
-
-export function sidebarContext(ctx: ExtensionContext, cost: number): string {
-  const usage = ctx.getContextUsage();
-  const percent = usage?.percent;
-  const tokens = usage?.tokens;
-  const amount = typeof tokens === "number" && Number.isFinite(tokens) ? Math.round(tokens).toLocaleString("en-US") : "?";
-  const fraction = typeof percent === "number" && Number.isFinite(percent) ? percent.toFixed(1) : "?";
-  return `${fraction}% (${amount}) ${formatCost(cost)}`;
 }
 
 export function sidebarCost(entries: readonly SessionEntry[]): number {
@@ -144,7 +137,7 @@ export class PiutifySidebar implements Component {
     if (data.statuses) rows.push({ text: "" }, { text: sectionLine("status", inner), bold: true, color: "dim" }, { text: data.statuses, color: "dim" });
     rows.push({ text: "" }, { text: sectionLine("projects", inner), bold: true, color: "dim" });
     const projects: Row[] = [];
-    const projectName = (cwd: string) => clean(cwd).split(/[\\/]+/).filter(Boolean).at(-1) || clean(cwd);
+    const projectName = (cwd: string) => projectLabel(clean(cwd));
     const names = new Map<string, number>();
     for (const project of data.projects) {
       const name = projectName(project.cwd);

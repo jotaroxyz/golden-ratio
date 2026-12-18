@@ -39,7 +39,7 @@ function rawConfig(raw: string): PromptConfig {
     version: 2, enabled: true, active: "custom",
     profiles: [{
       id: "custom", name: "Custom", mode: "raw", raw, blocks: [],
-      includeNew: true, interpolate: false, variables: {},
+      includeNew: true, interpolate: false, variables: {}, disabledTools: [],
     }],
   };
 }
@@ -56,7 +56,7 @@ test("missing settings return a disabled live blocks profile and a stable docume
     version: 2, enabled: false, active: "custom",
     profiles: [{
       id: "custom", name: "Custom", mode: "blocks", raw: "", blocks: [],
-      includeNew: true, interpolate: false, variables: {},
+      includeNew: true, interpolate: false, variables: {}, disabledTools: [],
     }],
   });
   assert.deepEqual(document.history, []);
@@ -171,6 +171,11 @@ test("invalid save envelopes and configuration schemas reject with 400 without c
     ["array variables", withProfile({ variables: [] })],
     ["nonstring variable value", withProfile({ variables: { cwd: 1 } })],
     ["invalid variable name", withProfile({ variables: { "with space": "value" } })],
+    ["nonarray disabled tools", withProfile({ disabledTools: "bash" })],
+    ["null disabled tools", withProfile({ disabledTools: null })],
+    ["blank disabled tool", withProfile({ disabledTools: [" "] })],
+    ["nonstring disabled tool", withProfile({ disabledTools: [1] })],
+    ["duplicate disabled tools", withProfile({ disabledTools: ["bash", "bash"] })],
   ];
   for (const [name, config] of invalidConfigs) {
     await assert.rejects(saveConfig({ config, revision: document.revision }), hasStatus(400), name);
@@ -206,7 +211,7 @@ test("profile order, active selection, blocks, variables, and exact text survive
   };
   config.profiles.push({
     id: "a-blocks", name: "Blocks", mode: "blocks", raw: "retained raw draft {{cwd}}",
-    includeNew: false, interpolate: true,
+    includeNew: false, interpolate: true, disabledTools: ["bash", "delegate"],
     variables: { cwd: "/custom", "section:context": "{{cwd}}", "with-dash": " 界 ", under_score: "", "project.name": "project" },
     blocks: [
       { id: "notes", name: "Notes", source: null, enabled: true, text: "  {{cwd}}\r\n\t " },

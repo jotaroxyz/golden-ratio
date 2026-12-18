@@ -1,4 +1,4 @@
-import { compactTokens, formatCost, formatDuration, fullTokens, clockTime } from "./format.ts";
+import { compactTokens, formatCost, formatDuration, fullTokens, clockTime } from "../format.ts";
 import type { UsageTotals } from "./totals.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 
@@ -26,9 +26,14 @@ const amount = (totals: UsageTotals) => ({
 	messages: totals.messages.toLocaleString("en-US"),
 });
 
-function cacheHitPercent(stats: UsageStats): string {
+export function cacheHitRate(stats: UsageStats): number | null {
 	const prompt = stats.allTime.input + stats.allTime.cacheRead;
-	return prompt > 0 ? `${Math.round((stats.allTime.cacheRead / prompt) * 100)}%` : "0%";
+	return prompt > 0 ? stats.allTime.cacheRead / prompt : null;
+}
+
+function cacheHitPercent(stats: UsageStats): string {
+	const rate = cacheHitRate(stats);
+	return rate === null ? "0%" : `${Math.round(rate * 100)}%`;
 }
 
 export function buildVariables(context: VariableContext): Record<string, string> {

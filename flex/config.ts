@@ -1,5 +1,7 @@
-import { statSync } from "node:fs";
-import { configPath, readConfig, updateConfig } from "../config.ts";
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { configPath, updateConfig } from "../config.ts";
+import { isRecord } from "../util.ts";
 import type { SessionSource } from "./processes.ts";
 
 const bool = (value: unknown, fallback: boolean): boolean => typeof value === "boolean" ? value : fallback;
@@ -26,9 +28,18 @@ export type PresenceConfig = {
 	updateIntervalSec: number;
 };
 
+export type WidgetConfig = {
+	enabled: boolean;
+	/** Loopback port the widget JSON endpoint listens on; expose it with a tunnel. */
+	port: number;
+	/** Shared secret sent as ?key=; the only thing gating the public tunnel URL. */
+	key: string;
+};
+
 export type FlexConfig = {
 	source: SessionSource;
 	presence: PresenceConfig;
+	widget: WidgetConfig;
 	usage: { extraSessionDirs: string[] };
 };
 
@@ -47,19 +58,28 @@ export const DEFAULT_PRESENCE: PresenceConfig = {
 	updateIntervalSec: 20,
 };
 
+export const DEFAULT_WIDGET: WidgetConfig = {
+	enabled: false,
+	port: 8787,
+	key: "",
+};
+
 export const DEFAULT_CONFIG: FlexConfig = {
 	source: "latest",
 	presence: DEFAULT_PRESENCE,
+	widget: DEFAULT_WIDGET,
 	usage: { extraSessionDirs: [] },
 };
+
+export const generateWidgetKey = (): string => randomBytes(32).toString("hex");
 
 const limit = (value: string, max: number) => value.slice(0, max);
 
 export const isValidClientId = (value: string) => /^\d{15,25}$/.test(value);
 
 function sanitizeButton(value: unknown): Button | undefined {
-	if (!value || typeof value !== "object") return;
-	const { label, url } = value as Record<string, unknown>;
+	if (!isRecord(value)) return;
+	const { label, url } = value;
 	if (typeof label !== "string" || typeof url !== "string") return;
 	const cleanLabel = limit(label.trim(), 32);
 	const cleanUrl = url.trim();
@@ -69,7 +89,7 @@ function sanitizeButton(value: unknown): Button | undefined {
 
 /** Hand-edited files and web posts both go through here, so nothing downstream re-checks. */
 export function sanitizePresence(raw: unknown, defaults: PresenceConfig = DEFAULT_PRESENCE): PresenceConfig {
-	const value = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	const value = isRecord(raw) ? raw : {};
 	const interval = Number(value.updateIntervalSec);
 	const buttons = (Array.isArray(value.buttons) ? value.buttons : defaults.buttons).flatMap((button) => {
 		const clean = sanitizeButton(button);
@@ -92,29 +112,44 @@ export function sanitizePresence(raw: unknown, defaults: PresenceConfig = DEFAUL
 	};
 }
 
+/** Hand-edited files and web posts both go through here, so nothing downstream re-checks. */
+export function sanitizeWidget(raw: unknown, defaults: WidgetConfig = DEFAULT_WIDGET): WidgetConfig {
+	const value = isRecord(raw) ? raw : {};
+	const port = Number(value.port);
+	return {
+		enabled: bool(value.enabled, defaults.enabled),
+		port: Number.isFinite(port) ? Math.min(65_535, Math.max(1024, Math.round(port))) : defaults.port,
+		key: trimStr(value.key, defaults.key).replace(/\s+/g, "").slice(0, 128),
+	};
+}
+
 export function sanitizeConfig(raw: unknown, defaults: FlexConfig = DEFAULT_CONFIG): FlexConfig {
-	const value = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-	const usage = value.usage && typeof value.usage === "object" ? (value.usage as Record<string, unknown>) : {};
+	const value = isRecord(raw) ? raw : {};
+	const usage = isRecord(value.usage) ? value.usage : {};
 	const dirs = Array.isArray(usage.extraSessionDirs) ? usage.extraSessionDirs : defaults.usage.extraSessionDirs;
 	return {
 		source: value.source === "longest" ? "longest" : value.source === "latest" ? "latest" : defaults.source,
 		presence: sanitizePresence(value.presence, defaults.presence),
+		widget: sanitizeWidget(value.widget, defaults.widget),
 		usage: {
 			extraSessionDirs: dirs.filter((dir): dir is string => typeof dir === "string" && !!dir.trim()).map((dir) => dir.trim()),
 		},
 	};
 }
 
-export const loadConfig = async (): Promise<FlexConfig> => sanitizeConfig((await readConfig())[SECTION]);
-
-export const saveConfig = (config: FlexConfig): Promise<void> => updateConfig(SECTION, sanitizeConfig(config));
-
-export function readConfigStamp(): string {
+/** Read the flex section and the stamp of the same document snapshot. */
+export function loadConfigSnapshot(): { config: FlexConfig; stamp: string } {
 	try {
-		const stat = statSync(configPath());
-		return `${stat.mtimeMs}:${stat.size}`;
+		const text = readFileSync(configPath(), "utf8");
+		const document: unknown = JSON.parse(text);
+		const section = isRecord(document) ? document[SECTION] : undefined;
+		return { config: sanitizeConfig(section), stamp: createHash("sha256").update(text).digest("hex") };
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { config: sanitizeConfig(undefined), stamp: "" };
 		throw error;
 	}
 }
+
+export const saveConfig = (config: FlexConfig): Promise<void> => updateConfig(SECTION, sanitizeConfig(config));
+
+

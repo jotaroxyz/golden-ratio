@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readConfig, updateConfig } from "../config.ts";
+import { isRecord } from "../util.ts";
 import { migrateConfig, parseConfig as decodeConfig, PromptValidationError } from "./engine.js";
 import type { PromptConfig, PromptDocument } from "./model.ts";
 
@@ -8,7 +9,6 @@ export class ConfigError extends Error {
 }
 
 type StoredRevision = { id: string; at: string; name: string; config: PromptConfig };
-const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const fail = (message: string): never => { throw new ConfigError(400, message); };
 function validated(read: (value: unknown) => PromptConfig, value: unknown): PromptConfig {
   try { return read(value); }
@@ -24,9 +24,9 @@ const migrate = (value: unknown): PromptConfig => validated(migrateConfig, value
 const revisionOf = (config: PromptConfig) => createHash("sha256").update(JSON.stringify(config)).digest("hex");
 
 function historyOf(section: unknown): StoredRevision[] {
-  if (!object(section) || !Array.isArray(section.history)) return [];
+  if (!isRecord(section) || !Array.isArray(section.history)) return [];
   return section.history.flatMap((entry) => {
-    if (!object(entry) || typeof entry.id !== "string" || typeof entry.at !== "string" || typeof entry.name !== "string") return [];
+    if (!isRecord(entry) || typeof entry.id !== "string" || typeof entry.at !== "string" || typeof entry.name !== "string") return [];
     try { return [{ id: entry.id, at: entry.at, name: entry.name, config: parseConfig(entry.config) }]; }
     catch { return []; }
   });
@@ -56,7 +56,7 @@ export async function loadRevision(id: string): Promise<{ config: PromptConfig }
 }
 
 export async function saveConfig(value: unknown): Promise<PromptDocument> {
-  if (!object(value) || typeof value.revision !== "string") return fail("expected configuration and its saved revision");
+  if (!isRecord(value) || typeof value.revision !== "string") return fail("expected configuration and its saved revision");
   const config = parseConfig(value.config);
   let result!: PromptDocument;
   await updateConfig("system-prompt", (section) => {
@@ -73,7 +73,7 @@ export async function saveConfig(value: unknown): Promise<PromptDocument> {
       });
     }
     result = documentOf(config, history);
-    return { ...config, prompt: undefined, history };
+    return { ...config, history };
   });
   return result;
 }

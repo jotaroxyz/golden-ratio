@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import type { PresenceState } from "./processes.ts";
 import type { PresenceConfig } from "./config.ts";
-import { renderTemplate } from "./format.ts";
-import { isRecord } from "./runtime.ts";
+import { renderTemplate } from "../format.ts";
+import { isRecord } from "../util.ts";
 
 export type Activity = {
 	details?: string;

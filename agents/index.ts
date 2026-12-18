@@ -7,10 +7,11 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { readConfig, updateConfig } from "../config.ts";
-import { contributePromptInputs, type PromptInputs } from "../prompt.ts";
+import { applyPromptInputs, contributePromptInputs, type PromptInputs } from "../prompt.ts";
 import { contributeSettings } from "../settings.ts";
-import { checkTool } from "./capabilities.ts";
-import { capabilityPrompt, childPersonas, loadPersonas, mainPersonas, type Persona } from "./personas.ts";
+import { isRecord, sameTools } from "../util.ts";
+import { childPersonas, loadPersonas, mainPersonas, type Persona } from "./personas.ts";
+import { blockedToolReason, PERSONA_SECTION, personaPromptSection, personaToolSelection, SUBAGENTS_SECTION } from "./policy.ts";
 import { Subagents, type ChildResult } from "./subagents.ts";
 import { pickPersona } from "./picker.ts";
 import { showSubagents } from "./window.ts";
@@ -24,15 +25,12 @@ const TaskSchema = Type.Object({
 const Parameters = Type.Object({ tasks: Type.Array(TaskSchema, { minItems: 1 }) });
 
 interface PersonaState { name?: string; previousTools?: string[]; }
-type PersonaSelection =
-  | { kind: "none" }
-  | { kind: "active"; persona: Persona; previousTools: string[] }
-  | { kind: "unavailable"; name: string; previousTools: string[] };
 
 export default function agents(pi: ExtensionAPI): void {
   let context: ExtensionContext;
   let personas: Persona[] = [];
-  let selection: PersonaSelection = { kind: "none" };
+  let state: PersonaState = {};
+  let unavailableNotified = "";
   let config: { directory?: string; persona?: string } = {};
   const subagents = new Subagents(pi, () => context);
 
@@ -44,29 +42,37 @@ export default function agents(pi: ExtensionAPI): void {
     return isAbsolute(value) ? value : resolve(getAgentDir(), value);
   };
 
-  function selectionState(): PersonaState {
-    if (selection.kind === "none") return {};
-    return {
-      name: selection.kind === "active" ? selection.persona.name : selection.name,
-      previousTools: selection.previousTools,
-    };
+  function resolved(): { persona?: Persona; unavailable?: string } {
+    if (!state.name) return {};
+    const persona = mainPersonas(personas).find((candidate) => candidate.name === state.name);
+    return persona ? { persona } : { unavailable: state.name };
   }
 
-  function reconcileSelection(state: PersonaState, ctx: ExtensionContext): void {
-    const { name } = state;
+  const setTools = (tools: readonly string[]) => {
+    if (!sameTools(pi.getActiveTools(), tools)) pi.setActiveTools([...tools]);
+  };
+
+  function applyState(next: PersonaState, ctx: ExtensionContext): void {
+    const { name, previousTools } = next;
     const persona = name ? mainPersonas(personas).find((candidate) => candidate.name === name) : undefined;
-    const previousTools = state.previousTools ?? (selection.kind === "none" ? pi.getActiveTools() : selection.previousTools);
     if (!name) {
-      if (state.previousTools || selection.kind !== "none") pi.setActiveTools(previousTools);
-      selection = { kind: "none" };
+      if (previousTools) setTools(previousTools);
+      state = {};
+      unavailableNotified = "";
+    } else if (persona?.tools) {
+      state = { name, previousTools: previousTools ?? pi.getActiveTools() };
+      setTools(persona.tools);
+      unavailableNotified = "";
     } else if (persona) {
-      selection = { kind: "active", persona, previousTools };
-      pi.setActiveTools(persona.tools ?? previousTools);
+      // A persona without a tool list is a filter that does not narrow anything, so the host set is authoritative.
+      state = { name };
+      if (previousTools) setTools(previousTools);
+      unavailableNotified = "";
     } else {
-      const alreadyUnavailable = selection.kind === "unavailable" && selection.name === name;
-      selection = { kind: "unavailable", name, previousTools };
-      pi.setActiveTools([]);
-      if (!alreadyUnavailable) ctx.ui.notify(`main persona is unavailable: ${name}`, "error");
+      state = { ...(previousTools ? { previousTools } : {}), name };
+      setTools([]);
+      if (unavailableNotified !== name) ctx.ui.notify(`main persona is unavailable: ${name}`, "error");
+      unavailableNotified = name;
     }
     ctx.ui.setStatus(PERSONA_STATE, name);
   }
@@ -74,31 +80,35 @@ export default function agents(pi: ExtensionAPI): void {
   async function discover(ctx: ExtensionContext): Promise<void> {
     const loaded = await loadPersonas(directory());
     personas = loaded.personas;
-    reconcileSelection(selectionState(), ctx);
+    applyState(state, ctx);
     for (const error of loaded.errors) ctx.ui.notify(error, "error");
   }
 
   function apply(name: string | undefined, ctx: ExtensionContext): void {
-    if (name && !mainPersonas(personas).some((persona) => persona.name === name)) throw new Error(`unknown main persona: ${name}`);
-    reconcileSelection({ name }, ctx);
-    pi.appendEntry(PERSONA_STATE, selectionState());
+    const persona = name ? mainPersonas(personas).find((candidate) => candidate.name === name) : undefined;
+    if (name && !persona) throw new Error(`unknown main persona: ${name}`);
+    // Only a persona that declares tools needs a restore baseline; clearing it restores that baseline.
+    const previousTools = persona?.tools ? state.previousTools ?? pi.getActiveTools() : state.previousTools;
+    applyState({ ...(name ? { name } : {}), ...(previousTools ? { previousTools } : {}) }, ctx);
+    pi.appendEntry(PERSONA_STATE, state);
   }
 
   function restore(ctx: ExtensionContext): void {
     const entry = ctx.sessionManager.getBranch().findLast((item) => item.type === "custom" && item.customType === PERSONA_STATE);
-    const state = entry?.type === "custom" ? entry.data as PersonaState : undefined;
-    reconcileSelection(state ?? { name: config.persona }, ctx);
+    const stored = entry?.type === "custom" ? entry.data as PersonaState : undefined;
+    applyState(stored ?? { name: config.persona }, ctx);
   }
 
   function currentPersona(): Persona | undefined {
-    if (selection.kind === "unavailable") throw new Error(`main persona is unavailable: ${selection.name}`);
-    return selection.kind === "active" ? selection.persona : undefined;
+    const { persona, unavailable } = resolved();
+    if (unavailable) throw new Error(`main persona is unavailable: ${unavailable}`);
+    return persona;
   }
 
   async function choose(ctx: ExtensionCommandContext): Promise<void> {
     await discover(ctx);
     if (!ctx.hasUI) return;
-    const choice = await pickPersona(ctx, mainPersonas(personas), selectionState().name);
+    const choice = await pickPersona(ctx, mainPersonas(personas), state.name);
     if (choice !== undefined) apply(choice || undefined, ctx);
   }
 
@@ -199,8 +209,8 @@ export default function agents(pi: ExtensionAPI): void {
     context = ctx;
     try {
       const section = (await readConfig()).agents ?? {};
-      if (typeof section !== "object" || Array.isArray(section)) throw new Error("agents config must be an object");
-      const stored = section as Record<string, unknown>;
+      if (!isRecord(section)) throw new Error("agents config must be an object");
+      const stored = section;
       if (stored.directory !== undefined && typeof stored.directory !== "string") throw new Error("agents.directory must be a string");
       if (stored.persona !== undefined && typeof stored.persona !== "string") throw new Error("agents.persona must be a string");
       config = { directory: stored.directory, persona: stored.persona };
@@ -210,28 +220,30 @@ export default function agents(pi: ExtensionAPI): void {
     } catch (error) { ctx.ui.notify(String(error), "error"); }
   });
 
-  function applyPromptInputs(options: PromptInputs): void {
+  function applyPersonaPrompt(options: PromptInputs): void {
     const selected = currentPersona();
     if (selected) {
-      options.sections["golden_ratio_persona"] = [selected.prompt, capabilityPrompt(selected)].filter(Boolean).join("\n\n");
-      if (selected.tools) options.selectedTools = [...selected.tools];
-    } else delete options.sections["golden_ratio_persona"];
+      options.sections[PERSONA_SECTION] = personaPromptSection(selected);
+      const tools = personaToolSelection(selected);
+      if (tools) options.selectedTools = tools;
+    } else delete options.sections[PERSONA_SECTION];
     const available = childPersonas(personas);
     if (available.length && (!selected?.tools || selected.tools.includes("delegate"))) {
-      options.sections["golden_ratio_subagents"] = available.map((persona) => `${persona.name}${persona.description ? `: ${persona.description}` : ""}`).join("\n");
-    } else delete options.sections["golden_ratio_subagents"];
+      options.sections[SUBAGENTS_SECTION] = available.map((persona) => `${persona.name}${persona.description ? `: ${persona.description}` : ""}`).join("\n");
+    } else delete options.sections[SUBAGENTS_SECTION];
   }
 
-  contributePromptInputs(pi, applyPromptInputs);
+  contributePromptInputs(pi, applyPersonaPrompt);
   pi.on("before_agent_start", (event, ctx) => {
     context = ctx;
-    applyPromptInputs(event.systemPromptOptions);
+    applyPromptInputs(pi, event.systemPromptOptions);
   });
 
   pi.on("tool_call", (event) => {
-    const reason = selection.kind === "unavailable"
-      ? `main persona is unavailable: ${selection.name}`
-      : selection.kind === "active" ? checkTool(selection.persona, event.toolName, event.input) : undefined;
+    const { persona, unavailable } = resolved();
+    const reason = unavailable
+      ? `main persona is unavailable: ${unavailable}`
+      : persona ? blockedToolReason(persona, event.toolName, event.input) : undefined;
     if (reason) return { block: true, reason };
   });
 

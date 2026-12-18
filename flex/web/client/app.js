@@ -2,6 +2,7 @@ const loadState = async (keepForm = false) => {
 		state = await api("/api/state");
 		if (!keepForm) {
 			writeForm(state.config || {});
+			writeWidgetForm(state.widget || {});
 			dirty = false;
 		}
 		const firstLoad = !initialLoaded;
@@ -9,8 +10,10 @@ const loadState = async (keepForm = false) => {
 		renderLedger(false);
 		renderChart(firstLoad);
 		renderModels(firstLoad);
+		renderSessions();
 		renderSession();
 		renderPresence();
+		renderWidget();
 		renderSource();
 		renderChips();
 		renderPreview("state");
@@ -27,7 +30,7 @@ const loadState = async (keepForm = false) => {
 		saving = true;
 		setBar("dirty", "saving…");
 		try {
-			const result = await api("/api/config", { presence: readForm(), usage: state?.usage });
+			const result = await api("/api/config", { presence: readForm(), widget: readWidget(), usage: state?.usage });
 			if (result.ok === false) throw new Error(result.error || "save failed");
 			saving = false;
 			if (editGeneration === generation) {
@@ -49,6 +52,21 @@ const loadState = async (keepForm = false) => {
 		field.addEventListener("input", () => { edit(); renderPreview("input"); });
 		field.addEventListener("change", () => { edit(); renderPreview("input"); });
 	}
+	for (const id of ["widget-enabled", "widget-port", "widget-key"]) {
+		$(id).addEventListener("input", () => edit());
+		$(id).addEventListener("change", () => edit());
+	}
+	$("widget-url").addEventListener("click", (event) => event.target.select());
+	$("widget-regenerate").addEventListener("click", async () => {
+		try {
+			const result = await api("/api/widget", { action: "regenerate" });
+			if (result.ok === false) throw new Error(result.error || "could not rotate the key");
+			if (result.key) $("widget-key").value = result.key;
+			await loadState(dirty);
+		} catch (error) {
+			setBar("error", error.message);
+		}
+	});
 	for (const radio of radios) {
 		radio.addEventListener("change", () => {
 			syncSegInk(radio.closest(".seg"), true);
@@ -85,6 +103,18 @@ const loadState = async (keepForm = false) => {
 			renderModels(true);
 		});
 	}
+	for (const radio of sessionBreakdownRadios) {
+		radio.addEventListener("change", () => {
+			if (!radio.checked) return;
+			sessionBreakdownView = radio.value === "models" ? "models" : "projects";
+			syncSegInk(radio.closest(".seg"), true);
+			renderSessionBreakdown();
+		});
+	}
+	$("session-tools-toggle").addEventListener("click", () => {
+		showAllSessionTools = !showAllSessionTools;
+		renderSessionTools();
+	});
 	$("export-card").addEventListener("click", openCardModal);
 	$("card-close").addEventListener("click", closeCardModal);
 	$("card-modal").addEventListener("click", (event) => {
@@ -170,7 +200,7 @@ const loadState = async (keepForm = false) => {
 		if (!document.hidden && !dirty && !saving) loadState().catch(() => {});
 	}, 30000);
 	setInterval(() => {
-		if (!document.hidden && currentPage === 1 && showElapsedEl?.checked) $("preview-time").textContent = elapsed();
+		if (!document.hidden && currentPage === 2 && showElapsedEl?.checked) $("preview-time").textContent = elapsed();
 	}, 1000);
 	document.addEventListener("visibilitychange", () => {
 		if (!document.hidden && !dirty) loadState().catch(() => {});

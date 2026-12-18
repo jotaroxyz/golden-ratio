@@ -11,13 +11,13 @@ if not exist "%GR_SOURCE%\package.json" (
     goto failed
 )
 
-pi remove "%GR_GIT_SOURCE%" >nul 2>&1
-pi remove "%GR_SOURCE%" >nul 2>&1
 pi install "%GR_SOURCE%"
 if errorlevel 1 (
-    echo error: could not register the local golden-ratio package.
+    echo error: could not register the local golden-ratio package. The existing installation was left in place.
     goto failed
 )
+
+pi remove "%GR_GIT_SOURCE%" >nul 2>&1
 
 echo registered local golden-ratio package from "%GR_SOURCE%".
 echo run /reload in pi to load it.

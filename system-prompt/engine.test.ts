@@ -15,7 +15,7 @@ function profile(overrides: Partial<PromptProfile> = {}): PromptProfile {
   return {
     id: "fixture", name: "fixture", mode: "blocks", raw: "",
     blocks: ["context", "persona", "tools"].map((id) => block(id)),
-    includeNew: false, interpolate: false, variables: {}, ...overrides,
+    includeNew: false, interpolate: false, variables: {}, disabledTools: [], ...overrides,
   };
 }
 

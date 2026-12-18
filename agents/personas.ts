@@ -36,6 +36,12 @@ export function parseCapabilities(value: unknown): Capabilities {
     if (commands !== undefined) {
       if (name !== "bash") throw new Error("only bash accepts a command list");
       bash = commands.split(/[\s,]+/).filter(Boolean);
+      if (!bash.length) {
+        // `bash()` advertises the tool while rejecting every command; that is a disabled tool, not an empty allowlist.
+        bash = null;
+        offset = entry.lastIndex;
+        continue;
+      }
       if (bash.some((command) => !/^[a-zA-Z0-9_.+-]+$/.test(command))) {
         throw new Error("bash commands must be literal command names");
       }
@@ -43,7 +49,6 @@ export function parseCapabilities(value: unknown): Capabilities {
     tools.push(name);
     offset = entry.lastIndex;
   }
-  if (!tools.length) throw new Error("tools must contain a tool name");
   return { tools, bash };
 }
 
@@ -100,7 +105,9 @@ export const mainPersonas = (personas: Persona[]) => personas.filter((persona) =
 export const childPersonas = (personas: Persona[]) => personas.filter((persona) => persona.mode !== "agent");
 
 export function capabilityPrompt(capabilities: Capabilities): string {
-  const tools = capabilities.tools ? `allowed tools: ${capabilities.tools.join(", ")}.` : "";
-  const bash = capabilities.bash ? `bash accepts only literal commands: ${capabilities.bash.join(", ") || "none"}. use quoted arguments, pipelines, &&, ||, semicolons, or newlines; expansions, redirects, and shell control syntax are unavailable.` : "";
+  const tools = capabilities.tools?.length ? `allowed tools: ${capabilities.tools.join(", ")}.` : "";
+  const bash = capabilities.bash
+    ? `bash accepts only these literal commands: ${capabilities.bash.join(", ")}. command names cannot contain glob or tilde characters. quoting, pipelines, &&, ||, semicolons, and newlines are supported; $ and backtick expansion, redirects, subshells, braces, and background jobs are rejected.`
+    : "";
   return [tools, bash].filter(Boolean).join("\n");
 }

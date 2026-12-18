@@ -7,11 +7,12 @@ import { assembleHtmlPage } from "../../web.ts";
 import { DEFAULT_CONFIG } from "../config.ts";
 import { buildPanelState, type PanelState } from "../panel-state.ts";
 import { emptyTotals } from "../totals.ts";
+import { buildSessionReview, type SessionSummary, type SessionToolUsage } from "../session-stats.ts";
 
 const asset = (name: string) => fileURLToPath(new URL(`../web/${name}`, import.meta.url));
 const markup = readFileSync(asset("page.html"), "utf8");
 const styles = readFileSync(asset("styles.css"), "utf8");
-const page = assembleHtmlPage({ html: asset("page.html"), styles: [asset("styles.css")], scripts: ["format", "state", "charts", "models", "presence", "card", "app"].map((name) => asset(`client/${name}.js`)) })();
+const page = assembleHtmlPage({ html: asset("page.html"), styles: [asset("styles.css")], scripts: ["format", "state", "charts", "models", "sessions", "presence", "card", "app"].map((name) => asset(`client/${name}.js`)) })();
 const source = /<script>([\s\S]*?)<\/script>/.exec(page)?.[1];
 assert.ok(source);
 const script = new Script(source, { filename: "flex-dashboard.js" });
@@ -301,13 +302,124 @@ test("all chart types retain readouts and recover bars after navigation; PNG exp
 	ui.choose("chartType", "bars"); assert.equal(ui.element("chart").children.length, 3); assert.equal(ui.element("rhythm-wrap").children.length, 0);
 	ui.period("today"); assert.equal(ui.element("chart").children.length, 24);
 	assert.equal(ui.element("chart").querySelectorAll(".today").length, 1);
-	ui.element("nav-next").click(); assert.equal(ui.element("page-usage").inert, true); assert.equal(ui.element("page-presence").inert, false);
-	ui.element("nav-prev").click(); assert.equal(ui.element("page-presence").inert, true);
+	ui.element("nav-next").click(); assert.equal(ui.element("page-usage").inert, true); assert.equal(ui.element("page-sessions").inert, false); assert.equal(ui.element("page-presence").inert, true);
+	ui.element("nav-next").click(); assert.equal(ui.element("page-presence").inert, false); assert.equal(ui.element("page-sessions").inert, true);
+	ui.element("nav-prev").click(); assert.equal(ui.element("page-presence").inert, true); assert.equal(ui.element("page-sessions").inert, false);
+	ui.element("nav-prev").click(); assert.equal(ui.element("page-usage").inert, false);
 	ui.element("export-card").click(); assert.equal(ui.element("card-modal").hidden, false);
 	assert.equal(ui.element("card-canvas").width, 2400); assert.equal(ui.element("card-canvas").height, 1260); assert.ok(ui.cardText.includes("300"));
 	ui.element("card-download").click(); assert.equal(ui.downloads[0]?.type, "image/png");
 	ui.element("card-copy").click(); await flush(); assert.equal(ui.clipboard[0]?.["image/png"]?.type, "image/png");
 	assert.equal(ui.element("card-status").textContent, "copied to clipboard");
+});
+
+
+test("sessions page switches scopes, renders tool and breakdown tables, and expands last-20 rows", async () => {
+	const ui = browser();
+	const initial = snapshot();
+	const now = Date.now();
+	const day = 86_400_000;
+	const tool = (calls: number, errors = 0, durationMs = 0): SessionToolUsage => ({ calls, errors, durationMs });
+	const alphaTools: Record<string, SessionToolUsage> = {
+		read: tool(3, 1, 120_000), edit: tool(1, 0, 1_000),
+		...Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`tool-${index}`, tool(1, 0, 1_000)])),
+	};
+	const makeSession = (
+		id: string, label: string, daysAgo: number, total: number, cost: number, turns: number,
+		tools: Record<string, SessionToolUsage>, extra: Partial<SessionSummary> = {},
+	): SessionSummary => ({
+		id, project: `/p/${label}`, label,
+		startedAt: now - daysAgo * day - 3_600_000, endedAt: now - daysAgo * day,
+		totals: { ...emptyTotals(), input: 100, cacheRead: 850, cacheWrite: 50, total, cost, messages: turns },
+		models: { "p/m": { total, cost, messages: turns } },
+		tools, userMessages: 2, assistantMs: 4_000, longestRun: 3, peakContext: 50_000, compactions: 1,
+		assistantOutput: true, stops: { stop: 1 }, activeDays: 1, ...extra,
+	});
+	const sessions: SessionSummary[] = [
+		makeSession("a", "alpha", 0, 3000, 0.3, 6, alphaTools, { longestRun: 5, peakContext: 70_000, compactions: 2 }),
+		makeSession("b", "beta", 1, 1000, 0.1, 2, { bash: tool(2, 0, 60_000) }),
+		makeSession("c", "gamma", 10, 200, 0.02, 1, {}),
+		...Array.from({ length: 5 }, (_, index) => makeSession(`old-${index}`, "old", 40 + index, 10, 0.002, 1, {})),
+	];
+	initial.sessions = buildSessionReview(sessions, new Date());
+	await ui.reply(initial);
+
+	assert.equal(ui.element("session-periods").querySelectorAll(".period").length, 4);
+	assert.equal(ui.element("session-counts").querySelectorAll(".period").length, 3);
+	assert.equal(ui.element("session-hero-count").textContent, "8");
+	assert.equal(ui.element("session-hero-cost").textContent, "$0.43");
+	assert.match(ui.element("session-hero-sub").textContent, /14 turns · 16 tool calls · 16 prompts/);
+	const allTimeCard = child(ui.element("session-periods"), '.period[data-scope="allTime"]');
+	assert.equal(allTimeCard.dataset.active, "true");
+	const last7Card = child(ui.element("session-counts"), '.period[data-scope="last7"]');
+	assert.equal(child(last7Card, ".p-value").textContent, "7");
+
+	const records = ui.element("session-records");
+	assert.equal(records.children.length, 12);
+	assert.match(records.textContent, /cache hit/);
+	assert.match(records.textContent, /autonomy/);
+	assert.match(records.textContent, /peak context/);
+	const timeBox = ui.element("session-time");
+	assert.equal(timeBox.querySelectorAll(".tl-seg").length, 3);
+	assert.match(timeBox.textContent, /wall time/);
+
+	const toolsBody = ui.element("session-tools");
+	assert.equal(toolsBody.children.length, 10);
+	assert.deepEqual(at(toolsBody, 0).children.map((cell) => cell.textContent), ["read", "19%", "3", "1", "40s", "2m"]);
+	assert.equal(ui.element("session-tools-toggle").textContent, "show all 13 tools");
+	assert.equal(ui.element("session-tools-toggle").hidden, false);
+	ui.element("session-tools-toggle").click();
+	assert.equal(toolsBody.children.length, 13);
+	assert.equal(ui.element("session-tools-toggle").textContent, "show top 10");
+	ui.element("session-tools-toggle").click();
+	assert.equal(toolsBody.children.length, 10);
+
+	const breakdownBody = ui.element("session-breakdown");
+	assert.deepEqual(at(ui.element("session-breakdown-head"), 0).children.map((cell) => cell.textContent), ["project", "share", "sessions", "turns", "tools", "tokens", "cost"]);
+	assert.deepEqual(at(breakdownBody, 0).children.map((cell) => cell.textContent), ["alpha", "71%", "1", "6", "14", "3k", "$0.30"]);
+	ui.choose("sessionBreakdown", "models");
+	assert.deepEqual(at(ui.element("session-breakdown-head"), 0).children.map((cell) => cell.textContent), ["model", "share", "sessions", "turns", "tokens", "cost"]);
+	assert.deepEqual(at(breakdownBody, 0).children.map((cell) => cell.textContent), ["p/m", "100%", "8", "14", "4.3k", "$0.43"]);
+
+	const list = ui.element("session-list");
+	assert.equal(list.children.length, 9);
+	assert.match(ui.element("session-list-count").textContent, /8 of 8 sessions/);
+	const firstEntry = at(list, 1);
+	const firstRow = child(firstEntry, ".session-row");
+	const secondEntry = at(list, 2);
+	const secondRow = child(secondEntry, ".session-row");
+	firstRow.click();
+	assert.equal(firstRow.getAttribute("aria-expanded"), "true");
+	const firstDetail = child(firstEntry, ".session-detail");
+	assert.equal(firstDetail.hidden, false);
+	assert.match(firstDetail.textContent, /timing/);
+	assert.match(firstDetail.textContent, /unattended run/);
+	assert.match(firstDetail.textContent, /tools · 14 calls · 1 errors/);
+	assert.match(firstDetail.textContent, /peak context/);
+	secondRow.click();
+	assert.equal(firstRow.getAttribute("aria-expanded"), "false");
+	assert.equal(firstDetail.hidden, true);
+	const secondDetail = child(secondEntry, ".session-detail");
+	assert.equal(secondDetail.hidden, false);
+	secondRow.click();
+	assert.equal(secondDetail.hidden, true);
+
+	last7Card.click();
+	assert.equal(last7Card.dataset.active, "true");
+	assert.equal(allTimeCard.dataset.active, "false");
+	assert.equal(ui.element("session-hero-count").textContent, "7");
+	const todayCard = child(ui.element("session-periods"), '.period[data-scope="today"]');
+	todayCard.click();
+	assert.equal(todayCard.dataset.active, "true");
+	assert.equal(last7Card.dataset.active, "false");
+	assert.equal(ui.element("session-hero-count").textContent, "1");
+	assert.equal(ui.element("session-tools").children.length, 10);
+
+	ui.element("nav-next").click();
+	assert.equal(ui.element("page-sessions").inert, false);
+	assert.equal(ui.element("page-presence").inert, true);
+	const sessionTab = ui.document.querySelector('[data-page-tab="1"]');
+	assert.equal(sessionTab?.getAttribute("aria-selected"), "true");
 });
 
 test("reloads and save completion retain form edits made during a request", async () => {

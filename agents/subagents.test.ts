@@ -180,11 +180,14 @@ test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hid
     await assert.rejects(agents.delegate({ id: "a", task: "duplicate" }, [persona]), /already running/);
     await agents.interrupt(child);
     assert.equal((await pending).status, "paused");
-    const savedPause = entries.at(-1)!.data;
-    assert.ok(savedPause && typeof savedPause === "object" && "paused" in savedPause && "status" in savedPause);
-    assert.equal(savedPause.paused, true, "the persisted pause flag remains compatible");
+    const pauseEntry = child.manager.getBranch().findLast((entry) => entry.type === "custom" && entry.customType === CHILD_STATE);
+    const savedPause = pauseEntry?.type === "custom" ? pauseEntry.data : undefined;
+    assert.ok(savedPause && typeof savedPause === "object" && "status" in savedPause);
+    assert.equal("paused" in savedPause, false, "pause is derived from status, not persisted twice");
     assert.equal(savedPause.status, "paused");
     assert.equal("run" in savedPause, false, "run controls must stay out of saved state");
+    const parentIndex = entries.at(-1)!.data;
+    assert.ok(parentIndex && typeof parentIndex === "object" && !("status" in parentIndex), "parent branch stores only the child index");
     assert.equal(parentAborted, false, "interrupting a child must not abort the parent conversation");
     const pausedTiming = { elapsedMs: child.elapsedMs, startedAt: child.startedAt, finishedAt: child.finishedAt, lastToolAt: child.lastToolAt };
     assert.ok(pausedTiming.finishedAt! >= pausedTiming.startedAt!);
@@ -219,6 +222,9 @@ test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hid
     assert.equal(elapsedTime(resumed), beforeHold + 5000);
     assert.equal(resumed.lastToolAt, toolStartedAt);
     assert.equal(resumed.status, "done");
+    await agents.interrupt(resumed);
+    assert.equal(resumed.status, "done", "interrupting a finished child is a no-op");
+    assert.equal(resumed.run, undefined);
     await agents.close();
     t.mock.timers.tick(60_000);
     const restartContext = { ...context, sessionManager: SessionManager.open(parent.sessionManager.getSessionFile()!) };
@@ -242,7 +248,7 @@ test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hid
     const mainSessions = await SessionManager.listAll();
     assert.ok(mainSessions.some((item) => item.id === parent.sessionId));
     assert.ok(!mainSessions.some((item) => item.id === "a" || item.id === "b"));
-    assert.ok(recordedUsage >= 5);
+    assert.equal(recordedUsage, 0, "child usage stays in the child session file; flex scans it there");
 
     t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 2_000_000 });
     initTheme("dark", false);

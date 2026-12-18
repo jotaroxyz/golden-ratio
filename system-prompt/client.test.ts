@@ -128,7 +128,7 @@ class Element extends Target {
 function state(): EditorState {
 	return {
 		config: { version: 2, enabled: true, active: "profile-one", profiles: [{
-			id: "profile-one", name: "Working", mode: "blocks", raw: "retained raw", includeNew: true, interpolate: false, variables: {},
+			id: "profile-one", name: "Working", mode: "blocks", raw: "retained raw", includeNew: true, interpolate: false, variables: {}, disabledTools: [],
 			blocks: [{ id: "core", name: "Pi core", source: "pi", enabled: true, text: null }, { id: "context", name: "Context", source: "context:AGENTS", enabled: true, text: null }],
 		}] },
 		revision: "r1", history: [{ id: "previous /+", at: "2026-01-01T12:00:00Z", name: "Working" }],
@@ -560,6 +560,32 @@ test("profile lifecycle, literal Markdown imports, JSON round-trip, and exports 
 	ui.element("import-file").emit("change"); await flush();
 	assert.deepEqual(plain(ui.probe.draft), before);
 	assert.match(ui.element("status").textContent, /Import failed/);
+});
+
+test("profile disabled tools toggle, survive profile switches and saves, and cannot disappear after disabling", async () => {
+	const ui = browser(); await ui.reply(state());
+	ui.element("editor-settings").click();
+	const toolInput = (name: string) => ui.element("disabled-tools").querySelectorAll("input").find((input) => input.dataset.tool === name);
+	const bash = toolInput("bash");
+	assert.ok(bash);
+	bash.checked = true; bash.emit("change");
+	assert.deepEqual(plain(ui.probe.draft.profiles[0]!.disabledTools), ["bash"]);
+	assert.equal(ui.probe.isDirty(), true);
+	const next = state();
+	next.snapshot.tools = ["read"];
+	next.config.profiles[0]!.disabledTools = ["bash"];
+	ui.element("save").click();
+	assert.deepEqual(plain(ui.post().config.profiles[0]!.disabledTools), ["bash"]);
+	const saved = plain(ui.post().config);
+	await ui.reply({ config: saved, revision: "r2", history: [] });
+	ui.tick(); await ui.reply({ ...next, revision: "r2", history: [] });
+	assert.ok(toolInput("bash"), "a disabled tool stays listed so it can be re-enabled");
+	assert.equal(toolInput("bash")!.checked, true);
+	toolInput("bash")!.checked = false; toolInput("bash")!.emit("change");
+	assert.deepEqual(plain(ui.probe.draft.profiles[0]!.disabledTools), []);
+	assert.equal(toolInput("bash")!.checked, false);
+	ui.element("profile-duplicate").click(); ui.confirm("Copy");
+	assert.deepEqual(plain(ui.probe.draft.profiles.at(-1)!.disabledTools), []);
 });
 
 test("local find/replace, indentation, variable chips, accessible tabs, and model undo leave native text undo alone", async () => {

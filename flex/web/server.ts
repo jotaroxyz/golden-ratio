@@ -5,7 +5,7 @@ import { assembleHtmlPage, htmlHeaders, idleShutdown, json, listenLoopback, read
 
 const PAGE = fileURLToPath(new URL("./page.html", import.meta.url));
 const STYLES = [fileURLToPath(new URL("./styles.css", import.meta.url))];
-const SCRIPTS = ["format.js", "state.js", "charts.js", "models.js", "presence.js", "card.js", "app.js"].map((name) =>
+const SCRIPTS = ["format.js", "state.js", "charts.js", "models.js", "sessions.js", "presence.js", "card.js", "app.js"].map((name) =>
 	fileURLToPath(new URL(`./client/${name}`, import.meta.url)),
 );
 
@@ -13,6 +13,7 @@ export type PanelDeps = {
 	state: () => Promise<unknown>;
 	save: (body: unknown) => Promise<{ ok: boolean; error?: string }>;
 	source: (body: unknown) => Promise<{ ok: boolean; error?: string }>;
+	widget?: (body: unknown) => Promise<{ ok: boolean; error?: string; key?: string }>;
 	reconnect: () => void;
 };
 
@@ -49,6 +50,14 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 			}
 			if (req.method === "POST" && url.pathname === "/api/source") {
 				json(res, 200, await deps.source(await readBody(req)));
+				return;
+			}
+			if (req.method === "POST" && url.pathname === "/api/widget") {
+				if (!deps.widget) {
+					json(res, 501, { error: "not available" });
+					return;
+				}
+				json(res, 200, await deps.widget(await readBody(req)));
 				return;
 			}
 			if (req.method === "POST" && url.pathname === "/api/reconnect") {

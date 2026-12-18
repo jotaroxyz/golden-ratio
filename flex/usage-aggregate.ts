@@ -1,6 +1,7 @@
-import { addCount, emptyCount, emptyTotals, type UsageCount, type UsageTotals } from "./totals.ts";
-import { dateKey, recentDateKeys } from "./format.ts";
+import { addCount, addTotals, emptyCount, emptyTotals, type UsageCount, type UsageTotals } from "./totals.ts";
+import { dateKey, recentDateKeys } from "../format.ts";
 import { addModelMap, type FileRecord, type HourBucket, type ModelUsage } from "./usage-parser.ts";
+import { buildSessionReview, type SessionReview } from "./session-stats.ts";
 
 export type ProjectUsage = UsageCount & { sessions: number; label: string };
 
@@ -37,6 +38,7 @@ export type UsageStats = {
 	allDays?: DaySummary[];
 	sessions: number;
 	sessionsByPeriod?: ByPeriod<number>;
+	sessionReview?: SessionReview;
 	updatedAt: number;
 };
 
@@ -49,15 +51,6 @@ type UsageWindow = {
 	keys: ReadonlySet<string> | null;
 	models: Record<string, ModelUsage>;
 	projects: Record<string, ProjectUsage>;
-};
-
-const addTotals = (target: UsageTotals, source: UsageTotals): void => {
-	target.input += source.input;
-	target.output += source.output;
-	target.cacheRead += source.cacheRead;
-	target.cacheWrite += source.cacheWrite;
-	target.reasoning += source.reasoning;
-	addCount(target, source);
 };
 
 const dayNumber = (iso: string): number => {
@@ -229,5 +222,6 @@ export function aggregate(records: Iterable<FileRecord>, sessions: number, updat
 			...byPeriod((win) => Object.values(win.projects).reduce((sum, project) => sum + project.sessions, 0)),
 			allTime: sessions,
 		},
+		sessionReview: buildSessionReview(recordList.flatMap((record) => (record.empty ? [] : [record.session])), now),
 	};
 }

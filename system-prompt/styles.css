@@ -486,6 +486,8 @@ button.primary:not(:disabled):hover { background: #f0f0e8; }
 .source-detail pre { max-height: 360px; padding: 12px 0; overflow: auto; }
 .source-path { padding: 4px 0; color: var(--muted); font: 12px/20px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-list { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: 12px; }
+.tool-toggles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px 12px; }
+.tool-toggles:empty { display: none; }
 .version-list { padding: 8px 20px 24px; }
 .version-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 0; }
 .version-row > div { min-width: 0; }

@@ -17,6 +17,7 @@ export interface PromptProfile {
   includeNew: boolean;
   interpolate: boolean;
   variables: Record<string, string>;
+  disabledTools: string[];
 }
 
 export interface PromptConfig {

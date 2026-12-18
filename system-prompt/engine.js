@@ -21,7 +21,7 @@ const boolean = (value, field) => typeof value === "boolean" ? value : invalid(`
 
 /** @returns {PromptProfile} */
 export function newProfile() {
-  return { id: "custom", name: "Custom", mode: "blocks", raw: "", blocks: [], includeNew: true, interpolate: false, variables: {} };
+  return { id: "custom", name: "Custom", mode: "blocks", raw: "", blocks: [], includeNew: true, interpolate: false, variables: {}, disabledTools: [] };
 }
 
 /** @param {unknown} value @returns {PromptProfile} */
@@ -43,9 +43,12 @@ export function parseProfile(value) {
     if (!/^[\w.:-]+$/.test(key)) return invalid(`invalid variable name: ${key}`);
     return [key, text(entry, `variable ${key}`)];
   }));
+  if (value.disabledTools !== undefined && !list(value.disabledTools)) return invalid("profile disabledTools must be an array");
+  const disabledTools = (value.disabledTools ?? []).map((entry) => named(entry, "disabled tool"));
+  if (new Set(disabledTools).size !== disabledTools.length) return invalid("disabled tool names must be unique");
   return {
     id, name, mode: value.mode, raw: text(value.raw, "raw prompt"), blocks,
-    includeNew: boolean(value.includeNew, "includeNew"), interpolate: boolean(value.interpolate, "interpolate"), variables,
+    includeNew: boolean(value.includeNew, "includeNew"), interpolate: boolean(value.interpolate, "interpolate"), variables, disabledTools,
   };
 }
 

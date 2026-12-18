@@ -58,11 +58,11 @@ qol:
 
 flex:
 
-- `flex` — usage dashboard and Discord presence (`/gr flex usage`, `on`, `off`, `status`, `reconnect`, `refresh`); see [flex/README.md](flex/README.md)
+- `flex` — usage dashboard and Discord presence (`/gr flex usage`, `on`, `off`, `status`, `reconnect`, `refresh`, `widget`); see [flex/README.md](flex/README.md)
 
 system prompt:
 
-- `system-prompt` — open the workbench, which edits prompt profiles in a browser with a live preview
+- `system-prompt` — open the workbench, which edits prompt profiles in a browser with a live preview; each profile can disable individual tools
 
 ## personas and subagents
 

@@ -6,8 +6,8 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { configPath, dataDir } from "../config.ts";
 import { contributeSettings } from "../settings.ts";
 import { openBrowser } from "../web.ts";
-import { isValidClientId, loadConfig, readConfigStamp, sanitizeConfig, saveConfig, type FlexConfig } from "./config.ts";
-import { clockTime, compactTokens, formatCost } from "./format.ts";
+import { generateWidgetKey, isValidClientId, loadConfigSnapshot, sanitizeConfig, saveConfig, type FlexConfig } from "./config.ts";
+import { clockTime, compactTokens, formatCost } from "../format.ts";
 import { createPresenceLock } from "./lock.ts";
 import { buildPanelState } from "./panel-state.ts";
 import { buildActivity, DiscordPresence } from "./presence.ts";
@@ -21,13 +21,15 @@ import {
 } from "./processes.ts";
 import { transcriptTotals } from "./totals.ts";
 import { createUsageStore } from "./usage.ts";
+import { buildWidgetPayload, startWidgetServer, widgetLocalUrl, type WidgetServer } from "./widget.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 import { buildVariables, type VariableContext } from "./variables.ts";
 import { gitBranch } from "./runtime.ts";
+import { isRecord } from "../util.ts";
 import { usageText, showUsage } from "./view.ts";
 import { startPanel, type Panel } from "./web/server.ts";
 
-const SUBCOMMANDS = ["open", "panel", "web", "usage", "stats", "on", "off", "status", "reconnect", "refresh", "help"];
+const SUBCOMMANDS = ["open", "panel", "web", "usage", "stats", "on", "off", "status", "reconnect", "refresh", "widget", "help"] as const;
 
 const isInteractive = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rpc";
 const sessionsDir = () => join(getAgentDir(), "sessions");
@@ -73,6 +75,10 @@ export default function flex(pi: ExtensionAPI) {
 	let self: ProcessInfo | undefined;
 	let presenceState: PresenceState = "off";
 	let presenceError = "";
+	let widgetServer: WidgetServer | undefined;
+	let widgetError = "";
+	let reportedWidgetError = "";
+	let widgetSnapshotAt = 0;
 
 	const selfInfo = () => self;
 	const activeProcesses = () => listProcesses(Date.now(), self);
@@ -179,8 +185,11 @@ export default function flex(pi: ExtensionAPI) {
 			stopPresence();
 			return;
 		}
-		// Rewriting our own lock doubles as the liveness heartbeat other windows check.
-		if (!lock.claim()) return;
+		if (!lock.claim()) {
+			// Another process owns presence; a previous owner must stop pushing.
+			stopPresence();
+			return;
+		}
 		if (!presence || presence.state === "off" || push) {
 			const epoch = ++presenceEpoch;
 			await pushActivity(ctx, processes.length, epoch);
@@ -189,7 +198,10 @@ export default function flex(pi: ExtensionAPI) {
 
 	const schedulePresence = (delay = 600) => {
 		clearTimeout(updateTimer);
-		updateTimer = setTimeout(() => void syncPresence(true).catch(reportError), delay);
+		updateTimer = setTimeout(() => {
+			void syncPresence(true).catch(reportError);
+			void syncWidget().catch(reportError);
+		}, delay);
 		updateTimer.unref();
 	};
 
@@ -198,20 +210,23 @@ export default function flex(pi: ExtensionAPI) {
 	const startRefreshTimer = () => {
 		clearInterval(refreshTimer);
 		refreshTimer = setInterval(() => {
-			void reloadConfig().then(() => syncPresence(true)).catch(reportError);
+			void (async () => {
+				reloadConfig();
+				await syncPresence(true);
+				await syncWidget();
+			})().catch(reportError);
 		}, intervalMs());
 		refreshTimer.unref();
 	};
 
 	let configStamp: string | undefined;
-	const reloadConfig = async () => {
-		const stamp = readConfigStamp();
-		if (stamp === configStamp) return;
-		const next = await loadConfig();
+	const reloadConfig = (): void => {
+		const snapshot = loadConfigSnapshot();
+		if (snapshot.stamp === configStamp) return;
 		if (stopped) return;
-		configStamp = stamp;
-		const intervalChanged = next.presence.updateIntervalSec !== config.presence.updateIntervalSec;
-		config = next;
+		const intervalChanged = snapshot.config.presence.updateIntervalSec !== config.presence.updateIntervalSec;
+		config = snapshot.config;
+		configStamp = snapshot.stamp;
 		if (intervalChanged && interactive) startRefreshTimer();
 	};
 
@@ -220,21 +235,94 @@ export default function flex(pi: ExtensionAPI) {
 		clearInterval(selectionTimer);
 		// Ownership is checked faster than the card refreshes so a window switch hands over quickly.
 		selectionTimer = setInterval(() => {
-			void reloadConfig().then(() => syncPresence(false)).catch(reportError);
+			void (async () => {
+				reloadConfig();
+				await syncPresence(false);
+				// Ownership is rechecked here; the snapshot itself only rebuilds on presence refresh.
+				await syncWidget({ refresh: false });
+			})().catch(reportError);
 		}, 5000);
 		selectionTimer.unref();
 	};
 
-	const storeConfig = async (next: FlexConfig): Promise<void> => {
-		await saveConfig(next);
-		configStamp = readConfigStamp();
-		config = next;
+	const applyConfig = async (next: FlexConfig): Promise<void> => {
+		const normalized = next.widget.enabled && !next.widget.key
+			? sanitizeConfig({ ...next, widget: { ...next.widget, key: generateWidgetKey() } }, next)
+			: next;
+		await saveConfig(normalized);
+		// Pair the snapshot with its own stamp; another writer between the two cannot stale-cache us.
+		({ config, stamp: configStamp } = loadConfigSnapshot());
 		if (interactive) startRefreshTimer();
 		publishSelfProcess();
+		if (stopped || !interactive) return;
+		await syncPresence(true);
+		await syncWidget().catch(reportError);
+	};
+
+	const stopWidget = (): void => {
+		widgetServer?.close();
+		widgetServer = undefined;
+		widgetSnapshotAt = 0;
+	};
+
+	const widgetStatusText = (): string => {
+		const widget = config.widget;
+		if (!widget.enabled) return "widget off";
+		if (!widgetServer) return `widget error (${widgetError || "starting"})`;
+		return `widget on · ${widgetLocalUrl(widget.port, widget.key)}${widgetSnapshotAt ? ` · snapshot ${clockTime(new Date(widgetSnapshotAt))}` : ""}`;
+	};
+
+	// The widget rides the presence refresh cadence: a loopback server in the
+	// selected window serving the snapshot rebuilt by each refresh. Requests
+	// never scan sessions, so they stay well inside the widget site's timeout.
+	const syncWidget = async (options: { refresh?: boolean } = {}): Promise<void> => {
+		const ctx = activeCtx;
+		if (stopped || !interactive || !ctx) return;
+		if (!config.widget.enabled) {
+			stopWidget();
+			widgetError = "";
+			return;
+		}
+		if (!config.widget.key) {
+			const next = sanitizeConfig({ ...config, widget: { ...config.widget, key: generateWidgetKey() } }, config);
+			await applyConfig(next);
+			return;
+		}
+		const processes = activeProcesses();
+		const chosen = selectProcess(processes, config.source);
+		if (chosen && chosen.pid !== process.pid) {
+			stopWidget();
+			return;
+		}
+		let started = false;
+		if (!widgetServer || widgetServer.closed() || widgetServer.port !== config.widget.port || widgetServer.key !== config.widget.key) {
+			stopWidget();
+			try {
+				widgetServer = await startWidgetServer({ port: config.widget.port, key: config.widget.key });
+				widgetError = "";
+				reportedWidgetError = "";
+				started = true;
+			} catch (error) {
+				widgetError = error instanceof Error ? error.message : String(error);
+				if (widgetError !== reportedWidgetError) {
+					reportedWidgetError = widgetError;
+					reportError(new Error(`widget endpoint: ${widgetError}`));
+				}
+				return;
+			}
+		}
+		if (options.refresh === false && !started) return;
+		const fresh = await variableContext(ctx, processes.length, 120_000, undefined, true);
+		widgetServer.setSnapshot(buildWidgetPayload(fresh));
+		widgetSnapshotAt = Date.now();
+	};
+
+	const setWidgetEnabled = async (enabled: boolean): Promise<void> => {
+		await applyConfig(sanitizeConfig({ ...config, widget: { ...config.widget, enabled } }, config));
 	};
 
 	const panelState = async () => {
-		await reloadConfig();
+		reloadConfig();
 		const stats: UsageStats = await store.get();
 		const ctx = activeCtx;
 		const processes = activeProcesses();
@@ -251,6 +339,7 @@ export default function flex(pi: ExtensionAPI) {
 			cwd: ctx?.cwd,
 			presenceState: presence?.state ?? "off",
 			presenceError: presence?.error,
+			widgetStatus: { running: widgetServer !== undefined, error: widgetError || undefined, snapshotAt: widgetSnapshotAt || undefined },
 			startOfSession,
 			configPath: configPath(),
 			cachePath: statePath("usage-cache.json"),
@@ -259,31 +348,31 @@ export default function flex(pi: ExtensionAPI) {
 	};
 
 	const panelSave = async (body: unknown) => {
-		await reloadConfig();
-		const patch = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
-		const presencePatch =
-			patch.presence && typeof patch.presence === "object" ? { ...config.presence, ...patch.presence } : config.presence;
+		reloadConfig();
+		const patch = isRecord(body) ? body : {};
+		const presencePatch = isRecord(patch.presence) ? { ...config.presence, ...patch.presence } : config.presence;
+		const widgetPatch = isRecord(patch.widget) ? { ...config.widget, ...patch.widget } : config.widget;
 		const next = sanitizeConfig(
-			{ source: config.source, presence: presencePatch, usage: patch.usage ?? config.usage },
+			{ source: config.source, presence: presencePatch, widget: widgetPatch, usage: patch.usage ?? config.usage },
 			config,
 		);
-		await storeConfig(next);
-		if (!config.presence.enabled || !isValidClientId(config.presence.clientId)) {
-			stopPresence();
-		} else {
-			if (presence && presence.clientId !== config.presence.clientId) presence.stop();
-			await syncPresence(true);
-		}
+		await applyConfig(next);
 		return { ok: true };
 	};
 
 	const panelSource = async (body: unknown) => {
-		await reloadConfig();
-		const source = body && typeof body === "object" ? (body as Record<string, unknown>).source : undefined;
-		const next = sanitizeConfig({ ...config, source }, config);
-		await storeConfig(next);
-		await syncPresence(false);
+		reloadConfig();
+		const source = isRecord(body) ? body.source : undefined;
+		await applyConfig(sanitizeConfig({ ...config, source }, config));
 		return { ok: true };
+	};
+
+	const panelWidget = async (body: unknown) => {
+		reloadConfig();
+		const action = isRecord(body) ? body.action : undefined;
+		if (action !== "regenerate") return { ok: false, error: "unknown action" };
+		await applyConfig(sanitizeConfig({ ...config, widget: { ...config.widget, key: generateWidgetKey() } }, config));
+		return { ok: true, key: config.widget.key };
 	};
 
 	const openPanel = async (ctx: ExtensionCommandContext): Promise<void> => {
@@ -294,6 +383,7 @@ export default function flex(pi: ExtensionAPI) {
 				state: panelState,
 				save: panelSave,
 				source: panelSource,
+				widget: panelWidget,
 				reconnect: () => {
 					stopPresence();
 					void syncPresence(true).catch(reportError);
@@ -311,7 +401,7 @@ export default function flex(pi: ExtensionAPI) {
 		const state: PresenceState = local ? presence?.state ?? "off" : chosen?.presence ?? "off";
 		const client = config.presence.clientId ? `app ${config.presence.clientId}` : "no app id";
 		const windows = `${processes.length} pi ${processes.length === 1 ? "process" : "processes"}`;
-		return `presence ${state} (${client}, every ${config.presence.updateIntervalSec}s) · source ${config.source} (${windows}) · usage ${compactTokens(stats.allTime.total)} tokens / ${formatCost(stats.allTime.cost)} · ${stats.sessions} sessions · scanned ${clockTime(new Date(stats.updatedAt))}`;
+		return `presence ${state} (${client}, every ${config.presence.updateIntervalSec}s) · source ${config.source} (${windows}) · usage ${compactTokens(stats.allTime.total)} tokens / ${formatCost(stats.allTime.cost)} · ${stats.sessions} sessions · scanned ${clockTime(new Date(stats.updatedAt))} · ${widgetStatusText()}`;
 	};
 
 	const command = {
@@ -323,7 +413,11 @@ export default function flex(pi: ExtensionAPI) {
 			{ label: "Disable Discord presence", args: "off" },
 			{ label: "Presence status", args: "status" },
 			{ label: "Reconnect Discord presence", args: "reconnect" },
-			{ label: "Refresh usage", args: "refresh" },
+				{ label: "Refresh usage", args: "refresh" },
+			{ label: "Widget endpoint", args: "widget" },
+			{ label: "Enable widget endpoint", args: "widget on" },
+			{ label: "Disable widget endpoint", args: "widget off" },
+			{ label: "Rotate widget key", args: "widget key" },
 		],
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const items = SUBCOMMANDS.filter((name) => name.startsWith(prefix.toLowerCase()));
@@ -331,8 +425,10 @@ export default function flex(pi: ExtensionAPI) {
 		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
 			activeCtx = ctx;
-			await reloadConfig();
-			const sub = args.trim().split(/\s+/)[0] || "open";
+			reloadConfig();
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const sub = parts[0] || "open";
+			const arg = parts[1]?.toLowerCase();
 			switch (sub.toLowerCase()) {
 				case "open":
 				case "panel":
@@ -350,14 +446,12 @@ export default function flex(pi: ExtensionAPI) {
 				case "on":
 				case "off": {
 					const enabled = sub.toLowerCase() === "on";
-					const next = sanitizeConfig({ ...config, presence: { ...config.presence, enabled } }, config);
-					await storeConfig(next);
-					if (!enabled) stopPresence();
-					else if (!isValidClientId(config.presence.clientId)) {
+					await applyConfig(sanitizeConfig({ ...config, presence: { ...config.presence, enabled } }, config));
+					if (enabled && !isValidClientId(config.presence.clientId)) {
 						ctx.ui.notify("flex: set a Discord application id first", "warning");
 						if (isInteractive(ctx)) await openPanel(ctx);
 						return;
-					} else await syncPresence(true);
+					}
 					ctx.ui.notify(`flex: presence ${presence?.state ?? (enabled ? "starting" : "off")}`, "info");
 					return;
 				}
@@ -374,8 +468,23 @@ export default function flex(pi: ExtensionAPI) {
 				case "status":
 					ctx.ui.notify(describeStatus(await store.get()), "info");
 					return;
+				case "widget": {
+					if (arg === "on" || arg === "enable") {
+						await setWidgetEnabled(true);
+						ctx.ui.notify(`flex: ${widgetStatusText()} · tunnel port ${config.widget.port} and paste the https URL into the widget site`, "info");
+					} else if (arg === "off" || arg === "disable") {
+						await setWidgetEnabled(false);
+						ctx.ui.notify("flex: widget off", "info");
+					} else if (arg === "key" || arg === "regenerate") {
+						await applyConfig(sanitizeConfig({ ...config, widget: { ...config.widget, key: generateWidgetKey() } }, config));
+						ctx.ui.notify(`flex: widget key rotated · ${widgetStatusText()}`, "info");
+					} else {
+						ctx.ui.notify(`flex: ${widgetStatusText()} · tunnel port ${config.widget.port} (cloudflared/ngrok) and use the same path with ?key=`, "info");
+					}
+					return;
+				}
 				case "help":
-					ctx.ui.notify("/gr flex · /gr flex usage · /gr flex on|off · /gr flex status · /gr flex reconnect · /gr flex refresh", "info");
+					ctx.ui.notify("/gr flex · /gr flex usage · /gr flex on|off · /gr flex status · /gr flex reconnect · /gr flex refresh · /gr flex widget on|off|key", "info");
 					return;
 				default:
 					ctx.ui.notify(`flex: unknown "${sub}" · try /gr flex help`, "warning");
@@ -392,19 +501,41 @@ export default function flex(pi: ExtensionAPI) {
 		},
 	}]);
 
-	pi.on("session_start", async (_event, ctx) => {
+	const startSession = (ctx: ExtensionContext): void => {
+		clearTimeout(updateTimer);
+		clearInterval(refreshTimer);
+		clearInterval(selectionTimer);
+		clearInterval(heartbeatTimer);
+		updateTimer = refreshTimer = selectionTimer = heartbeatTimer = undefined;
+		stopPresence();
+		stopWidget();
+		self = undefined;
+		presence = undefined;
+		presenceState = "off";
+		presenceError = "";
+		reportedPresenceError = "";
+		widgetError = "";
+		reportedWidgetError = "";
+		widgetSnapshotAt = 0;
+		lastActivity = 0;
+		stopped = false;
 		activeCtx = ctx;
 		startOfSession = Date.now();
-		await reloadConfig();
+		reloadConfig();
 		interactive = isInteractive(ctx);
 		if (!interactive) return;
 		publishSelfProcess();
 		heartbeatTimer = setInterval(publishSelfProcess, 15_000);
 		heartbeatTimer.unref();
 		startTimers();
+		void syncWidget().catch(reportError);
 		if (!config.presence.enabled) return;
 		if (!isValidClientId(config.presence.clientId)) return;
 		void syncPresence(true).catch(reportError);
+	};
+
+	pi.on("session_start", (_event, ctx) => {
+		startSession(ctx);
 	});
 
 	pi.on("input", (event) => {
@@ -445,6 +576,7 @@ export default function flex(pi: ExtensionAPI) {
 		clearInterval(selectionTimer);
 		clearInterval(heartbeatTimer);
 		stopPresence();
+		stopWidget();
 		removeProcess();
 		self = undefined;
 		presence = undefined;

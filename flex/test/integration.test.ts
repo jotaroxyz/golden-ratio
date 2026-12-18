@@ -13,7 +13,7 @@ import { readConfig, updateConfig } from "../../config.ts";
 import settings from "../../settings/index.ts";
 import flex from "../index.ts";
 import { listProcesses } from "../processes.ts";
-import { isRecord } from "../runtime.ts";
+import { isRecord } from "../../util.ts";
 
 // lifecycle events use different payload shapes; this harness forwards them unchanged.
 type Hook = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -111,6 +111,19 @@ test("both settings aliases route flex actions and preserve shared config", asyn
 			assert.equal(config.flex.presence.enabled, false);
 		} finally { await app.emit("session_shutdown"); }
 		assert.deepEqual(listProcesses(), [], "shutdown removes this window");
+	});
+});
+
+test("a session restart resets shutdown state and publishes the window again", async () => {
+	await isolated(async () => {
+		const app = harness();
+		await app.emit("session_start");
+		assert.equal(listProcesses().length, 1);
+		await app.emit("session_shutdown");
+		assert.deepEqual(listProcesses(), []);
+		await app.emit("session_start");
+		assert.equal(listProcesses().length, 1, "a reused extension instance must publish again after shutdown");
+		await app.emit("session_shutdown");
 	});
 });
 

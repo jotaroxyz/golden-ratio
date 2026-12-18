@@ -1,4 +1,4 @@
-import { isRecord } from "./runtime.ts";
+import { isRecord } from "../util.ts";
 
 export type UsageTotals = {
 	input: number;
@@ -14,6 +14,15 @@ export type UsageTotals = {
 export type UsageCount = Pick<UsageTotals, "total" | "cost" | "messages">;
 
 export const emptyCount = (): UsageCount => ({ total: 0, cost: 0, messages: 0 });
+
+export const addTotals = (target: UsageTotals, source: UsageTotals): void => {
+	target.input += source.input;
+	target.output += source.output;
+	target.cacheRead += source.cacheRead;
+	target.cacheWrite += source.cacheWrite;
+	target.reasoning += source.reasoning;
+	addCount(target, source);
+};
 
 export function addCount(target: UsageCount, source: UsageCount): void {
 	target.total += source.total;
@@ -51,7 +60,7 @@ export const usageTotal = (usage: UsageValues): number =>
 
 export const usageCost = (usage: UsageValues): number => amount(isRecord(usage.cost) ? usage.cost.total : undefined);
 
-export function addUsage(target: UsageTotals, usage: UsageValues): void {
+export function addUsage(target: UsageTotals, usage: UsageValues, turn: boolean): void {
 	target.input += amount(usage.input);
 	target.output += amount(usage.output);
 	target.cacheRead += amount(usage.cacheRead);
@@ -59,33 +68,40 @@ export function addUsage(target: UsageTotals, usage: UsageValues): void {
 	target.reasoning += amount(usage.reasoning);
 	target.total += usageTotal(usage);
 	target.cost += usageCost(usage);
-	target.messages++;
+	if (turn) target.messages++;
 }
 
-export function entryUsage(entry: unknown): { usage: UsageValues; model: string } | undefined {
-	if (!isRecord(entry)) return;
+/** Legacy parents duplicated subagent usage as `usage` entries; child session files own it now. */
+const isLegacyDelegatedUsage = (entry: Record<string, unknown>): boolean =>
+	entry.type === "usage" && typeof entry.kind === "string" && entry.kind.startsWith("subagent");
+
+/** One usage record and whether it is an assistant turn rather than tool, summary, or cache-warming spend. */
+export type UsageRecord = { usage: UsageValues; model: string; turn: boolean };
+
+export function entryUsage(entry: unknown): UsageRecord | undefined {
+	if (!isRecord(entry) || isLegacyDelegatedUsage(entry)) return;
 	let source: Record<string, unknown> | undefined;
+	let turn = false;
 	if (entry.type === "message") {
 		const message = entry.message;
-		if (isRecord(message) && (message.role === "assistant" || message.role === TOOL_RESULT_ROLE)) source = message;
+		if (isRecord(message) && (message.role === "assistant" || message.role === TOOL_RESULT_ROLE)) {
+			source = message;
+			turn = message.role === "assistant";
+		}
 	} else if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") {
 		source = entry;
 	}
 	if (!source || !isRecord(source.usage)) return;
 	const model = typeof source.model === "string" ? source.model : "";
 	const provider = typeof source.provider === "string" ? source.provider : "";
-	return { usage: source.usage, model: model ? (provider ? `${provider}/${model}` : model) : "unknown" };
+	return { usage: source.usage, model: model ? (provider ? `${provider}/${model}` : model) : "unknown", turn };
 }
-
-export const isDelegatedUsage = (entry: Record<string, unknown>): boolean =>
-	(entry.type === "message" && isRecord(entry.message) && entry.message.role === TOOL_RESULT_ROLE)
-	|| (entry.type === "usage" && (entry.kind === "subagent" || entry.kind === "subagent-summary"));
 
 export function transcriptTotals(entries: Iterable<unknown>): UsageTotals {
 	const totals = emptyTotals();
 	for (const entry of entries) {
 		const found = entryUsage(entry);
-		if (found) addUsage(totals, found.usage);
+		if (found) addUsage(totals, found.usage, found.turn);
 	}
 	return totals;
 }
