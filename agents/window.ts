@@ -1,6 +1,4 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
-  AssistantMessageComponent, UserMessageComponent, ToolExecutionComponent, getMarkdownTheme,
   type ExtensionCommandContext, type KeybindingsManager, type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -8,63 +6,34 @@ import {
   type Component, type TUI, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { type Child, elapsedTime, Subagents } from "./subagents.ts";
-import { borderText } from "./border.ts";
+import { borderText, frameRow } from "./border.ts";
 import { formatDuration } from "../format.ts";
-
-function cached<K, C extends Component>(cache: Map<K, C>, key: K, create: () => C): C {
-  const component = cache.get(key) ?? create();
-  cache.set(key, component);
-  return component;
-}
+import { branchMessages, TranscriptRenderer } from "../tui/transcript.ts";
 
 class Transcript {
   readonly content = new Container();
   private child?: Child;
   private revision = -1;
-  private users = new Map<number, UserMessageComponent>();
-  private assistants = new Map<number, AssistantMessageComponent>();
-  private tools = new Map<string, ToolExecutionComponent>();
+  private renderer: TranscriptRenderer;
 
-  constructor(private tui: TUI, private hideThinking: boolean) {}
+  constructor(tui: TUI, hideThinking: boolean) {
+    this.renderer = new TranscriptRenderer({ tui, hideThinking });
+  }
 
   update(child: Child | undefined): void {
     if (child === this.child && child?.revision === this.revision) return;
-    if (child !== this.child) {
-      for (const cache of [this.users, this.assistants, this.tools]) cache.clear();
-    }
+    if (child !== this.child) this.renderer.reset();
     this.child = child;
     this.revision = child?.revision ?? -1;
     this.content.clear();
     if (!child) { this.content.addChild(new Text("no subagents", 0, 0)); return; }
-    const messages = child.manager.getBranch().flatMap((entry): AgentMessage[] => {
-      if (entry.type === "message") return [entry.message];
-      if (entry.type === "compaction") return [{ role: "compactionSummary", summary: entry.summary, tokensBefore: entry.tokensBefore, timestamp: Date.parse(entry.timestamp) }];
-      return [];
-    });
+    const messages = branchMessages(child.manager.getBranch());
     if (child.streaming) messages.push(child.streaming);
-    for (const [index, message] of messages.entries()) {
-      if (message.role === "user") {
-        this.content.addChild(cached(this.users, index, () => {
-          const text = typeof message.content === "string" ? message.content : message.content.map((part) => part.type === "text" ? part.text : "[image]").join("\n");
-          return new UserMessageComponent(text, getMarkdownTheme(), 1);
-        }));
-      } else if (message.role === "assistant") {
-        const component = cached(this.assistants, index, () => new AssistantMessageComponent(undefined, this.hideThinking, getMarkdownTheme(), undefined, 1));
-        component.updateContent(message, message === child.streaming);
-        this.content.addChild(component);
-        for (const part of message.content) {
-          if (part.type !== "toolCall") continue;
-          const tool = cached(this.tools, part.id, () => new ToolExecutionComponent(part.name, part.id, part.arguments, { showImages: false, outputPad: 1 }, child.session?.getToolDefinition(part.name), this.tui, child.manager.getCwd()));
-          tool.updateArgs(part.arguments);
-          if (message !== child.streaming) tool.setArgsComplete();
-          this.content.addChild(tool);
-        }
-      } else if (message.role === "toolResult") {
-        this.tools.get(message.toolCallId)?.updateResult(message);
-      } else if (message.role === "compactionSummary") {
-        this.content.addChild(new Text(`compacted\n${message.summary}`, 1, 0));
-      }
-    }
+    this.renderer.render(this.content, messages, {
+      cwd: child.manager.getCwd(),
+      streaming: child.streaming,
+      resolveTool: (name) => child.session?.getToolDefinition(name),
+    });
     if (child.error) this.content.addChild(new Text(child.error, 1, 0));
   }
 
@@ -208,8 +177,8 @@ export class SubagentsWindow implements Component {
     const rightWidth = Math.max(1, inner - this.leftWidth - 1);
     const fit = (text: string, columns: number) => truncateToWidth(text, columns, "…", true);
     const border = (text: string) => this.theme.fg("dim", text);
-    const full = (text = "") => border("│") + fit(text, inner) + border("│");
-    const columns = (left = "", right = "") => border("│") + fit(left, this.leftWidth) + border("│") + fit(right, rightWidth) + border("│");
+    const full = (text = "") => frameRow(this.theme, [fit(text, inner)]);
+    const columns = (left = "", right = "") => frameRow(this.theme, [fit(left, this.leftWidth), fit(right, rightWidth)]);
     const label = (text: string, focused = false) => this.theme.fg(focused ? "text" : "muted", focused ? this.theme.bold(text) : text);
     if (!children.length) {
       const title = border("╭") + borderText(this.theme, inner, label("subagents", true)) + border("╮");

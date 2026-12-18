@@ -1,4 +1,5 @@
 // @ts-check
+// Shared by the Node formatter (format.ts) and the assembled flex dashboard.
 
 /** @param {unknown} value */
 export const num = (value) => {
@@ -6,47 +7,59 @@ export const num = (value) => {
 	return Number.isFinite(n) ? Math.max(0, n) : 0;
 };
 
+/** @param {number} value */
+export const fullTokens = (value) => value.toLocaleString("en-US", { maximumFractionDigits: 0 });
 /** @param {unknown} value */
-export const full = (value) => Math.round(num(value)).toLocaleString("en-US");
+export const full = (value) => fullTokens(Math.round(num(value)));
 /** @param {unknown} value */
 export const grouped = (value) => full(value).replace(/,/g, "\u2009");
 
-/** @param {unknown} value */
-export const compact = (value) => {
-	const n = num(value);
+/** @param {number} value */
+export const compactTokens = (value) => {
+	const magnitude = Math.abs(value);
 	for (const [scale, suffix] of /** @type {readonly (readonly [number, string])[]} */ ([[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]])) {
-		if (n >= scale) return `${Number((n / scale).toFixed(scale === 1e3 ? 1 : 2))}${suffix}`;
+		if (magnitude >= scale) return `${Number((value / scale).toFixed(scale === 1e3 ? 1 : 2))}${suffix}`;
 	}
-	return full(n);
+	return fullTokens(value);
 };
-
 /** @param {unknown} value */
-export const cost = (value) => {
-	const n = num(value);
-	if (!n) return "$0";
-	return `$${n.toLocaleString("en-US", {
-		minimumFractionDigits: n >= 1000 || n < 0.01 ? 0 : 2,
-		maximumFractionDigits: n >= 1000 ? 0 : n < 0.01 ? 6 : 2,
+export const compact = (value) => compactTokens(num(value));
+
+/** @param {number} value */
+export const formatCost = (value) => {
+	if (!value) return "$0";
+	const magnitude = Math.abs(value);
+	return `$${value.toLocaleString("en-US", {
+		minimumFractionDigits: magnitude >= 1000 || magnitude < 0.01 ? 0 : 2,
+		maximumFractionDigits: magnitude >= 1000 ? 0 : magnitude < 0.01 ? 6 : 2,
 	})}`;
 };
-
+/** @param {unknown} value */
+export const cost = (value) => formatCost(num(value));
 /** @param {unknown} value */
 export const cents = (value) => `${(num(value) * 100).toLocaleString("en-US", { maximumFractionDigits: 2 })}¢`;
 
+/** @param {Date} date */
+export const clockTime = (date) => date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 /** @param {number} timestamp */
-export const clock = (timestamp) => new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+export const clock = (timestamp) => clockTime(new Date(timestamp));
 
-/** @param {number} startedAt */
-export const duration = (startedAt) => {
-	const seconds = Math.floor(Math.max(0, Date.now() - num(startedAt)) / 1000);
+/** @param {number} milliseconds */
+export const formatDuration = (milliseconds) => {
+	const seconds = Math.max(0, Math.floor(milliseconds / 1000));
 	if (seconds < 60) return `${seconds}s`;
 	if (seconds < 3600) return `${Math.floor(seconds / 60)}m${seconds % 60 ? ` ${seconds % 60}s` : ""}`;
 	const minutes = Math.floor(seconds % 3600 / 60);
 	return `${Math.floor(seconds / 3600)}h${minutes ? ` ${minutes}m` : ""}`;
 };
+/** @param {number} startedAt */
+export const duration = (startedAt) => formatDuration(Date.now() - num(startedAt));
 
-export const localDateKey = (date = new Date()) =>
+/** @param {Date} date */
+export const dateKey = (date) =>
 	`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+/** @param {Date} [date] */
+export const localDateKey = (date = new Date()) => dateKey(date);
 
 /** @param {string} value */
 export const parseLocalIso = (value) => {
@@ -76,14 +89,68 @@ export const heatmapLevel = (value, max) => {
 	return n > 0 ? Math.min(4, Math.max(1, Math.ceil((n / Math.max(1, num(max))) * 4))) : 0;
 };
 
-/** @param {unknown} template
- * @param {Record<string, string | number | null | undefined>} [vars] */
+/**
+ * @typedef {object} InterpolateOptions
+ * @property {boolean} [allowFallback]
+ * @property {boolean} [keepUnknown]
+ * @property {boolean} [lowercaseKeys]
+ * @property {boolean} [trimFallback]
+ * @property {boolean} [collapseWhitespace]
+ * @property {number} [maxLength]
+ * @property {RegExp} [keyPattern]
+ * @property {(key: string) => void} [onUnknown]
+ * @property {boolean} [truthyValue]
+ */
+
+/**
+ * @param {unknown} template
+ * @param {Record<string, string | number | null | undefined> | null} [vars]
+ * @param {InterpolateOptions} [options]
+ */
+export const interpolateTemplate = (template, vars = {}, options = {}) => {
+	const {
+		allowFallback = true,
+		keepUnknown = false,
+		lowercaseKeys = true,
+		trimFallback = false,
+		collapseWhitespace = false,
+		maxLength = Infinity,
+		keyPattern,
+		onUnknown,
+		truthyValue = false,
+	} = options;
+	const source = vars ?? {};
+	let result = String(template ?? "").replace(
+		/\{\{\s*([^{}|]+?)(?:\|([^{}]*))?\s*\}\}/g,
+		(/** @type {string} */ match, /** @type {string} */ rawName, /** @type {string | undefined} */ fallback) => {
+			const key = rawName.trim();
+			if (!allowFallback && fallback !== undefined) return match;
+			if (keyPattern && !keyPattern.test(key)) return match;
+			const lookup = lowercaseKeys ? key.toLowerCase() : key;
+			const own = Object.hasOwn(source, lookup);
+			const value = own ? source[lookup] : undefined;
+			if (value != null && value !== "" && (!truthyValue || value)) return String(value);
+			if (own) {
+				if (allowFallback && fallback !== undefined) return trimFallback ? fallback.trim() : fallback;
+				return "";
+			}
+			if (keepUnknown) {
+				onUnknown?.(lookup);
+				return match;
+			}
+			if (allowFallback && fallback !== undefined) return trimFallback ? fallback.trim() : fallback;
+			return "";
+		},
+	);
+	if (collapseWhitespace) result = result.replace(/\s+/g, " ").trim();
+	if (maxLength !== Infinity) result = result.slice(0, maxLength);
+	return result;
+};
+
+/**
+ * @param {unknown} template
+ * @param {Record<string, string | number | null | undefined> | null} [vars]
+ * @param {number} [maxLen]
+ */
 export const substituteTemplate = (template, vars = {}, maxLen = 128) =>
-	String(template ?? "")
-		.replace(/\{\{\s*([^{}|]+?)(?:\|([^{}]*))?\s*\}\}/g, (/** @type {string} */ _, /** @type {string} */ name, /** @type {string | undefined} */ fallback) => {
-			const value = vars?.[name.trim().toLowerCase()];
-			return value == null || value === "" ? (fallback ?? "") : String(value);
-		})
-		.replace(/\s+/g, " ")
-		.trim()
-		.slice(0, maxLen);
+	interpolateTemplate(template, vars, { collapseWhitespace: true, maxLength: maxLen });

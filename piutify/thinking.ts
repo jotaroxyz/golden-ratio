@@ -1,12 +1,9 @@
-import { AssistantMessageComponent, type Theme } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, MouseRegion, Text, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
+import type { AssistantMessageComponent, Theme } from "@earendil-works/pi-coding-agent";
+import { Container, Markdown, MouseRegion, Text, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
+import { assistantRenderState, mouseRegionChild, patchAssistantUpdateContent, setMouseRegionChild } from "../host.ts";
+import { sanitizeTerminal } from "../tui/text.ts";
 
 type Message = Parameters<AssistantMessageComponent["updateContent"]>[0];
-
-function plain(text: string): string {
-  return stripTerminalSequences(text).replace(/\r\n?|[\u2028\u2029]/g, "\n").replace(/\t/g, "    ")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
-}
 
 class ThinkingPanel implements Component {
   private cachedWidth?: number;
@@ -75,39 +72,31 @@ function thinkingRuns(message: Message): string[] {
       const text = block.thinking.trim();
       if (text) run += (run ? "\n\n" : "") + text;
     } else if (run) {
-      runs.push(plain(run));
+      runs.push(sanitizeTerminal(run, 4));
       run = "";
     }
   }
-  if (run) runs.push(plain(run));
+  if (run) runs.push(sanitizeTerminal(run, 4));
   return runs;
 }
 
 // pi exposes no thinking renderer; adapt only its native thinking regions, retaining their click handlers.
 export function installThinkingPanels(getTheme: () => Theme): () => void {
-  const prototype = AssistantMessageComponent.prototype;
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- retained for .call() and identity-based restoration.
-  const original = prototype.updateContent;
-  const replacement: typeof original = function (this: AssistantMessageComponent, message, isStreaming) {
-    original.call(this, message, isStreaming);
-    const container = this.children[0];
+  return patchAssistantUpdateContent((component, message, isStreaming, original) => {
+    original();
+    const container = component.children[0];
     if (!(container instanceof Container)) return;
     const runs = thinkingRuns(message);
     let index = 0;
-    const outputPad: unknown = Reflect.get(this, "outputPad");
-    const streaming: unknown = Reflect.get(this, "isStreaming");
-    const padding = typeof outputPad === "number" && Number.isFinite(outputPad) ? Math.max(0, Math.floor(outputPad)) : 1;
+    const { padding } = assistantRenderState(component);
     for (const region of container.children) {
       if (!(region instanceof MouseRegion)) continue;
       const text = runs[index++];
       if (text === undefined) continue;
-      // child is an ordinary property in pi, absent from its public interface.
-      const child: unknown = Reflect.get(region, "child");
+      const child = mouseRegionChild(region);
       if (child instanceof Markdown || child instanceof Text) {
-        Reflect.set(region, "child", new ThinkingPanel(text, padding, getTheme, child instanceof Text, streaming === true));
+        setMouseRegionChild(region, new ThinkingPanel(text, padding, getTheme, child instanceof Text, isStreaming === true));
       }
     }
-  };
-  prototype.updateContent = replacement;
-  return () => { if (prototype.updateContent === replacement) prototype.updateContent = original; };
+  });
 }

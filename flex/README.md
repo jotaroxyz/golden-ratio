@@ -38,7 +38,7 @@ print/JSON runs and delegated agents publish no window snapshots and open no Dis
 
 ## config
 
-settings live under `flex` in `~/.pi/agent/golden-ratio/config.json`. dashboard saves preserve other extensions' settings. `PI_CODING_AGENT_DIR` overrides the agent directory. runtime state remains under `<agent dir>/flex/`.
+settings live under `flex` in `~/.pi/agent/golden-ratio/config.json`. dashboard saves preserve other extensions' settings. `PI_CODING_AGENT_DIR` overrides the agent directory. runtime state remains under `<agent dir>/golden-ratio/flex/`.
 
 ```json
 {

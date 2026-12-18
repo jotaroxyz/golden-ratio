@@ -9,7 +9,7 @@ const chartNode = (parent, selector) => {
 	return node;
 };
 
-const renderMix = (animate = false) => {
+export const renderMix = (animate = false) => {
 		const stats = state?.stats;
 		if (!stats) return;
 		const entry = PERIOD_META.find(([key]) => key === activePeriod) || PERIOD_META[3];
@@ -86,7 +86,7 @@ const renderMix = (animate = false) => {
 		});
 	};
 
-	const renderLedger = (animate = false) => {
+	export const renderLedger = (animate = false) => {
 		const stats = state?.stats;
 		if (!stats) return;
 		updateHero(animate);
@@ -139,7 +139,7 @@ const renderMix = (animate = false) => {
 		renderRecords();
 	};
 
-	const renderRecords = () => {
+	export const renderRecords = () => {
 		const box = $("records");
 		box.textContent = "";
 		const streaks = state?.stats?.streaks;
@@ -430,7 +430,7 @@ export const RANGE_META = {
 
 		const maxVal = Math.max(1, ...calDays.map((d) => num(d.total)));
 		/** @param {number} val */
-		const levelOf = (val) => heatmapLevel(val, maxVal);
+	const levelOf = (val) => heatmapLevel(val, maxVal);
 		const { slots: rawSlots, weeks } = buildHeatmapSlots(calDays);
 		let dayIdx = 0;
 		const slots = rawSlots.map((day) => (day ? { day, index: dayIdx++ } : null));
@@ -527,8 +527,8 @@ export const RANGE_META = {
 	const renderRhythm = (animate) => {
 		const wrap = $("rhythm-wrap");
 		const rhythm = state?.stats?.rhythmByPeriod?.[activePeriod] || state?.stats?.rhythm;
-		const hours = Array.isArray(rhythm?.hours) && rhythm.hours.length === 24 ? rhythm.hours : Array.from({ length: 24 }, () => 0);
-		const weekdays = Array.isArray(rhythm?.weekdays) && rhythm.weekdays.length === 7 ? rhythm.weekdays : Array.from({ length: 7 }, () => 0);
+		const hours = rhythm && Array.isArray(rhythm.hours) && rhythm.hours.length === 24 ? rhythm.hours : Array.from({ length: 24 }, () => 0);
+		const weekdays = rhythm && Array.isArray(rhythm.weekdays) && rhythm.weekdays.length === 7 ? rhythm.weekdays : Array.from({ length: 7 }, () => 0);
 		const totalHours = hours.reduce((s, v) => s + num(v), 0);
 		const totalDays = weekdays.reduce((s, v) => s + num(v), 0);
 		const maxHour = Math.max(1, ...hours.map(num));
@@ -649,7 +649,7 @@ export const RANGE_META = {
 		$("axis-right").textContent = meta.margin;
 	};
 
-	const renderChart = (animate = false) => {
+	export const renderChart = (animate = false) => {
 		const stats = state?.stats;
 		if (!stats) return;
 		animate = animate && !reducedMotion.matches;

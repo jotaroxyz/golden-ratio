@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { Script } from "node:vm";
-import { dataDir } from "../../config.ts";
+import { subagentSessionsDir } from "../../paths.ts";
 import { DEFAULT_CONFIG, DEFAULT_PRESENCE, sanitizeConfig, sanitizePresence } from "../config.ts";
 import { compactTokens, dateKey, formatCost, renderTemplate } from "../../format.ts";
 import { createPresenceLock } from "../lock.ts";
@@ -42,7 +42,6 @@ const isolateAgentDir = (dir: string) => {
 	};
 };
 
-const subagentSessionsDir = () => join(dataDir(), "subagents");
 const entry = (value: object) => JSON.stringify(value);
 const required = <T>(value: T | null | undefined): T => {
 	assert.ok(value !== undefined && value !== null);
@@ -356,7 +355,7 @@ test("the process registry keeps live windows, drops dead pids, and never hides 
 		assert.equal(liveWindow.sessionTokens, 42);
 		assert.ok(liveWindow.updatedAt > 0);
 
-		await writeFile(join(dir, "flex", "processes", `${process.pid}.json`), JSON.stringify({ ...self, contextPercent: "invalid" }));
+		await writeFile(join(dir, "golden-ratio", "flex", "processes", `${process.pid}.json`), JSON.stringify({ ...self, contextPercent: "invalid" }));
 		assert.deepEqual(listProcesses(), []);
 		publish(self);
 		publish(processInfo(999_999, 100, 10));

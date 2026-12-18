@@ -2,7 +2,6 @@ import {
   getLanguageFromPath,
   highlightCode,
   renderDiff,
-  ToolExecutionComponent,
   type AgentToolResult,
   type ExtensionAPI,
   type ToolDefinition,
@@ -14,7 +13,9 @@ import {
   truncateToWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { patchToolUpdateDisplay, setToolShowImages, toolDisplayState } from "../host.ts";
 import { collectToolLabels, type ToolLabelProvider } from "../tool-labels.ts";
+import { sanitizeTerminal, singleLine } from "../tui/text.ts";
 
 type RenderContext = Parameters<NonNullable<ToolDefinition["renderCall"]>>[2];
 type Result = AgentToolResult<unknown>;
@@ -22,25 +23,7 @@ type Result = AgentToolResult<unknown>;
 const builtinNames = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
 
 function field(value: unknown, key: string): unknown {
-  return value !== null && typeof value === "object" ? Reflect.get(value, key) : undefined;
-}
-
-function sanitize(value: unknown): string {
-  if (typeof value !== "string") return "";
-  return value
-    .replace(/\r\n?/g, "\n")
-    // normalize c1 sequences before removing complete or streaming terminal controls.
-    .replace(/[\u0080-\u009f]/g, (char) => `\x1b${String.fromCharCode(char.charCodeAt(0) - 0x40)}`)
-    .replace(/\x1b[\]P^_X][\s\S]*?(?:\x07|\x1b\\|$)/g, "")
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]?/g, "")
-    .replace(/\x1b[ -/]*[@-~]?/g, "")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, "")
-    .replace(/[\u2028\u2029]/g, "\n")
-    .replace(/\t/g, "   ");
-}
-
-function singleLine(value: unknown): string {
-  return sanitize(value).replace(/\s+/g, " ").trim();
+  return value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
 }
 
 function colorCounts(text: string, theme: Theme): string {
@@ -165,21 +148,12 @@ function preview(context: RenderContext, theme: Theme, draw: Preview["draw"], he
 
 // pi appends native images outside renderer slots and has no collapse-aware image option.
 export function installCollapsedToolImages(enabled: () => boolean): () => void {
-  const prototype = ToolExecutionComponent.prototype as unknown as {
-    updateDisplay(): void;
-    expanded: boolean;
-    showImages: boolean;
-  };
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- retained for .call() and identity-based restoration.
-  const original = prototype.updateDisplay;
-  const replacement: typeof original = function (this: typeof prototype) {
-    const showImages = this.showImages;
-    if (enabled() && !this.expanded) this.showImages = false;
-    try { original.call(this); }
-    finally { this.showImages = showImages; }
-  };
-  prototype.updateDisplay = replacement;
-  return () => { if (prototype.updateDisplay === replacement) prototype.updateDisplay = original; };
+  return patchToolUpdateDisplay((component, original) => {
+    const { expanded, showImages } = toolDisplayState(component);
+    if (enabled() && !expanded) setToolShowImages(component, false);
+    try { original(); }
+    finally { setToolShowImages(component, showImages); }
+  });
 }
 
 export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): void {
@@ -221,10 +195,10 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
           const hasImage = Array.isArray(content) && content.some((block: unknown) => field(block, "type") === "image");
           const isCode = !context.isError && !hasImage && (name === "read" || name === "write");
           const diffText = field(result.details, "diff");
-          const diff = !context.isError && name === "edit" && typeof diffText === "string" ? linesOf(sanitize(diffText)) : undefined;
+          const diff = !context.isError && name === "edit" && typeof diffText === "string" ? linesOf(sanitizeTerminal(diffText)) : undefined;
           const written = field(args, "content");
           const raw = name === "write" && isCode && !options.isPartial && typeof written === "string" ? written : textOutput(result);
-          const body = name === "read" && isCode ? readPreview(sanitize(raw), result) : { text: sanitize(raw), remaining: 0 };
+          const body = name === "read" && isCode ? readPreview(sanitizeTerminal(raw), result) : { text: sanitizeTerminal(raw), remaining: 0 };
           let lines = linesOf(body.text);
           if (!lines.length && context.isError) lines = ["tool failed"];
           if (!lines.length && hasImage) lines = ["Image"];

@@ -1,6 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { CustomEditor } from "@earendil-works/pi-coding-agent";
+import type { CustomEditor } from "@earendil-works/pi-coding-agent";
+import { patchEditorHistory } from "../host.ts";
 
 export function installHistory(path: string, onError: (error: unknown) => void): () => void {
   const history: string[] = [];
@@ -26,48 +27,34 @@ export function installHistory(path: string, onError: (error: unknown) => void):
     remember(saved);
   }
 
-  const prototype = CustomEditor.prototype;
-  const addDescriptor = Object.getOwnPropertyDescriptor(prototype, "addToHistory");
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- retained for .call() and identity-based restoration.
-  const add = prototype.addToHistory;
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- retained for .call() and identity-based restoration.
-  const handle = prototype.handleInput;
   const seeded = new WeakSet<CustomEditor>();
   let reported = false;
 
-  const addToHistory: typeof add = function (this: CustomEditor, text) {
-    add.call(this, text);
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    remember(trimmed);
-    if (trimmed === saved) return;
-    try {
-      mkdirSync(dirname(path), { recursive: true });
-      // one append preserves other processes' entries; the leading newline isolates a torn tail.
-      appendFileSync(path, `\n${JSON.stringify(trimmed)}`, { mode: 0o600 });
-      saved = trimmed;
-    } catch (error) {
-      if (!reported) {
-        reported = true;
-        onError(error);
+  return patchEditorHistory({
+    addToHistory(_editor, text, original) {
+      original(text);
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      remember(trimmed);
+      if (trimmed === saved) return;
+      try {
+        mkdirSync(dirname(path), { recursive: true });
+        // one append preserves other processes' entries; the leading newline isolates a torn tail.
+        appendFileSync(path, `\n${JSON.stringify(trimmed)}`, { mode: 0o600 });
+        saved = trimmed;
+      } catch (error) {
+        if (!reported) {
+          reported = true;
+          onError(error);
+        }
       }
-    }
-  };
-  const handleInput: typeof handle = function (this: CustomEditor, data) {
-    if (!seeded.has(this)) {
-      seeded.add(this);
-      for (const text of history) add.call(this, text);
-    }
-    handle.call(this, data);
-  };
-  prototype.addToHistory = addToHistory;
-  prototype.handleInput = handleInput;
-
-  return () => {
-    if (prototype.addToHistory === addToHistory) {
-      if (addDescriptor) Object.defineProperty(prototype, "addToHistory", addDescriptor);
-      else Reflect.deleteProperty(prototype, "addToHistory");
-    }
-    if (prototype.handleInput === handleInput) prototype.handleInput = handle;
-  };
+    },
+    handleInput(editor, data, original) {
+      if (!seeded.has(editor)) {
+        seeded.add(editor);
+        for (const text of history) original.addToHistory(text);
+      }
+      original.handleInput(data);
+    },
+  });
 }

@@ -1,7 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Container, Text, replaceControlCharacters, stripTerminalSequences, type Component } from "@earendil-works/pi-tui";
+import { Container, Text, type Component } from "@earendil-works/pi-tui";
 import { contributeToolLabels, type ToolLabel, type ToolLabelProvider } from "../tool-labels.ts";
 import { summarizeShellEdit } from "./shell-edits.ts";
+import { singleLine } from "../tui/text.ts";
 
 class ShellCall extends Container {
   native?: Component;
@@ -22,8 +23,7 @@ export function registerShellEditCounts(pi: ExtensionAPI, enabled: () => boolean
         summary.added === undefined ? "" : `+${summary.added}`,
         summary.removed === undefined ? "" : `-${summary.removed}`,
       ].filter(Boolean).join(" ");
-      const path = replaceControlCharacters(stripTerminalSequences(summary.path ?? ""))
-        .replace(/[\u202a-\u202e\u2066-\u2069]/g, "").replace(/\s+/g, " ").trim();
+      const path = singleLine(summary.path ?? "");
       label = { name: "edit", detail: [path, counts ? `≈ ${counts}` : "", `· via ${name}`].filter(Boolean).join(" ") };
     }
     cache.set(args, { command, label });

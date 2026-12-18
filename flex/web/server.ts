@@ -5,9 +5,20 @@ import { assembleHtmlPage, htmlHeaders, idleShutdown, json, listenLoopback, read
 
 const PAGE = fileURLToPath(new URL("./page.html", import.meta.url));
 const STYLES = [fileURLToPath(new URL("./styles.css", import.meta.url))];
-const SCRIPTS = ["format.js", "state.js", "charts.js", "models.js", "sessions.js", "presence.js", "card.js", "app.js"].map((name) =>
-	fileURLToPath(new URL(`./client/${name}`, import.meta.url)),
-);
+const script = (name: string, dependsOn: string[] = []) => ({
+	path: fileURLToPath(new URL(`./client/${name}`, import.meta.url)),
+	dependsOn,
+});
+const SCRIPTS = [
+	script("format.js"),
+	script("state.js", ["format.js"]),
+	script("charts.js", ["format.js", "state.js"]),
+	script("models.js", ["format.js", "state.js", "charts.js"]),
+	script("sessions.js", ["format.js", "state.js"]),
+	script("presence.js", ["format.js", "state.js"]),
+	script("card.js", ["format.js", "state.js"]),
+	script("app.js", ["format.js", "state.js", "charts.js", "models.js", "sessions.js", "presence.js", "card.js"]),
+];
 
 export type PanelDeps = {
 	state: () => Promise<unknown>;

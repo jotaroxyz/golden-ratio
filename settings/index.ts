@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
+import type { Subsystem } from "../subsystems.ts";
 
 export default function settings(pi: ExtensionAPI): void {
   const entries = () => {
@@ -53,3 +54,5 @@ export default function settings(pi: ExtensionAPI): void {
   pi.registerCommand("golden-ratio", { description: "golden-ratio settings", handler, getArgumentCompletions });
   pi.registerCommand("gr", { description: "golden-ratio settings", handler, getArgumentCompletions });
 }
+
+export const subsystem: Subsystem = { id: "settings", dependencies: [], init: settings };

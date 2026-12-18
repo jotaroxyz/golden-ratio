@@ -1,22 +1,7 @@
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { getPackageDir, type BuildSystemPromptOptions, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { BuildSystemPromptOptions, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getSystemMessageText } from "@earendil-works/pi-ai";
+import { nativePromptSections } from "../host.ts";
 import type { PromptSnapshot, PromptSource } from "./model.ts";
-
-type Builder = { buildSystemPromptSections(options: BuildSystemPromptOptions): Record<string, string> };
-let builder: Promise<Builder> | undefined;
-
-async function nativeSections(options: BuildSystemPromptOptions): Promise<Record<string, string>> {
-  // pi does not export its section renderer through the extension API.
-  builder ??= import(pathToFileURL(join(getPackageDir(), "dist/core/system-prompt.js")).href).then((module: unknown) => {
-    if (module === null || typeof module !== "object" || !("buildSystemPromptSections" in module) || typeof module.buildSystemPromptSections !== "function") {
-      throw new Error("this Pi version does not expose its native prompt section renderer");
-    }
-    return module as Builder;
-  });
-  return (await builder).buildSystemPromptSections(options);
-}
 
 const NAMES: Record<string, string> = {
   preamble: "Identity", tools: "Tools", rules: "Rules", docs: "Pi documentation", addendum: "Additional instructions",
@@ -29,7 +14,7 @@ export async function capturePrompt(
   ctx: Pick<ExtensionContext, "model">,
   rendered?: Record<string, string>,
 ): Promise<PromptSnapshot> {
-  const sections = rendered ?? (options.forceSystemPrompt === undefined ? await nativeSections(options) : { upstream: options.forceSystemPrompt });
+  const sections = rendered ?? (options.forceSystemPrompt === undefined ? await nativePromptSections(options) : { upstream: options.forceSystemPrompt });
   const files = (options.contextFiles ?? []).map((file) => ({ ...file }));
   const skills = (options.skills ?? []).map(({ name, description, filePath }) => ({ name, description, filePath }));
   const sources: PromptSource[] = Object.entries(sections).map(([id, text]) => ({

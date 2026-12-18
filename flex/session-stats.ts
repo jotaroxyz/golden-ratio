@@ -1,6 +1,6 @@
 import { dateKey } from "../format.ts";
 import { isRecord, isRecordOf } from "../util.ts";
-import { addCount, addTotals, emptyTotals, isUsageCount, isUsageTotals, type UsageCount, type UsageTotals } from "./totals.ts";
+import { addCount, addTotals, emptyTotals, isUsageCount, isUsageTotals, type UsageCount, type UsageTotals } from "../session.ts";
 import type { ModelUsage } from "./usage-parser.ts";
 
 export type SessionToolUsage = { calls: number; errors: number; durationMs: number };

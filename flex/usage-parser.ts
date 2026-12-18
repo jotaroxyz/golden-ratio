@@ -1,6 +1,11 @@
 import { readFile } from "node:fs/promises";
-import { mapConcurrent, projectKey, projectLabel, READ_CONCURRENCY, sessionBufferHeader, type SessionFile, type SessionRevision } from "./sessions.ts";
-import { addCount, addUsage, emptyCount, emptyTotals, entryUsage, isUsageCount, isUsageTotals, usageCost, usageTotal, type UsageCount, type UsageTotals } from "./totals.ts";
+import { mapConcurrent, projectKey, projectLabel, READ_CONCURRENCY, type SessionFile, type SessionRevision } from "./sessions.ts";
+import {
+	ASSISTANT_ROLE, TOOL_RESULT_ROLE, USER_ROLE, addCount, addUsage, emptyCount, emptyTotals,
+	entryKind, entryTimestamp, entryUsage, isSummaryEntry, isUsageCount, isUsageTotals,
+	messageOf, sessionBufferHeader, timestampValue, usageCost, usageTotal,
+	type UsageCount, type UsageTotals,
+} from "../session.ts";
 import { dateKey } from "../format.ts";
 import { isRecord, isRecordOf } from "../util.ts";
 import { isSessionSummary, type SessionSummary, type SessionToolUsage } from "./session-stats.ts";
@@ -67,6 +72,7 @@ const INTEREST_NEEDLES = [
 ];
 const tokenCount = (value: unknown): number =>
 	typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+const isArray = (value: unknown): value is readonly unknown[] => Array.isArray(value);
 
 const parseJson = (line: string): unknown => {
 	try {
@@ -108,7 +114,7 @@ export function parseSessionBuffer(buf: Buffer): ParsedSession {
 		if (time > endedAt) endedAt = time;
 		return true;
 	};
-	const headerTime = header?.timestamp ? Date.parse(header.timestamp) : Number.NaN;
+	const headerTime = timestampValue(header?.timestamp);
 	noteTime(headerTime);
 
 	const lineStarts = new Set<number>();
@@ -129,30 +135,34 @@ export function parseSessionBuffer(buf: Buffer): ParsedSession {
 		const lineEnd = buf.indexOf(0x0a, lineStart);
 		const end = lineEnd < 0 ? buf.length : lineEnd;
 		const entry = parseJson(buf.subarray(lineStart, end).toString("utf8"));
-		if (!isRecord(entry) || entry.type === "session") continue;
-		if (!noteTime(Date.parse(String(entry.timestamp)))) continue;
-		if (entry.type === "compaction" || entry.type === "branch_summary") compactions++;
+		if (!isRecord(entry) || entryKind(entry) === "session") continue;
+		const time = entryTimestamp(entry);
+		if (!noteTime(time)) continue;
+		if (isSummaryEntry(entry)) compactions++;
 
-		if (entry.type === "message" && isRecord(entry.message)) {
-			const message = entry.message;
-			if (message.role === "user") {
+		const message = messageOf(entry);
+		if (message) {
+			if (message.role === USER_ROLE) {
 				userMessages++;
 				currentRun = 0;
-			} else if (message.role === "assistant") {
+			} else if (message.role === ASSISTANT_ROLE) {
 				currentRun++;
 				if (currentRun > longestRun) longestRun = currentRun;
 				const duration = Number(message.durationMs);
 				if (Number.isFinite(duration) && duration >= 0) assistantMs += duration;
-				if (typeof message.stopReason === "string" && message.stopReason) {
-					stops[message.stopReason] = (stops[message.stopReason] ?? 0) + 1;
+				const stopReason = message.stopReason;
+				if (typeof stopReason === "string" && stopReason) {
+					stops[stopReason] = (stops[stopReason] ?? 0) + 1;
 				}
-				if (isRecord(message.usage)) {
-					const context = tokenCount(message.usage.input) + tokenCount(message.usage.cacheRead) + tokenCount(message.usage.cacheWrite);
+				const usageValue = message.usage;
+				if (isRecord(usageValue)) {
+					const context = tokenCount(usageValue.input) + tokenCount(usageValue.cacheRead) + tokenCount(usageValue.cacheWrite);
 					if (context > peakContext) peakContext = context;
 				}
-				if (typeof message.content === "string" && message.content.trim()) assistantOutput = true;
-				else if (Array.isArray(message.content)) {
-					for (const item of message.content) {
+				const content = message.content;
+				if (typeof content === "string" && content.trim()) assistantOutput = true;
+				else if (isArray(content)) {
+					for (const item of content) {
 						if (!isRecord(item)) continue;
 						if (item.type === "toolCall") {
 							const name = typeof item.name === "string" && item.name ? item.name : "unknown";
@@ -164,7 +174,7 @@ export function parseSessionBuffer(buf: Buffer): ParsedSession {
 						}
 					}
 				}
-			} else if (message.role === "toolResult") {
+			} else if (message.role === TOOL_RESULT_ROLE) {
 				const name = typeof message.toolName === "string" && message.toolName ? message.toolName : "unknown";
 				const tool = (tools[name] ??= { calls: 0, errors: 0, durationMs: 0 });
 				if (message.isError === true) tool.errors++;
@@ -175,7 +185,6 @@ export function parseSessionBuffer(buf: Buffer): ParsedSession {
 
 		const found = entryUsage(entry);
 		if (!found) continue;
-		const time = Date.parse(String(entry.timestamp));
 		const date = new Date(time);
 		const key = dateKey(date);
 		addUsage((days[key] ??= emptyTotals()), found.usage, found.turn);

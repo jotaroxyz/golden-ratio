@@ -6,17 +6,18 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
-import { readConfig, updateConfig } from "../config.ts";
-import { applyPromptInputs, contributePromptInputs, type PromptInputs } from "../prompt.ts";
+import { defineConfigSection, readSection, updateSection, type ConfigSection } from "../config.ts";
+import type { Subsystem } from "../subsystems.ts";
+import { usePromptPipeline, type PersonaPromptInput } from "../prompt.ts";
 import { contributeSettings } from "../settings.ts";
-import { isRecord, sameTools } from "../util.ts";
+import { isRecord } from "../util.ts";
+import { PERSONA_STATE, isPersonaState, lastCustomEntryData, type PersonaState } from "../session.ts";
 import { childPersonas, loadPersonas, mainPersonas, type Persona } from "./personas.ts";
-import { blockedToolReason, PERSONA_SECTION, personaPromptSection, personaToolSelection, SUBAGENTS_SECTION } from "./policy.ts";
+import { blockedToolReason } from "./policy.ts";
 import { Subagents, type ChildResult } from "./subagents.ts";
 import { pickPersona } from "./picker.ts";
 import { showSubagents } from "./window.ts";
 
-const PERSONA_STATE = "golden-ratio:persona";
 const TaskSchema = Type.Object({
   id: Type.String({ description: "new or existing subagent id" }),
   persona: Type.Optional(Type.String({ description: "required for new ids" })),
@@ -24,15 +25,31 @@ const TaskSchema = Type.Object({
 });
 const Parameters = Type.Object({ tasks: Type.Array(TaskSchema, { minItems: 1 }) });
 
-interface PersonaState { name?: string; previousTools?: string[]; }
+export interface AgentsConfig {
+  directory?: string;
+  persona?: string;
+}
+
+export const agentsConfigSchema: ConfigSection<AgentsConfig> = {
+  parse(value) {
+    const stored = value ?? {};
+    if (!isRecord(stored)) throw new Error("agents config must be an object");
+    if (stored.directory !== undefined && typeof stored.directory !== "string") throw new Error("agents.directory must be a string");
+    if (stored.persona !== undefined && typeof stored.persona !== "string") throw new Error("agents.persona must be a string");
+    return { directory: stored.directory, persona: stored.persona };
+  },
+  serialize: (value) => ({ directory: value.directory, persona: value.persona }),
+};
+defineConfigSection("agents", agentsConfigSchema);
 
 export default function agents(pi: ExtensionAPI): void {
   let context: ExtensionContext;
   let personas: Persona[] = [];
   let state: PersonaState = {};
   let unavailableNotified = "";
-  let config: { directory?: string; persona?: string } = {};
+  let config: AgentsConfig = {};
   const subagents = new Subagents(pi, () => context);
+  const pipeline = usePromptPipeline(pi);
 
   const directory = () => {
     const value = config.directory;
@@ -48,9 +65,7 @@ export default function agents(pi: ExtensionAPI): void {
     return persona ? { persona } : { unavailable: state.name };
   }
 
-  const setTools = (tools: readonly string[]) => {
-    if (!sameTools(pi.getActiveTools(), tools)) pi.setActiveTools([...tools]);
-  };
+  const setTools = (tools: readonly string[]) => pipeline.setActiveTools(tools);
 
   function applyState(next: PersonaState, ctx: ExtensionContext): void {
     const { name, previousTools } = next;
@@ -94,9 +109,8 @@ export default function agents(pi: ExtensionAPI): void {
   }
 
   function restore(ctx: ExtensionContext): void {
-    const entry = ctx.sessionManager.getBranch().findLast((item) => item.type === "custom" && item.customType === PERSONA_STATE);
-    const stored = entry?.type === "custom" ? entry.data as PersonaState : undefined;
-    applyState(stored ?? { name: config.persona }, ctx);
+    const stored = lastCustomEntryData(ctx.sessionManager.getBranch(), PERSONA_STATE);
+    applyState((isPersonaState(stored) ? stored : undefined) ?? { name: config.persona }, ctx);
   }
 
   function currentPersona(): Persona | undefined {
@@ -142,7 +156,7 @@ export default function agents(pi: ExtensionAPI): void {
         const choice = await pickPersona(ctx, mainPersonas(personas), config.persona, "default persona");
         if (choice === undefined) return;
         config.persona = choice || undefined;
-        await updateConfig("agents", { persona: config.persona });
+        await updateSection("agents", { persona: config.persona });
       },
     },
     {
@@ -151,7 +165,7 @@ export default function agents(pi: ExtensionAPI): void {
         const value = await ctx.ui.input("agent-files directory", directory());
         if (value === undefined) return;
         config.directory = value.trim() || undefined;
-        await updateConfig("agents", { directory: config.directory });
+        await updateSection("agents", { directory: config.directory });
         await discover(ctx);
       },
     },
@@ -208,36 +222,15 @@ export default function agents(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     context = ctx;
     try {
-      const section = (await readConfig()).agents ?? {};
-      if (!isRecord(section)) throw new Error("agents config must be an object");
-      const stored = section;
-      if (stored.directory !== undefined && typeof stored.directory !== "string") throw new Error("agents.directory must be a string");
-      if (stored.persona !== undefined && typeof stored.persona !== "string") throw new Error("agents.persona must be a string");
-      config = { directory: stored.directory, persona: stored.persona };
+      config = await readSection("agents");
       await discover(ctx);
       restore(ctx);
       subagents.restore();
     } catch (error) { ctx.ui.notify(String(error), "error"); }
   });
 
-  function applyPersonaPrompt(options: PromptInputs): void {
-    const selected = currentPersona();
-    if (selected) {
-      options.sections[PERSONA_SECTION] = personaPromptSection(selected);
-      const tools = personaToolSelection(selected);
-      if (tools) options.selectedTools = tools;
-    } else delete options.sections[PERSONA_SECTION];
-    const available = childPersonas(personas);
-    if (available.length && (!selected?.tools || selected.tools.includes("delegate"))) {
-      options.sections[SUBAGENTS_SECTION] = available.map((persona) => `${persona.name}${persona.description ? `: ${persona.description}` : ""}`).join("\n");
-    } else delete options.sections[SUBAGENTS_SECTION];
-  }
-
-  contributePromptInputs(pi, applyPersonaPrompt);
-  pi.on("before_agent_start", (event, ctx) => {
-    context = ctx;
-    applyPromptInputs(pi, event.systemPromptOptions);
-  });
+  pipeline.setPersona((): PersonaPromptInput => ({ persona: currentPersona(), available: childPersonas(personas) }));
+  pi.on("before_agent_start", (_event, ctx) => { context = ctx; });
 
   pi.on("tool_call", (event) => {
     const { persona, unavailable } = resolved();
@@ -255,3 +248,5 @@ export default function agents(pi: ExtensionAPI): void {
   });
   pi.on("session_shutdown", async () => { await subagents.close(); });
 }
+
+export const subsystem: Subsystem = { id: "agents", dependencies: [], init: agents };

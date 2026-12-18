@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { createRegistry } from "./registry.ts";
 
 export const SETTINGS = "golden-ratio:settings";
 
@@ -10,8 +11,8 @@ export interface SettingsItem {
   open(ctx: ExtensionCommandContext): Promise<void>;
 }
 
+const settingsRegistry = createRegistry<SettingsItem>(SETTINGS);
+
 export function contributeSettings(pi: ExtensionAPI, items: SettingsItem[] | (() => SettingsItem[])): void {
-  pi.events.on(SETTINGS, (entries) => {
-    (entries as SettingsItem[]).push(...(typeof items === "function" ? items() : items));
-  });
+  settingsRegistry.contribute(pi, items);
 }

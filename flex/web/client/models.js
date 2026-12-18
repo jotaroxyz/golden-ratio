@@ -93,7 +93,7 @@ export const renderModels = (animate = false) => {
 	$("models-more").textContent = "";
 };
 
-const renderSource = () => {
+export const renderSource = () => {
 	const source = state?.meta?.source || "latest";
 	for (const radio of sourceRadios) radio.checked = source === radio.value;
 	const count = state?.meta?.processes ?? 1;
@@ -102,7 +102,7 @@ const renderSource = () => {
 	$("reconnect").style.visibility = reconnectable ? "" : "hidden";
 };
 
-const renderSession = () => {
+export const renderSession = () => {
 	const meta = state?.meta;
 	if (!meta) return;
 	const ctx = meta.contextPercent;

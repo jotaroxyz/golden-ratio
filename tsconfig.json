@@ -11,7 +11,14 @@
     "allowJs": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
-  "include": ["**/*.ts", "system-prompt/client.js"]
+  "include": [
+    "**/*.ts",
+    "flex/web/client/**/*.js",
+    "system-prompt/client.js",
+    "system-prompt/engine.js"
+  ]
 }

@@ -22,6 +22,12 @@ Run `/reload` afterward.
 
 On Windows, run `install.bat` from this repository. It registers this checkout as a local pi package, then removes the GitHub registration after the local install succeeds. If registration fails, the existing installation is left in place. User settings stay untouched.
 
+## subsystems
+
+Each subsystem entry module exports a `subsystem` descriptor (`id`, `dependencies`, `init`) alongside its default `init(pi)` function. `subsystems.ts` resolves the manifest in declaration order, initializing declared dependencies first and failing clearly on duplicate ids, unknown dependencies, or cycles. Only order-dependent subsystems should declare dependencies.
+
+To add a subsystem, export its descriptor from its entry module and add it to `SUBSYSTEMS` in `subsystems.ts`. `npm run check` discovers `*.test.ts` files under the repository automatically.
+
 ## commands
 
 | command | action |
@@ -69,6 +75,8 @@ system prompt:
 Personas are markdown files in the agent-files directory with frontmatter (`description`, `mode`, `tools`). `mode: agent` is selectable with `/persona`, `mode: subagent` is available to the model-only `delegate` tool, `all` reaches both.
 
 A selected persona replaces the active tool set and its prompt joins the system prompt. `delegate` runs child agents in parallel, keyed by id; reuse an id to resume it. `/subagents` shows the same agents with keys to resume and interrupt.
+
+Child sessions inherit host extensions except golden-ratio's own entry modules. `subagentComposition` in `agents/policy.ts` is the single child composition rule: it filters synthetic wake messages, applies the child persona and delegation block through the shared prompt pipeline, and declares the tools excluded from children.
 
 ## themes
 

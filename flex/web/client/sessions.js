@@ -1,7 +1,12 @@
 // @ts-check
 /// <reference path="./client.d.ts" />
-/** @import { SessionScopeStats, PanelSessionRow, SessionToolRow, SessionRecord, SessionProjectRow, SessionModelRow } from '../../session-stats.ts' */
+/** @typedef {import('../../session-stats.ts').SessionScopeStats} SessionScopeStats */
+/** @typedef {import('../../session-stats.ts').PanelSessionRow} PanelSessionRow */
+/** @typedef {import('../../session-stats.ts').SessionScopeId} SessionScopeId */
+/** @typedef {import('../../session-stats.ts').SessionProjectRow} SessionProjectRow */
+/** @typedef {import('../../session-stats.ts').SessionModelRow} SessionModelRow */
 
+/** @type {readonly (readonly [SessionScopeId, string, string])[]} */
 const SESSION_TIME_META = [
 	["today", "today", "sessions active today"],
 	["week", "7 days", "sessions active in the last 7 days"],
@@ -9,6 +14,7 @@ const SESSION_TIME_META = [
 	["allTime", "all time", "all recorded sessions"],
 ];
 
+/** @type {readonly (readonly [SessionScopeId, string, string])[]} */
 const SESSION_COUNT_META = [
 	["last7", "last 7 sessions", "last 7 sessions"],
 	["last30", "last 30 sessions", "last 30 sessions"],
@@ -17,7 +23,7 @@ const SESSION_COUNT_META = [
 
 /** @type {Map<string, { label: string; note: string }>} */
 const SESSION_SCOPE_META = new Map(
-	[...SESSION_TIME_META, ...SESSION_COUNT_META].map(([key, label, note]) => [key, { label, note }]),
+	[...SESSION_TIME_META, ...SESSION_COUNT_META].map(([key, label, note]) => /** @type {[string, { label: string; note: string }]} */ ([key, { label, note }])),
 );
 
 /** @param {unknown} value */
@@ -43,7 +49,7 @@ const averageText = (total, count, format) => (count > 0 ? format(total / count)
 
 /**
  * @param {HTMLElement} box
- * @param {readonly (readonly [string, string, string])[]} metas
+ * @param {readonly (readonly [SessionScopeId, string, string])[]} metas
  */
 const ensureScopeCards = (box, metas) => {
 	const existing = box.querySelectorAll(":scope > .period");
@@ -75,7 +81,7 @@ const ensureScopeCards = (box, metas) => {
 };
 
 const updateScopeCards = () => {
-	/** @param {HTMLElement} box @param {readonly (readonly [string, string, string])[]} metas */
+	/** @param {HTMLElement} box @param {readonly (readonly [SessionScopeId, string, string])[]} metas */
 	const paint = (box, metas) => {
 		for (const [key] of metas) {
 			const btn = box.querySelector(`.period[data-scope="${key}"]`);
@@ -130,6 +136,10 @@ const renderSessionScope = () => {
 	const prompts = num(scope?.userMessages);
 	const autonomy = prompts > 0 ? `${(num(totals?.messages) / prompts).toFixed(1)}×` : "—";
 	const peaks = scope?.records;
+	const heaviest = peaks?.heaviest;
+	const longest = peaks?.longest;
+	const tooliest = peaks?.tooliest;
+	/** @type {{ label: string; val: string; sub: string; tone?: string }[]} */
 	const items = [
 		{
 			label: "avg tokens",
@@ -174,18 +184,18 @@ const renderSessionScope = () => {
 		},
 		{
 			label: "heaviest session",
-			val: peaks?.heaviest ? compact(peaks.heaviest.total) : "—",
-			sub: peaks?.heaviest ? `${peaks.heaviest.label} · ${peaks.heaviest.date}` : "no sessions yet",
+			val: heaviest ? compact(heaviest.total) : "—",
+			sub: heaviest ? `${heaviest.label} · ${heaviest.date}` : "no sessions yet",
 		},
 		{
 			label: "longest session",
-			val: peaks?.longest ? fmtSpan(peaks.longest.durationMs) : "—",
-			sub: peaks?.longest ? `${peaks.longest.label} · ${peaks.longest.date}` : "no sessions yet",
+			val: longest ? fmtSpan(longest.durationMs) : "—",
+			sub: longest ? `${longest.label} · ${longest.date}` : "no sessions yet",
 		},
 		{
 			label: "most tools",
-			val: peaks?.tooliest ? full(peaks.tooliest.toolCalls) : "—",
-			sub: peaks?.tooliest ? `${peaks.tooliest.label} · ${peaks.tooliest.date}` : "no sessions yet",
+			val: tooliest ? full(tooliest.toolCalls) : "—",
+			sub: tooliest ? `${tooliest.label} · ${tooliest.date}` : "no sessions yet",
 		},
 		{
 			label: "peak context",
@@ -205,6 +215,7 @@ const renderSessionScope = () => {
 	renderSessionTime(scope);
 };
 
+/** @param {SessionScopeStats | null | undefined} scope */
 const renderSessionTime = (scope) => {
 	const box = $("session-time");
 	box.textContent = "";
@@ -224,6 +235,7 @@ const renderSessionTime = (scope) => {
 	const toolsMs = num(scope?.toolDurationMs);
 	const otherMs = Math.max(0, activeMs - modelMs - toolsMs);
 	const totalMs = Math.max(1, activeMs, modelMs + toolsMs);
+	/** @type {readonly (readonly [string, string, number])[]} */
 	const parts = [
 		["model", "model", modelMs],
 		["tools", "tools", toolsMs],
@@ -298,6 +310,7 @@ const renderSessionTools = () => {
 const renderSessionBreakdown = () => {
 	const scope = getSessionScope();
 	const isProjects = sessionBreakdownView === "projects";
+	/** @type {(SessionProjectRow | SessionModelRow)[]} */
 	const list = isProjects ? (scope?.projects || []) : (scope?.models || []);
 	const scopeLabel = (SESSION_SCOPE_META.get(activeSessionScope) || { label: activeSessionScope }).label;
 	const singular = isProjects ? "project" : "model";
@@ -306,6 +319,7 @@ const renderSessionBreakdown = () => {
 		? `${full(list.length)} ${list.length === 1 ? singular : sessionBreakdownView} · ${scopeLabel}`
 		: scopeLabel;
 
+	/** @type {readonly (readonly [string, string])[]} */
 	const columns = isProjects
 		? [
 			["project", ""],
@@ -436,9 +450,10 @@ const buildSessionDetail = (session, container) => {
 		legend.append(item);
 	}
 	ledger.append(mix, legend);
-	if (session.stops?.length) {
+	const sessionStops = session.stops;
+	if (sessionStops?.length) {
 		const stops = el("div", "detail-stops");
-		for (const stop of session.stops) {
+		for (const stop of sessionStops) {
 			const chip = el("span", "stop-chip", `${stop.reason} ${full(stop.count)}`);
 			if (stop.reason === "error" || stop.reason === "aborted") chip.dataset.tone = "warn";
 			stops.append(chip);
@@ -449,9 +464,10 @@ const buildSessionDetail = (session, container) => {
 
 	const toolsBlock = el("div", "detail-block full");
 	toolsBlock.append(el("span", "detail-label", `tools · ${full(session.toolCalls)} calls · ${full(session.toolErrors)} errors`));
-	if (session.tools?.length) {
+	const sessionTools = session.tools;
+	if (sessionTools?.length) {
 		const grid = el("div", "detail-tools");
-		for (const tool of session.tools) {
+		for (const tool of sessionTools) {
 			const row = el("div", "detail-row");
 			row.title = `${tool.tool}: ${full(tool.calls)} calls, ${full(tool.errors)} errors, ${fmtSpan(tool.durationMs)}`;
 			row.append(
@@ -470,9 +486,10 @@ const buildSessionDetail = (session, container) => {
 
 	const modelsBlock = el("div", "detail-block full");
 	modelsBlock.append(el("span", "detail-label", "models"));
-	if (session.models?.length) {
+	const sessionModels = session.models;
+	if (sessionModels?.length) {
 		const grid = el("div", "detail-models");
-		for (const model of session.models) {
+		for (const model of sessionModels) {
 			const row = el("div", "detail-row");
 			row.title = `${model.model}: ${full(model.messages)} turns, ${full(model.total)} tokens, ${cost(model.cost)}`;
 			row.append(
@@ -569,7 +586,7 @@ const renderSessionList = () => {
 	if (!foundExpanded && expandedSessionId) expandedSessionId = "";
 };
 
-const renderSessions = () => {
+export const renderSessions = () => {
 	const review = state?.sessions;
 	if (!review) return;
 	ensureScopeCards($("session-periods"), SESSION_TIME_META);

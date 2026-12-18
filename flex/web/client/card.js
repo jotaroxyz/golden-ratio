@@ -1,6 +1,12 @@
-const renderFlexCard = () => {
+// @ts-check
+/// <reference path="./client.d.ts" />
+/** @typedef {import("../../usage-aggregate.ts").DaySummary} DaySummary */
+/** @typedef {import("../../usage-aggregate.ts").DailyUsage} DailyUsage */
+
+export const renderFlexCard = () => {
 		const canvas = $("card-canvas");
 		const ctx = canvas.getContext("2d");
+		if (!ctx) return;
 		const W = 1200;
 		const H = 630;
 		const S = 2;
@@ -16,6 +22,7 @@ const renderFlexCard = () => {
 		const pad = 56;
 
 		const rootStyle = getComputedStyle(document.documentElement);
+		/** @param {string} name @param {string} fallback */
 		const cssVar = (name, fallback) => rootStyle.getPropertyValue(name).trim() || fallback;
 		const pal = {
 			bg: cssVar("--bg", "#0b0c0e"),
@@ -91,11 +98,14 @@ const renderFlexCard = () => {
 		ctx.fillStyle = "#8a8f98";
 		ctx.fillText(subParts.join("  ·  "), pad, 206);
 
-		const calDays = stats?.yearDays?.length ? stats.yearDays : (stats?.recentDays || []);
+		const yearDays = stats?.yearDays;
+		/** @type {(DaySummary | DailyUsage)[]} */
+		const calDays = yearDays?.length ? yearDays : (stats?.recentDays || []);
 		const hmY = 238;
 		if (calDays.length) {
 			const maxVal = Math.max(1, ...calDays.map((d) => num(d.total)));
 			const colors = ["#16191f", "rgba(214, 168, 78, 0.24)", "rgba(214, 168, 78, 0.46)", "rgba(214, 168, 78, 0.72)", pal.accent];
+			/** @param {number} v */
 			const levelOf = (v) => heatmapLevel(v, maxVal);
 			const { slots, weeks } = buildHeatmapSlots(calDays);
 			const gap = 4;
@@ -110,7 +120,7 @@ const renderFlexCard = () => {
 				const row = i % 7;
 				const x = startX + col * (sq + gap);
 				const y = hmY + row * (sq + gap);
-				ctx.fillStyle = colors[levelOf(num(entry.total))];
+				ctx.fillStyle = colors[levelOf(num(entry.total))] ?? pal.accent;
 				ctx.beginPath();
 				ctx.roundRect(x, y, sq, sq, 2);
 				ctx.fill();
@@ -169,6 +179,7 @@ const renderFlexCard = () => {
 		ctx.fillText("RECORDS", rx, footY + 30);
 
 		const topProj = (stats?.projects || [])[0];
+		/** @type {readonly (readonly [string, string, string])[]} */
 		const recPairs = [
 			["STREAK", `${streaks?.current ?? 0}d`, (streaks?.current ?? 0) > 0 ? "#d6a84e" : "#e8e6e3"],
 			["LONGEST", `${streaks?.longest ?? 0}d`, "#e8e6e3"],

@@ -1,8 +1,14 @@
-const loadState = async (keepForm = false) => {
+// @ts-check
+/// <reference path="./client.d.ts" />
+
+/** @param {unknown} error */
+const errorMessage = (error) => error instanceof Error ? error.message : String(error);
+
+export const loadState = async (keepForm = false) => {
 		state = await api("/api/state");
 		if (!keepForm) {
-			writeForm(state.config || {});
-			writeWidgetForm(state.widget || {});
+			writeForm(state?.config || {});
+			writeWidgetForm(state?.widget || {});
 			dirty = false;
 		}
 		const firstLoad = !initialLoaded;
@@ -18,9 +24,9 @@ const loadState = async (keepForm = false) => {
 		renderChips();
 		renderPreview("state");
 		syncAllInks(false);
-		$("cf-config").textContent = state.meta?.configPath || "";
-		$("cf-config").title = state.meta?.cachePath ? `cache: ${state.meta.cachePath}` : "";
-		$("cf-meta").textContent = `${full(state.stats?.sessions || 0)} sessions · scanned ${clock(state.stats?.updatedAt || Date.now())}`;
+		$("cf-config").textContent = state?.meta?.configPath || "";
+		$("cf-config").title = state?.meta?.cachePath ? `cache: ${state?.meta?.cachePath}` : "";
+		$("cf-meta").textContent = `${full(state?.stats?.sessions || 0)} sessions · scanned ${clock(state?.stats?.updatedAt || Date.now())}`;
 		if (!dirty) setBar("hidden", "");
 	};
 
@@ -44,7 +50,7 @@ const loadState = async (keepForm = false) => {
 			}
 		} catch (error) {
 			saving = false;
-			setBar("error", error.message);
+			setBar("error", errorMessage(error));
 		}
 	};
 
@@ -52,19 +58,21 @@ const loadState = async (keepForm = false) => {
 		field.addEventListener("input", () => { edit(); renderPreview("input"); });
 		field.addEventListener("change", () => { edit(); renderPreview("input"); });
 	}
-	for (const id of ["widget-enabled", "widget-port", "widget-key"]) {
+	const widgetFieldIds = /** @type {("widget-enabled" | "widget-port" | "widget-key")[]} */ (["widget-enabled", "widget-port", "widget-key"]);
+	for (const id of widgetFieldIds) {
 		$(id).addEventListener("input", () => edit());
 		$(id).addEventListener("change", () => edit());
 	}
-	$("widget-url").addEventListener("click", (event) => event.target.select());
+	$("widget-url").addEventListener("click", () => $("widget-url").select());
 	$("widget-regenerate").addEventListener("click", async () => {
 		try {
 			const result = await api("/api/widget", { action: "regenerate" });
 			if (result.ok === false) throw new Error(result.error || "could not rotate the key");
-			if (result.key) $("widget-key").value = result.key;
+			const key = result.key;
+			if (key) $("widget-key").value = key;
 			await loadState(dirty);
 		} catch (error) {
-			setBar("error", error.message);
+			setBar("error", errorMessage(error));
 		}
 	});
 	for (const radio of radios) {
@@ -88,7 +96,7 @@ const loadState = async (keepForm = false) => {
 	for (const radio of chartTypeRadios) {
 		radio.addEventListener("change", () => {
 			if (!radio.checked) return;
-			chartType = radio.value;
+			chartType = /** @type {"bars" | "cumulative" | "heatmap" | "rhythm"} */ (radio.value);
 			try { localStorage.setItem("flex.chartType", chartType); } catch {}
 			syncSegInk(radio.closest(".seg"), true);
 			renderChart(true);
@@ -97,7 +105,7 @@ const loadState = async (keepForm = false) => {
 	for (const radio of breakdownRadios) {
 		radio.addEventListener("change", () => {
 			if (!radio.checked) return;
-			breakdownView = radio.value;
+			breakdownView = /** @type {"models" | "projects"} */ (radio.value);
 			showAllModels = false;
 			syncSegInk(radio.closest(".seg"), true);
 			renderModels(true);
@@ -153,7 +161,7 @@ const loadState = async (keepForm = false) => {
 				if (result.ok === false) throw new Error(result.error || "could not switch source");
 				await loadState(dirty);
 			} catch (error) {
-				setBar("error", error.message);
+				setBar("error", errorMessage(error));
 			}
 		});
 	}
@@ -174,7 +182,7 @@ const loadState = async (keepForm = false) => {
 			await loadState(dirty);
 			if (!dirty) setBar("hidden", "");
 		} catch (error) {
-			setBar("error", error.message);
+			setBar("error", errorMessage(error));
 		}
 	});
 	$("reconnect").addEventListener("click", async () => {
@@ -182,7 +190,7 @@ const loadState = async (keepForm = false) => {
 			await api("/api/reconnect", {});
 			setTimeout(() => loadState(dirty).catch(() => {}), 1500);
 		} catch (error) {
-			setBar("error", error.message);
+			setBar("error", errorMessage(error));
 		}
 	});
 	document.addEventListener("keydown", (event) => {
@@ -195,7 +203,7 @@ const loadState = async (keepForm = false) => {
 			save();
 		}
 	});
-	const showElapsedEl = document.querySelector('[data-key="showElapsed"]');
+	const showElapsedEl = /** @type {HTMLInputElement | null} */ (document.querySelector('[data-key="showElapsed"]'));
 	setInterval(() => {
 		if (!document.hidden && !dirty && !saving) loadState().catch(() => {});
 	}, 30000);
@@ -206,4 +214,4 @@ const loadState = async (keepForm = false) => {
 		if (!document.hidden && !dirty) loadState().catch(() => {});
 	});
 
-	loadState().catch((error) => setBar("error", `could not load: ${error.message}`));
+	loadState().catch((error) => setBar("error", `could not load: ${errorMessage(error)}`));

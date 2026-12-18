@@ -1,34 +1,26 @@
 import { readFile } from "node:fs/promises";
 import {
-  AssistantMessageComponent, parseSessionEntries, SessionManager, ToolExecutionComponent, UserMessageComponent,
+  parseSessionEntries, SessionManager,
   type ExtensionContext, type SessionEntry, type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
-  Container, matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent,
+  Container, matchesKey, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { SidebarProject, SidebarSession } from "./projects.ts";
 import { formatDuration } from "../format.ts";
+import { firstSessionHeader, transcriptTotals } from "../session.ts";
+import { sectionLine } from "../tui/chrome.ts";
+import { terminalLine as clean } from "../tui/text.ts";
+import { branchMessages, TranscriptRenderer } from "../tui/transcript.ts";
 export { sidebarContext } from "./context.ts";
+export { sectionLine };
 import { projectLabel } from "../paths.ts";
 
 const PROJECT_CLICK_DELAY = 550;
-const clean = (text: string) => stripTerminalSequences(text).replace(/[\r\n\t\u0000-\u001f\u007f\u2028\u2029]/g, " ");
 export const directoryLabel = (cwd: string) => cwd.split(/[\\/]+/).filter(Boolean).slice(-2).join("/") || cwd;
 
-export function sectionLine(label: string, width: number): string {
-  const prefix = truncateToWidth(`${label} `, width, "");
-  return prefix + "─".repeat(Math.max(0, width - visibleWidth(prefix)));
-}
-
 export function sidebarCost(entries: readonly SessionEntry[]): number {
-  let cost = 0;
-  for (const entry of entries) {
-    const usage = entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary" ? entry.usage
-      : entry.type === "message" && (entry.message.role === "assistant" || entry.message.role === "toolResult") ? entry.message.usage : undefined;
-    const amount = usage?.cost.total;
-    if (typeof amount === "number" && Number.isFinite(amount) && amount >= 0) cost += amount;
-  }
-  return cost;
+  return transcriptTotals(entries).cost;
 }
 
 export interface SidebarData {
@@ -265,30 +257,13 @@ export class PiutifySidebar implements Component {
 
 export async function viewSidebarSession(ctx: ExtensionContext, file: string, viewed: () => void): Promise<void> {
   const entries = parseSessionEntries(await readFile(file, "utf8"));
-  const header = entries.find((entry) => entry.type === "session");
+  const header = firstSessionHeader(entries);
   if (!header) throw new Error("invalid session file");
   const manager = SessionManager.inMemory(header.cwd, undefined, entries);
   await ctx.ui.custom<void>((tui, theme, keys, done) => {
     const content = new Container();
-    const tools = new Map<string, ToolExecutionComponent>();
-    for (const entry of manager.getBranch()) {
-      if (entry.type !== "message") continue;
-      const message = entry.message;
-      if (message.role === "user") {
-        const text = typeof message.content === "string" ? message.content
-          : message.content.map((part) => part.type === "text" ? part.text : "[image]").join("\n");
-        content.addChild(new UserMessageComponent(text));
-      } else if (message.role === "assistant") {
-        content.addChild(new AssistantMessageComponent(message, true));
-        for (const part of message.content) {
-          if (part.type !== "toolCall") continue;
-          const tool = new ToolExecutionComponent(part.name, part.id, part.arguments, { showImages: false }, undefined, tui, manager.getCwd());
-          tool.setArgsComplete();
-          tools.set(part.id, tool);
-          content.addChild(tool);
-        }
-      } else if (message.role === "toolResult") tools.get(message.toolCallId)?.updateResult(message);
-    }
+    const transcript = new TranscriptRenderer({ tui, hideThinking: true });
+    transcript.render(content, branchMessages(manager.getBranch(), { summaries: false }), { cwd: manager.getCwd() });
     let scroll = Number.MAX_SAFE_INTEGER;
     let height = 1;
     let acknowledged = false;

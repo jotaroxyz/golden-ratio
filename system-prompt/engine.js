@@ -112,6 +112,8 @@ export function compose(profile, snapshot) {
   Object.assign(values, profile.variables);
   /** @type {Set<string>} */
   const unresolved = new Set();
+  // Intentionally stricter than the flex template helper: namespaced keys only, no fallback syntax,
+  // and unknown placeholders are preserved so warning diagnostics can point at them.
   /** @param {string} text */
   const expand = (text, collect = true) => !profile.interpolate ? text : text.replace(/\{\{\s*([\w.:-]+)\s*\}\}/g, (match, /** @type {string} */ key) => {
     if (Object.hasOwn(values, key)) return /** @type {string} */ (values[key]);

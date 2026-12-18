@@ -1,12 +1,1 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-
-export function borderText(theme: Theme, width: number, left = "", right = ""): string {
-  const rule = (length: number) => theme.fg("dim", "─".repeat(Math.max(0, length)));
-  if (width < 5 || (!left && !right)) return rule(width);
-  const available = width - 2;
-  const leftReserve = left ? Math.min(visibleWidth(left) + 2, Math.floor(available * 0.6)) + 1 : 0;
-  const suffix = right ? truncateToWidth(` ${right} `, Math.max(0, available - leftReserve), "…") : "";
-  const prefix = left ? truncateToWidth(` ${left} `, Math.max(0, available - visibleWidth(suffix) - (suffix ? 1 : 0)), "…") : "";
-  return rule(1) + prefix + rule(available - visibleWidth(prefix) - visibleWidth(suffix)) + suffix + rule(1);
-}
+export { borderText, frameRow, sectionLine } from "../tui/chrome.ts";

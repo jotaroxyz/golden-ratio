@@ -4,7 +4,7 @@ import {
   type SelectItem,
 } from "@earendil-works/pi-tui";
 import type { Persona } from "./personas.ts";
-import { borderText } from "./border.ts";
+import { borderText, frameRow } from "./border.ts";
 
 export async function pickPersona(
   ctx: ExtensionCommandContext, personas: Persona[], current?: string, title = "persona",
@@ -47,7 +47,7 @@ export async function pickPersona(
         const inner = width - 2;
         contentWidth = Math.max(1, inner - 4);
         const border = (text: string) => theme.fg("dim", text);
-        const row = (text: string) => border("│") + truncateToWidth(`  ${text}`, inner, "…", true) + border("│");
+        const row = (text: string) => frameRow(theme, [truncateToWidth(`  ${text}`, inner, "…", true)]);
         const lines = [border("╭") + borderText(theme, inner, theme.bold(theme.fg("text", title))) + border("╮")];
         lines.push(...list.render(contentWidth).map(row));
         const description = list.getSelectedItem()?.description;

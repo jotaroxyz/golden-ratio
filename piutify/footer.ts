@@ -1,10 +1,10 @@
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
-import type { TerminalCanvas } from "./canvas.ts";
+import type { SessionFacts } from "../session-facts.ts";
 import { contextLabel, sidebarContext } from "./context.ts";
-import type { SidebarProject } from "./projects.ts";
-import { directoryLabel, sidebarCost, type PiutifySidebar } from "./sidebar.ts";
-import type { SessionTracker } from "./tracker.ts";
+import { directoryLabel, sidebarCost } from "./sidebar.ts";
+import type { SidebarService } from "./sidebar-service.ts";
+import type { TerminalService } from "./terminal-service.ts";
 
 export function footerLine(left: string, right: string, width: number): string[] {
   width = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
@@ -46,23 +46,14 @@ export interface FooterDependencies {
   tui: TUI;
   theme: Theme;
   footerData: FooterData;
-  pi: ExtensionAPI;
-  tracker: SessionTracker;
-  currentModel: () => ExtensionContext["model"];
+  facts: SessionFacts;
   isCurrent: () => boolean;
-  sidebarVisible: () => boolean;
-  sidebar: () => PiutifySidebar | undefined;
-  projectRows: () => SidebarProject[];
-  projectSignature: () => string;
-  unfocusSidebar: () => void;
-  canvas: () => TerminalCanvas | undefined;
-  restoreTerminal: () => (() => void) | undefined;
-  onRefresh: (refresh: () => void) => void;
-  disposers: (() => void)[];
+  sidebar: SidebarService;
+  terminal: TerminalService;
 }
 
 export function createFooter(deps: FooterDependencies) {
-  const { ctx, tui, theme, footerData, pi, tracker } = deps;
+  const { ctx, tui, theme, footerData, facts, sidebar, terminal } = deps;
   const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
   let usageKey: string | undefined;
   let usageLabel = "";
@@ -71,51 +62,66 @@ export function createFooter(deps: FooterDependencies) {
   let sidebarSignature = "";
 
   const refresh = () => {
-    if (!deps.sidebarVisible()) return;
-    const model = deps.currentModel();
+    if (!sidebar.visible()) return;
+    const snapshot = facts.snapshot();
+    const model = snapshot.model;
     const key = `${ctx.sessionManager.getLeafId()}:${model?.provider}/${model?.id}`;
     if (key !== sidebarUsageKey) {
       sidebarUsageKey = key;
       sidebarUsage = sidebarContext(ctx, sidebarCost(ctx.sessionManager.getEntries()));
     }
     const data = {
-      cwd: ctx.cwd, elapsed: tracker.elapsedMs, working: tracker.working, turns: tracker.turnCount,
-      model: model?.name ?? model?.id ?? "no model", thinking: pi.getThinkingLevel(), context: sidebarUsage,
-      statuses: [...footerData.getExtensionStatuses().values()].filter(Boolean).join(" · "), projects: deps.projectRows(),
+      cwd: ctx.cwd,
+      elapsed: snapshot.elapsedMs,
+      working: snapshot.working,
+      turns: snapshot.turns,
+      model: model?.name ?? model?.id ?? "no model",
+      thinking: snapshot.thinking,
+      context: sidebarUsage,
+      statuses: [...footerData.getExtensionStatuses().values()].filter(Boolean).join(" · "),
+      projects: sidebar.rows,
     };
-    const signature = JSON.stringify([data.working, Math.floor(data.elapsed / 1000), data.turns, data.model, data.thinking, data.context, data.statuses, deps.projectSignature()]);
+    const signature = JSON.stringify([
+      data.working, Math.floor(data.elapsed / 1000), data.turns, data.model, data.thinking,
+      data.context, data.statuses, sidebar.signature,
+    ]);
     if (signature === sidebarSignature) return;
     sidebarSignature = signature;
-    deps.sidebar()?.update(data);
+    sidebar.update(data);
   };
-  deps.onRefresh(refresh);
 
   let shimmerFrame = 0;
   const shimmer = setInterval(() => {
     if (!deps.isCurrent() || ctx.isIdle()) return;
-    if (deps.sidebarVisible()) { deps.sidebar()?.animate(); return; }
+    if (sidebar.visible()) { sidebar.animate(); return; }
     shimmerFrame++;
     tui.requestRender();
   }, 80);
   shimmer.unref();
-  let dispose = () => { clearInterval(shimmer); unsubscribe(); };
-  const stop = () => { dispose(); dispose = () => {}; };
-  deps.disposers.push(stop);
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    clearInterval(shimmer);
+    unsubscribe();
+  };
+
   return {
-    dispose: stop,
+    dispose,
+    refresh,
     invalidate() {
-      deps.canvas()?.apply(theme);
+      terminal.canvas?.apply(theme);
     },
     render(width: number): string[] {
       if (!deps.isCurrent()) return [];
       // pi reapplies its saved cursor setting after session_start during /reload.
-      const restoreTerminal = deps.restoreTerminal();
-      if (restoreTerminal && !tui.getShowHardwareCursor()) tui.setShowHardwareCursor(true);
-      if (deps.sidebarVisible()) { refresh(); return []; }
-      deps.unfocusSidebar();
+      if (terminal.restoreTerminal && !tui.getShowHardwareCursor()) tui.setShowHardwareCursor(true);
+      if (sidebar.visible()) { refresh(); return []; }
+      sidebar.unfocus();
       const statuses = [...footerData.getExtensionStatuses().values()].filter(Boolean).join(" · ");
-      const level = pi.getThinkingLevel();
-      const model = deps.currentModel();
+      const snapshot = facts.snapshot();
+      const level = snapshot.thinking;
+      const model = snapshot.model;
       const modelLabel = model?.name ?? model?.id ?? "no model";
       const key = `${ctx.sessionManager.getSessionId()}:${ctx.sessionManager.getLeafId()}:${model?.provider}/${model?.id}`;
       if (key !== usageKey) {

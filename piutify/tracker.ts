@@ -1,58 +1,52 @@
-import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { METRICS_ENTRY, sessionMetrics } from "./metrics.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getSessionFacts, type SessionFacts } from "../session-facts.ts";
+import { METRICS_ENTRY } from "../session.ts";
 
+/** Metrics persistence and read-only session timing adapter over the shared session facts. */
 export class SessionTracker {
-  private active = false;
-  private runStarted?: number;
-  private elapsed = 0;
-  private turns = 0;
-  private failed = false;
+  private readonly facts: SessionFacts;
+  private readonly offSettled: () => void;
+  private readonly offShutdown: () => void;
 
-  constructor(private readonly pi: ExtensionAPI, private readonly reportError: (error: unknown) => void) {}
+  constructor(
+    private readonly pi: ExtensionAPI,
+    private readonly reportError: (error: unknown) => void,
+    facts: SessionFacts = getSessionFacts(pi),
+  ) {
+    this.facts = facts;
+    this.offSettled = facts.on("agent_settled", (event) => {
+      if (event.checkpoint) this.persist();
+    });
+    this.offShutdown = facts.on("session_shutdown", (event) => {
+      if (event.finalized) this.persist();
+    });
+  }
 
-  get tracking(): boolean { return this.active; }
-  get working(): boolean { return this.runStarted !== undefined; }
+  get tracking(): boolean {
+    return this.facts.snapshot().tracking;
+  }
+
+  get working(): boolean {
+    return this.facts.snapshot().working;
+  }
+
   get elapsedMs(): number {
-    return this.elapsed + (this.runStarted === undefined ? 0 : Math.max(0, Date.now() - this.runStarted));
-  }
-  get turnCount(): number { return this.turns; }
-
-  start(entries: readonly SessionEntry[]): void {
-    this.active = true;
-    ({ elapsed: this.elapsed, turns: this.turns } = sessionMetrics(entries));
-    this.runStarted = undefined;
-    this.failed = false;
+    return this.facts.snapshot().elapsedMs;
   }
 
-  beginRun(): void {
-    if (this.runStarted === undefined) {
-      this.runStarted = Date.now();
-      this.failed = false;
-    }
+  get turnCount(): number {
+    return this.facts.snapshot().turns;
   }
 
-  incrementTurns(): void { this.turns++; }
-
-  noteAssistantStop(stopReason: string | undefined): void { this.failed = stopReason === "error"; }
-
-  noteCompactFailed(willRetry: boolean, aborted: boolean): void {
-    if (!willRetry && !aborted) this.failed = true;
+  dispose(): void {
+    this.offSettled();
+    this.offShutdown();
   }
 
-  outcome(aborted: boolean): "done" | "failed" {
-    return this.failed || aborted ? "failed" : "done";
-  }
-
-  finishRun(): void {
-    if (this.runStarted === undefined) return;
-    this.elapsed += Math.max(0, Date.now() - this.runStarted);
-    this.runStarted = undefined;
-    try { this.pi.appendEntry(METRICS_ENTRY, { elapsed: this.elapsed, turns: this.turns }); }
-    catch (error) { this.reportError(error); }
-  }
-
-  stop(): void {
-    this.finishRun();
-    this.active = false;
+  private persist(): void {
+    const snapshot = this.facts.snapshot();
+    try {
+      this.pi.appendEntry(METRICS_ENTRY, { elapsed: snapshot.elapsedMs, turns: snapshot.turns });
+    } catch (error) { this.reportError(error); }
   }
 }

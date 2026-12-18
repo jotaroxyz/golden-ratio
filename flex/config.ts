@@ -1,13 +1,11 @@
-import { createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { configPath, updateConfig } from "../config.ts";
+import { randomBytes } from "node:crypto";
+import { defineConfigSection, readSectionSnapshotSync, updateSection, type ConfigSection } from "../config.ts";
 import { isRecord } from "../util.ts";
 import type { SessionSource } from "./processes.ts";
 
 const bool = (value: unknown, fallback: boolean): boolean => typeof value === "boolean" ? value : fallback;
 const trimStr = (value: unknown, fallback: string): string => typeof value === "string" ? value.trim() : fallback;
 
-const SECTION = "flex";
 
 export type Button = { label: string; url: string };
 
@@ -137,19 +135,20 @@ export function sanitizeConfig(raw: unknown, defaults: FlexConfig = DEFAULT_CONF
 	};
 }
 
+export const flexConfigSchema: ConfigSection<FlexConfig> = {
+	parse: (value) => sanitizeConfig(value),
+	serialize: (value) => ({ ...sanitizeConfig(value) }),
+};
+defineConfigSection("flex", flexConfigSchema);
+
 /** Read the flex section and the stamp of the same document snapshot. */
 export function loadConfigSnapshot(): { config: FlexConfig; stamp: string } {
-	try {
-		const text = readFileSync(configPath(), "utf8");
-		const document: unknown = JSON.parse(text);
-		const section = isRecord(document) ? document[SECTION] : undefined;
-		return { config: sanitizeConfig(section), stamp: createHash("sha256").update(text).digest("hex") };
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { config: sanitizeConfig(undefined), stamp: "" };
-		throw error;
-	}
+	const { value, stamp } = readSectionSnapshotSync("flex");
+	return { config: value, stamp };
 }
 
-export const saveConfig = (config: FlexConfig): Promise<void> => updateConfig(SECTION, sanitizeConfig(config));
+export async function saveConfig(config: FlexConfig): Promise<void> {
+	await updateSection("flex", sanitizeConfig(config));
+}
 
 

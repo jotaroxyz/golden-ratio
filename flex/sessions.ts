@@ -1,21 +1,12 @@
 import { readdir, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { isRecord } from "../util.ts";
 import { projectKey, projectLabel } from "../paths.ts";
 export { projectKey, projectLabel };
+export { sessionBufferHeader, type SessionHeader } from "../session.ts";
 
 export const READ_CONCURRENCY = 16;
 export type SessionRevision = { size: number; mtimeMs: number };
 export type SessionFile = SessionRevision & { path: string };
-export type SessionHeader = {
-	type: "session";
-	id?: string;
-	version?: number;
-	cwd?: string;
-	timestamp?: string;
-	parentSession?: string;
-};
-
 export const sameSessionRevision = (a: SessionRevision, b: SessionRevision): boolean =>
 	a.size === b.size && a.mtimeMs === b.mtimeMs;
 
@@ -56,32 +47,4 @@ export async function listSessionFiles(dirs: readonly string[]): Promise<Session
 		pending = children.flat();
 	}
 	return files.sort((a, b) => a.path.localeCompare(b.path));
-}
-
-export function sessionBufferHeader(buf: Buffer): { header?: SessionHeader; entriesStart: number; forkedAt?: number } {
-	let start = 0;
-	while (start < buf.length) {
-		const newline = buf.indexOf(0x0a, start);
-		const end = newline < 0 ? buf.length : newline;
-		const line = buf.subarray(start, end).toString("utf8").replace(/^\uFEFF/, "").trim();
-		start = end + 1;
-		if (!line) continue;
-		try {
-			const value: unknown = JSON.parse(line);
-			if (!isRecord(value) || value.type !== "session") break;
-			const header: SessionHeader = {
-				type: "session",
-				id: typeof value.id === "string" ? value.id : undefined,
-				version: typeof value.version === "number" ? value.version : undefined,
-				cwd: typeof value.cwd === "string" ? value.cwd : undefined,
-				timestamp: typeof value.timestamp === "string" ? value.timestamp : undefined,
-				parentSession: typeof value.parentSession === "string" ? value.parentSession : undefined,
-			};
-			const time = header.parentSession ? Date.parse(header.timestamp ?? "") : Number.NaN;
-			return { header, entriesStart: Math.min(start, buf.length), ...(Number.isFinite(time) ? { forkedAt: time } : {}) };
-		} catch {
-			break;
-		}
-	}
-	return { entriesStart: 0 };
 }

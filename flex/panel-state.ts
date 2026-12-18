@@ -3,7 +3,7 @@ import type { PresenceState, ProcessInfo } from "./processes.ts";
 import { emptyTotals } from "./totals.ts";
 import type { FlexConfig } from "./config.ts";
 import type { ModelUsage } from "./usage-parser.ts";
-import type { ProjectUsage, UsageStats } from "./usage-aggregate.ts";
+import type { ByPeriod, ProjectUsage, UsageStats } from "./usage-aggregate.ts";
 import { emptySessionReview, type SessionReview } from "./session-stats.ts";
 import { buildVariables, VARIABLE_INFO, type VariableContext } from "./variables.ts";
 import { widgetLocalUrl } from "./widget.ts";
@@ -36,31 +36,23 @@ export type PanelWidgetState = FlexConfig["widget"] & {
 	url: string;
 };
 
+export type PanelStats = {
+	periods: Pick<UsageStats, "today" | "week" | "month" | "allTime">;
+	models: PanelModelRow[];
+	modelsByPeriod?: ByPeriod<PanelModelRow[]>;
+	modelCount: number;
+	projects: PanelProjectRow[];
+	projectsByPeriod?: ByPeriod<PanelProjectRow[]>;
+	projectCount: number;
+} & Omit<UsageStats, "today" | "week" | "month" | "allTime" | "models" | "modelsByPeriod" | "projects" | "projectsByPeriod" | "sessionReview">;
+
 export interface PanelState {
 	config: FlexConfig["presence"];
 	widget: PanelWidgetState;
 	usage: FlexConfig["usage"];
 	vars: Record<string, string>;
 	varInfo: typeof VARIABLE_INFO;
-	stats: {
-		periods: { today: UsageStats["today"]; week: UsageStats["week"]; month: UsageStats["month"]; allTime: UsageStats["allTime"] };
-		models: PanelModelRow[];
-		modelsByPeriod?: { today: PanelModelRow[]; week: PanelModelRow[]; month: PanelModelRow[]; allTime: PanelModelRow[] };
-		modelCount: number;
-		projects: PanelProjectRow[];
-		projectsByPeriod?: { today: PanelProjectRow[]; week: PanelProjectRow[]; month: PanelProjectRow[]; allTime: PanelProjectRow[] };
-		projectCount: number;
-		streaks: UsageStats["streaks"];
-		rhythm: UsageStats["rhythm"];
-		rhythmByPeriod: UsageStats["rhythmByPeriod"];
-		todayHours: UsageStats["todayHours"];
-		recentDays: UsageStats["recentDays"];
-		yearDays: UsageStats["yearDays"];
-		allDays: UsageStats["allDays"];
-		sessions: number;
-		sessionsByPeriod: UsageStats["sessionsByPeriod"];
-		updatedAt: number;
-	};
+	stats: PanelStats;
 	sessions: SessionReview;
 	presence: {
 		status: PresenceState;
@@ -133,8 +125,17 @@ export function buildPanelState(input: {
 			startedAt: selected?.startedAt ?? input.startOfSession,
 		},
 	);
-	const models = sortModels(stats.models);
-	const projects = sortProjects(stats.projects);
+	const {
+		today, week, month, allTime,
+		models: modelMap,
+		modelsByPeriod,
+		projects: projectMap,
+		projectsByPeriod,
+		sessionReview,
+		...metrics
+	} = stats;
+	const models = sortModels(modelMap);
+	const projects = sortProjects(projectMap);
 	return {
 		config: config.presence,
 		widget: {
@@ -148,39 +149,30 @@ export function buildPanelState(input: {
 		vars,
 		varInfo: VARIABLE_INFO,
 		stats: {
-			periods: { today: stats.today, week: stats.week, month: stats.month, allTime: stats.allTime },
+			periods: { today, week, month, allTime },
 			models,
-			modelsByPeriod: stats.modelsByPeriod
+			modelsByPeriod: modelsByPeriod
 				? {
-						today: sortModels(stats.modelsByPeriod.today),
-						week: sortModels(stats.modelsByPeriod.week),
-						month: sortModels(stats.modelsByPeriod.month),
+						today: sortModels(modelsByPeriod.today),
+						week: sortModels(modelsByPeriod.week),
+						month: sortModels(modelsByPeriod.month),
 						allTime: models,
 					}
 				: undefined,
-			modelCount: Object.keys(stats.models).length,
+			modelCount: Object.keys(modelMap).length,
 			projects,
-			projectsByPeriod: stats.projectsByPeriod
+			projectsByPeriod: projectsByPeriod
 				? {
-						today: sortProjects(stats.projectsByPeriod.today),
-						week: sortProjects(stats.projectsByPeriod.week),
-						month: sortProjects(stats.projectsByPeriod.month),
+						today: sortProjects(projectsByPeriod.today),
+						week: sortProjects(projectsByPeriod.week),
+						month: sortProjects(projectsByPeriod.month),
 						allTime: projects,
 					}
 				: undefined,
 			projectCount: projects.length,
-			streaks: stats.streaks,
-			rhythm: stats.rhythm,
-			rhythmByPeriod: stats.rhythmByPeriod,
-			todayHours: stats.todayHours,
-			recentDays: stats.recentDays,
-			yearDays: stats.yearDays,
-			allDays: stats.allDays,
-			sessions: stats.sessions,
-			sessionsByPeriod: stats.sessionsByPeriod,
-			updatedAt: stats.updatedAt,
+			...metrics,
 		},
-		sessions: stats.sessionReview ?? emptySessionReview(),
+		sessions: sessionReview ?? emptySessionReview(),
 		presence: {
 			status: local ? input.presenceState : selected?.presence ?? "off",
 			error: local ? input.presenceError : selected?.presenceError || undefined,

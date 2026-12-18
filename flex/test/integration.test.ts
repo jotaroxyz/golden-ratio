@@ -135,7 +135,7 @@ test("json sessions do not publish windows and can save flex config without time
 			await app.emit("session_start");
 			await required(app.commands.get("gr")).handler("flex off", app.ctx);
 			assert.deepEqual(listProcesses(), []);
-			await assert.rejects(readFile(join(root, "flex", "presence.pid")), { code: "ENOENT" });
+			await assert.rejects(readFile(join(root, "golden-ratio", "flex", "presence.pid")), { code: "ENOENT" });
 			const config = await readConfig();
 			assert.ok(isRecord(config.flex) && isRecord(config.flex.presence));
 			assert.equal(config.flex.presence.enabled, false);

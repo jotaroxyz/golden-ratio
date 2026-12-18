@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createRegistry } from "./registry.ts";
 
 export const TOOL_LABELS = "golden-ratio:tool-labels";
 
@@ -9,13 +10,14 @@ export interface ToolLabel {
 
 export type ToolLabelProvider = (name: string, args: unknown) => ToolLabel | undefined;
 
+const toolLabels = createRegistry<ToolLabelProvider>(TOOL_LABELS);
+
 export function contributeToolLabels(pi: ExtensionAPI, provider: ToolLabelProvider): void {
-  pi.events.on(TOOL_LABELS, (providers) => { (providers as ToolLabelProvider[]).push(provider); });
+  toolLabels.contribute(pi, [provider]);
 }
 
 export function collectToolLabels(pi: ExtensionAPI): ToolLabelProvider {
-  const providers: ToolLabelProvider[] = [];
-  pi.events.emit(TOOL_LABELS, providers);
+  const providers = toolLabels.collect(pi);
   return (name, args) => {
     for (const provider of providers) {
       const label = provider(name, args);

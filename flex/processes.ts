@@ -1,7 +1,8 @@
-import { readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { atomicWriteFileSync, isAlive } from "../fs.ts";
+import { isAlive } from "../fs.ts";
+import { processesDir } from "../paths.ts";
+import { readJsonFileSync, writeJsonFileSync } from "../storage.ts";
 import { isRecord } from "../util.ts";
 export { isAlive };
 
@@ -38,11 +39,11 @@ const isProcessInfo = (value: unknown): value is ProcessInfo =>
 	&& (value.streaming === undefined || typeof value.streaming === "boolean")
 	&& (value.presence === "off" || value.presence === "connecting" || value.presence === "connected" || value.presence === "error");
 
-const directory = () => join(getAgentDir(), "flex", "processes");
+const directory = processesDir;
 const snapshotPath = (pid: number) => join(directory(), `${pid}.json`);
 
 export function publish(info: ProcessInfo): void {
-	atomicWriteFileSync(snapshotPath(info.pid), JSON.stringify({ ...info, updatedAt: Date.now() }));
+	writeJsonFileSync(snapshotPath(info.pid), { ...info, updatedAt: Date.now() });
 }
 
 export function removeProcess(pid = process.pid): void {
@@ -55,15 +56,14 @@ export function listProcesses(now = Date.now(), self?: ProcessInfo): ProcessInfo
 	try { names = readdirSync(directory()); } catch { names = []; }
 	for (const name of names) {
 		if (!/^\d+\.json$/.test(name)) continue;
-		try {
-			const info: unknown = JSON.parse(readFileSync(join(directory(), name), "utf8"));
-			if (!isProcessInfo(info) || info.pid !== Number(name.slice(0, -5)) || !Number.isFinite(info.updatedAt)
-				|| now - info.updatedAt > 60_000 || !isAlive(info.pid)) {
-				unlinkSync(join(directory(), name));
-				continue;
-			}
-			processes.set(info.pid, info);
-		} catch {}
+		const file = join(directory(), name);
+		const info = readJsonFileSync(file, isProcessInfo);
+		if (!info || info.pid !== Number(name.slice(0, -5)) || !Number.isFinite(info.updatedAt)
+			|| now - info.updatedAt > 60_000 || !isAlive(info.pid)) {
+			try { unlinkSync(file); } catch {}
+			continue;
+		}
+		processes.set(info.pid, info);
 	}
 	if (self) processes.set(self.pid, self);
 	return [...processes.values()];

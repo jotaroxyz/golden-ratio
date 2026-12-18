@@ -8,7 +8,7 @@
   },
   "scripts": {
     "lint": "eslint \"**/*.ts\" --max-warnings 0",
-    "check": "tsc --noEmit && npm run lint && node --import tsx --test --experimental-test-isolation=none settings/*.test.ts agents/*.test.ts piutify/*.test.ts qol/*.test.ts flex/test/*.test.ts system-prompt/*.test.ts"
+    "check": "tsc --noEmit && npm run lint && node --import tsx --test --experimental-test-isolation=none ."
   },
   "pi": {
     "extensions": [

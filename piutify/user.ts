@@ -1,5 +1,6 @@
-import { UserMessageComponent, type SessionEntry, type Theme } from "@earendil-works/pi-coding-agent";
-import { Markdown, stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type DefaultTextStyle } from "@earendil-works/pi-tui";
+import type { SessionEntry, Theme, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { Markdown, stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { patchUserMessageRebuild, resetUserMarkdownStyle, userMessageId } from "../host.ts";
 
 class UserPrompt implements Component {
   private source?: readonly string[];
@@ -32,30 +33,23 @@ class UserPrompt implements Component {
 
 // pi exposes no user-message renderer; retain its Markdown transforms and terminal zones.
 export function installUserPrompts(getTheme: () => Theme, getBranch: () => readonly SessionEntry[]): () => void {
-  const prototype = UserMessageComponent.prototype as unknown as { rebuild(this: UserMessageComponent): void };
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- retained for .call() and identity-based restoration.
-  const original = prototype.rebuild;
   const iterations = new WeakMap<UserMessageComponent, number>();
-  const replacement: typeof original = function () {
-    original.call(this);
-    const markdown = this.children[0];
+  return patchUserMessageRebuild((component, original) => {
+    original();
+    const markdown = component.children[0];
     if (!(markdown instanceof Markdown)) return;
-    let iteration = iterations.get(this);
+    let iteration = iterations.get(component);
     if (iteration === undefined) {
-      const { messageId } = this as unknown as { messageId?: string };
+      const messageId = userMessageId(component);
       const prompts = getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user");
       const index = prompts.findIndex((entry) => entry.id === messageId);
       // live user components are constructed at message_start, before persistence at message_end.
       iteration = index < 0 ? prompts.length + 1 : index + 1;
-      iterations.set(this, iteration);
+      iterations.set(component, iteration);
     }
-    const native = markdown as unknown as { paddingX: number; paddingY: number; defaultTextStyle?: DefaultTextStyle };
-    native.paddingX = native.paddingY = 0;
-    if (native.defaultTextStyle) native.defaultTextStyle.bgColor = undefined;
+    resetUserMarkdownStyle(markdown);
     markdown.invalidate();
-    this.clear();
-    this.addChild(new UserPrompt(markdown, iteration, getTheme));
-  };
-  prototype.rebuild = replacement;
-  return () => { if (prototype.rebuild === replacement) prototype.rebuild = original; };
+    component.clear();
+    component.addChild(new UserPrompt(markdown, iteration, getTheme));
+  });
 }
