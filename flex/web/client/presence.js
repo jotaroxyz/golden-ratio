@@ -1,6 +1,7 @@
 // @ts-check
 /// <reference path="./client.d.ts" />
-/** @typedef {import("./client.d.ts").PresenceForm} PresenceForm */
+/** @type {Record<number, string>} */
+const ACTIVITY_VERB = { 0: "playing", 2: "listening to", 3: "watching", 5: "competing in" };
 
 export const renderPresence = () => {
 	const presence = state?.presence;
@@ -20,7 +21,7 @@ const flash = (node) => {
 
 /** @param {string} source */
 export const renderPreview = (source) => {
-	const presence = /** @type {PresenceForm} */ (/** @type {unknown} */ (readForm()));
+	const presence = readForm();
 	/** @param {unknown} template */
 	const field = (template) => {
 		const value = substitute(template);
@@ -31,7 +32,7 @@ export const renderPreview = (source) => {
 	$("preview-details").textContent = details || "\u00a0";
 	$("preview-state").textContent = stateLine || "\u00a0";
 	const activityType = Number(presence.activityType) || 0;
-	$("preview-verb").textContent = /** @type {Record<number, string>} */ ({ 0: "playing", 2: "listening to", 3: "watching", 5: "competing in" })[activityType] || "playing";
+	$("preview-verb").textContent = ACTIVITY_VERB[activityType] || "playing";
 	$("preview-time").textContent = presence.showElapsed ? elapsed() : "";
 
 	const assetsBox = $("preview-assets");
@@ -116,13 +117,12 @@ export const writeWidgetForm = (widget) => {
 export const renderWidget = () => {
 	const widget = state?.widget;
 	$("widget-url").value = widget?.url || "";
-	const status = $("widget-status");
-	if (!widget) status.textContent = "off";
-	else if (!widget.enabled) status.textContent = "off";
-	else if (widget.error) status.textContent = `error: ${widget.error}`;
-	else if (widget.running) {
-		const snapshotAt = widget.snapshotAt;
-		status.textContent = snapshotAt ? `running · snapshot ${clock(snapshotAt)}` : "running · snapshot pending";
-	}
-	else status.textContent = "starting";
+	const snapshotAt = widget?.snapshotAt;
+	$("widget-status").textContent = !widget || !widget.enabled
+		? "off"
+		: widget.error
+			? `error: ${widget.error}`
+			: widget.running
+				? (snapshotAt ? `running · snapshot ${clock(snapshotAt)}` : "running · snapshot pending")
+				: "starting";
 };

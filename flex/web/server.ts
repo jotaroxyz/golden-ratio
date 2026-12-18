@@ -30,6 +30,8 @@ export type PanelDeps = {
 
 export type Panel = { url: string; close: () => void; closed: () => boolean };
 
+type Route = (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
+
 export async function startPanel(deps: PanelDeps): Promise<Panel> {
 	const token = randomUUID();
 	const page = assembleHtmlPage({ html: PAGE, styles: STYLES, scripts: SCRIPTS });
@@ -44,39 +46,41 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 	};
 	const idle = idleShutdown(close);
 
-	const server = createServer(
-		withLoopbackAuth(token, idle.touch, async (req: IncomingMessage, res: ServerResponse, url: URL) => {
-			if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-				res.writeHead(200, htmlHeaders());
-				res.end(page());
-				return;
-			}
-			if (req.method === "GET" && url.pathname === "/api/state") {
-				json(res, 200, await deps.state());
-				return;
-			}
-			if (req.method === "POST" && url.pathname === "/api/config") {
-				json(res, 200, await deps.save(await readBody(req)));
-				return;
-			}
-			if (req.method === "POST" && url.pathname === "/api/source") {
-				json(res, 200, await deps.source(await readBody(req)));
-				return;
-			}
-			if (req.method === "POST" && url.pathname === "/api/widget") {
+	const pageRoute: Route = (_req, res) => {
+		res.writeHead(200, htmlHeaders());
+		res.end(page());
+	};
+	const routes: Record<string, Record<string, Route>> = {
+		GET: {
+			"/": pageRoute,
+			"/index.html": pageRoute,
+			"/api/state": async (_req, res) => { json(res, 200, await deps.state()); },
+		},
+		POST: {
+			"/api/config": async (req, res) => { json(res, 200, await deps.save(await readBody(req))); },
+			"/api/source": async (req, res) => { json(res, 200, await deps.source(await readBody(req))); },
+			"/api/widget": async (req, res) => {
 				if (!deps.widget) {
 					json(res, 501, { error: "not available" });
 					return;
 				}
 				json(res, 200, await deps.widget(await readBody(req)));
-				return;
-			}
-			if (req.method === "POST" && url.pathname === "/api/reconnect") {
+			},
+			"/api/reconnect": (_req, res) => {
 				deps.reconnect();
 				json(res, 200, { ok: true });
+			},
+		},
+	};
+
+	const server = createServer(
+		withLoopbackAuth(token, idle.touch, async (req: IncomingMessage, res: ServerResponse, url: URL) => {
+			const route = routes[req.method ?? ""]?.[url.pathname];
+			if (!route) {
+				json(res, 404, { error: "not found" });
 				return;
 			}
-			json(res, 404, { error: "not found" });
+			await route(req, res);
 		}),
 	);
 

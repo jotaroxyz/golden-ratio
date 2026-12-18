@@ -36,6 +36,8 @@ export function registerPiutifySettings(deps: PiutifyCommandDeps): void {
     await setConversation({ conversationWidth: parseConversationWidth(value) });
   };
 
+  const toggled = (args: string, current: boolean) => args === "on" || (args !== "off" && !current);
+
   contributeSettings(pi, () => {
     const config = configStore.get();
     return [
@@ -43,13 +45,13 @@ export function registerPiutifySettings(deps: PiutifyCommandDeps): void {
         id: "piutify.sidebar",
         label: config.sidebar ? `sidebar on${sidebar.tooNarrow() ? " · needs 100+ columns" : ""}` : "sidebar off",
         open: () => setSidebar(!config.sidebar),
-        run: (args) => setSidebar(args === "on" || (args !== "off" && !config.sidebar)),
+        run: (args) => setSidebar(toggled(args, config.sidebar)),
       },
       {
         id: "piutify.center",
         label: `center conversation ${config.centerConversation ? "on" : "off"}`,
         open: () => setConversation({ centerConversation: !config.centerConversation }),
-        run: (args) => setConversation({ centerConversation: args === "on" || (args !== "off" && !config.centerConversation) }),
+        run: (args) => setConversation({ centerConversation: toggled(args, config.centerConversation) }),
       },
       {
         id: "piutify.width",

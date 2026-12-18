@@ -31,8 +31,7 @@ export function installCompactDock(tui: TUI, sidebar?: { component: Component; e
   if (!mode) throw unsupported();
   const nativeRoot: unknown = layoutRoot(tui);
   const editor = mode === "fullscreen" ? dockEditorEntry(tui, nativeRoot) : undefined;
-  if (mode === "fullscreen" && !editor) throw unsupported();
-  if (editor && !layoutEntryCompressible(editor)) throw unsupported();
+  if (mode === "fullscreen" && (!editor || !layoutEntryCompressible(editor))) throw unsupported();
 
   const minSizes = new Map<StackEntry, () => void>();
   const compactEditor = (entry: StackEntry) => {

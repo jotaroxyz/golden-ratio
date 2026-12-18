@@ -1,6 +1,6 @@
 import { clockTime } from "../format.ts";
 import type { SessionFacts } from "../session-facts.ts";
-import { generateWidgetKey, sanitizeConfig } from "./config.ts";
+import { sanitizeConfig, withGeneratedWidgetKey } from "./config.ts";
 import type { FlexActivity } from "./activity-service.ts";
 import type { PresenceService } from "./presence-service.ts";
 import { selectProcess } from "./processes.ts";
@@ -47,7 +47,6 @@ export class WidgetService {
     this.stop();
     this.widgetError = "";
     this.reportedWidgetError = "";
-    this.widgetSnapshotAt = 0;
   }
 
   shutdown(): void {
@@ -73,8 +72,7 @@ export class WidgetService {
       return;
     }
     if (!config.widget.key) {
-      const next = sanitizeConfig({ ...config, widget: { ...config.widget, key: generateWidgetKey() } }, config);
-      await this.deps.activity.applyConfig(next);
+      await this.deps.activity.applyConfig(withGeneratedWidgetKey(config));
       return;
     }
     const processes = this.deps.presence.activeProcesses();

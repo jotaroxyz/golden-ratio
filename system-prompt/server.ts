@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 import { assembleHtmlPage, htmlHeaders, json, listenLoopback, readBody, withLoopbackAuth } from "../web.ts";
 import { ConfigError } from "./config.ts";
@@ -23,20 +23,27 @@ export async function startEditor(deps: {
   });
   const token = randomUUID();
   let closed = false;
+  type Route = (req: IncomingMessage, res: ServerResponse, url: URL) => void | Promise<void>;
+  const routes: Record<string, Route> = {
+    "GET /": (_req, res) => {
+      res.writeHead(200, htmlHeaders());
+      res.end(page());
+    },
+    "GET /api/state": async (_req, res) => {
+      json(res, 200, await deps.state());
+    },
+    "POST /api/config": async (req, res) => {
+      json(res, 200, await deps.save(await readBody(req, 4 * 1024 * 1024)));
+    },
+    "GET /api/history": async (_req, res, url) => {
+      json(res, 200, await deps.history(url.searchParams.get("id") ?? ""));
+    },
+  };
   const server = createServer(withLoopbackAuth(token, () => {}, async (req, res, url) => {
     try {
-      if (req.method === "GET" && url.pathname === "/") {
-        res.writeHead(200, htmlHeaders());
-        res.end(page());
-      } else if (req.method === "GET" && url.pathname === "/api/state") {
-        json(res, 200, await deps.state());
-      } else if (req.method === "POST" && url.pathname === "/api/config") {
-        json(res, 200, await deps.save(await readBody(req, 4 * 1024 * 1024)));
-      } else if (req.method === "GET" && url.pathname === "/api/history") {
-        json(res, 200, await deps.history(url.searchParams.get("id") ?? ""));
-      } else {
-        json(res, 404, { error: "not found" });
-      }
+      const route = routes[`${req.method} ${url.pathname}`];
+      if (route) await route(req, res, url);
+      else json(res, 404, { error: "not found" });
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
       json(res, error.status, { error: error.message });

@@ -116,14 +116,13 @@ export class Subagents {
         state.finishedAt = entryTimestamp(branch.at(-1)) || state.startedAt;
       }
       if (state.lastToolAt === undefined) {
-        const tool = branch.findLast((entry) => {
-          if (!isMessageEntry(entry)) return false;
+        for (let index = branch.length - 1; index >= 0; index--) {
+          const entry = branch[index];
+          if (!isMessageEntry(entry)) continue;
           const message = entry.message;
-          return message.role === ASSISTANT_ROLE && message.content.some((part) => part.type === "toolCall");
-        });
-        if (isMessageEntry(tool)) {
-          const message = tool.message;
-          if (message.role === ASSISTANT_ROLE) state.lastToolAt = message.timestamp;
+          if (message.role !== ASSISTANT_ROLE || !message.content.some((part) => part.type === "toolCall")) continue;
+          state.lastToolAt = message.timestamp;
+          break;
         }
       }
       this.children.set(state.id, { ...state, sessionFile: manager.getSessionFile()!, manager, revision: 0 });
@@ -240,6 +239,7 @@ export class Subagents {
       if (event.type === "tool_execution_start") {
         child.lastToolAt = Date.now();
         this.save(child);
+        return;
       }
       if (event.type === "message_start" || event.type === "message_update") {
         if (event.message.role === ASSISTANT_ROLE) child.streaming = event.message;

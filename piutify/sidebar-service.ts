@@ -4,8 +4,7 @@ import type { SessionFacts } from "../session-facts.ts";
 import type { PiutifyConfig } from "./config.ts";
 import { sidebarWidth } from "./dock.ts";
 import { EDITOR_CHILD } from "./native.ts";
-import type { SidebarProject } from "./projects.ts";
-import type { SidebarProjects } from "./projects.ts";
+import type { SidebarProject, SidebarProjects } from "./projects.ts";
 import { PiutifySidebar, type SidebarAction } from "./sidebar.ts";
 
 export interface SidebarServiceDeps {

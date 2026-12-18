@@ -17,6 +17,11 @@ export { sectionLine };
 import { projectLabel } from "../paths.ts";
 
 const PROJECT_CLICK_DELAY = 550;
+const SESSION_MARK = {
+  running: { icon: "●", color: "warning" },
+  done: { icon: "✓", color: "success" },
+  failed: { icon: "×", color: "error" },
+} as const;
 export const directoryLabel = (cwd: string) => cwd.split(/[\\/]+/).filter(Boolean).slice(-2).join("/") || cwd;
 
 export function sidebarCost(entries: readonly SessionEntry[]): number {
@@ -139,10 +144,10 @@ export class PiutifySidebar implements Component {
       const name = projectName(project.cwd);
       projects.push({ text: names.get(name) === 1 ? name : directoryLabel(clean(project.cwd)), action: { type: "project", project } });
       for (const session of project.sessions) {
-        const icon = session.state === "running" ? "●" : session.state === "done" ? "✓" : "×";
+        const mark = SESSION_MARK[session.state];
         projects.push({
           text: clean(session.name), action: { type: "session", session }, color: "muted",
-          prefix: { text: `  ${icon} `, color: session.state === "running" ? "warning" : session.state === "done" ? "success" : "error" },
+          prefix: { text: `  ${mark.icon} `, color: mark.color },
         });
       }
     }
@@ -198,16 +203,18 @@ export class PiutifySidebar implements Component {
     const layout = this.currentLayout(this.lastWidth);
     if (!layout) return;
     const action = layout.targets.find((target) => target.key === this.selectedKey)?.action;
+    const move = (delta: number) => {
+      const index = layout.targets.findIndex((target) => target.key === this.selectedKey);
+      this.selectedKey = layout.targets[Math.max(0, Math.min(layout.targets.length - 1, index + delta))]?.key;
+    };
     if (matchesKey(data, "shift+enter")) {
       if (action?.type === "project") this.act({ type: "terminal", cwd: action.project.cwd });
     } else if (matchesKey(data, "enter")) {
       if (action) this.act(action);
     } else if (matchesKey(data, "up") || matchesKey(data, "shift+tab")) {
-      const index = layout.targets.findIndex((target) => target.key === this.selectedKey);
-      this.selectedKey = layout.targets[Math.max(0, index - 1)]?.key;
+      move(-1);
     } else if (matchesKey(data, "down") || matchesKey(data, "tab")) {
-      const index = layout.targets.findIndex((target) => target.key === this.selectedKey);
-      this.selectedKey = layout.targets[Math.min(layout.targets.length - 1, index + 1)]?.key;
+      move(1);
     } else if (matchesKey(data, "pageUp")) {
       this.scroll = Math.max(0, this.scroll - layout.projectHeight);
     } else if (matchesKey(data, "pageDown")) {

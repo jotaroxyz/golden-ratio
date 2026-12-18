@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { mapConcurrent, projectKey, projectLabel, READ_CONCURRENCY, type SessionFile, type SessionRevision } from "./sessions.ts";
 import {
-	ASSISTANT_ROLE, TOOL_RESULT_ROLE, USER_ROLE, addCount, addUsage, emptyCount, emptyTotals,
+	ASSISTANT_ROLE, TOOL_RESULT_ROLE, USER_ROLE, addCount, addTotals, addUsage, emptyCount, emptyTotals,
 	entryKind, entryTimestamp, entryUsage, isSummaryEntry, isUsageCount, isUsageTotals,
 	messageOf, sessionBufferHeader, timestampValue, usageCost, usageTotal,
 	type UsageCount, type UsageTotals,
@@ -232,14 +232,7 @@ export const parseFilesLocal = (
 export const toFileRecord = (file: SessionFile, parsed: ParsedSession, cutoff30d: string): FileRecord => {
 	if (Object.keys(parsed.days).length === 0) return { size: file.size, mtimeMs: file.mtimeMs, empty: 1 };
 	const totals = emptyTotals();
-	for (const bucket of Object.values(parsed.days)) {
-		totals.input += bucket.input;
-		totals.output += bucket.output;
-		totals.cacheRead += bucket.cacheRead;
-		totals.cacheWrite += bucket.cacheWrite;
-		totals.reasoning += bucket.reasoning;
-		addCount(totals, bucket);
-	}
+	for (const bucket of Object.values(parsed.days)) addTotals(totals, bucket);
 	const startedAt = parsed.startedAt ?? file.mtimeMs;
 	const session: SessionSummary = {
 		id: parsed.id || file.path,

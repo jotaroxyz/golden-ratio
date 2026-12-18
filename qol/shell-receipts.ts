@@ -8,10 +8,12 @@ class ShellCall extends Container {
   native?: Component;
 }
 
+const isShell = (name: string) => name === "bash" || name === "powershell";
+
 export function registerShellEditCounts(pi: ExtensionAPI, enabled: () => boolean): void {
   const cache = new WeakMap<object, { command: string; label: ToolLabel | undefined }>();
   const labelFor: ToolLabelProvider = (name, args) => {
-    if (!enabled() || (name !== "bash" && name !== "powershell") || !args || typeof args !== "object") return undefined;
+    if (!enabled() || !isShell(name) || !args || typeof args !== "object") return undefined;
     const command: unknown = Reflect.get(args, "command");
     if (typeof command !== "string") return undefined;
     const previous = cache.get(args);
@@ -33,7 +35,7 @@ export function registerShellEditCounts(pi: ExtensionAPI, enabled: () => boolean
 
   pi.registerToolRenderer((name, next) => {
     const downstream = next();
-    if (name !== "bash" && name !== "powershell") return downstream;
+    if (!isShell(name)) return downstream;
     return {
       ...downstream,
       renderCall(args: unknown, theme, context) {

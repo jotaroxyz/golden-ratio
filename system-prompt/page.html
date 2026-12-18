@@ -19,7 +19,7 @@
 		<h1>System prompt</h1>
 		<div class="profile-picker">
 			<label class="sr-only" for="profile">Profile</label>
-			<select id="profile" aria-label="Profile"></select>
+			<select id="profile"></select>
 			<details class="menu" id="profile-menu">
 				<summary class="icon-button" aria-label="Profile actions" title="Profile actions">···</summary>
 				<div class="menu-items">
@@ -62,7 +62,7 @@
 				<button type="button" class="icon-button" id="find-toggle" aria-label="Find and replace" aria-expanded="false" aria-controls="find-bar" title="Find and replace · Ctrl/Cmd+F"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg></button>
 				<button type="button" class="icon-button" id="editor-settings" aria-label="Editor options" aria-haspopup="dialog" aria-controls="editor-options" title="Editor options">···</button>
 			</div>
-			<div id="editor-panel" class="editor-panel">
+			<div class="editor-panel">
 				<div class="find-bar" id="find-bar" hidden>
 					<label class="sr-only" for="find">Find text</label><input type="search" id="find" placeholder="Find" autocomplete="off">
 					<label class="check-label" title="Case sensitive"><input type="checkbox" id="find-case">Aa</label><span class="find-count" id="find-count">0</span><button type="button" id="find-prev" aria-label="Previous match">↑</button><button type="button" id="find-next" aria-label="Next match">↓</button><button type="button" id="find-close" aria-label="Close find and replace">×</button>
@@ -108,8 +108,8 @@
 			<div class="block-origin" id="block-origin"></div>
 		</div>
 		<div class="option-list"><label class="check-label"><input type="checkbox" id="wrap" checked>Wrap text</label><label class="check-label" title="Show line numbers with unwrapped text"><input type="checkbox" id="show-lines">Line numbers</label><label class="check-label"><input type="checkbox" id="include-new">Include new Pi sections</label></div>
-		<details class="variables" id="profile-tools"><summary>Disabled tools</summary><div class="variable-body"><div class="tool-toggles" id="disabled-tools" aria-label="Disabled tools"></div></div></details>
-		<details class="variables" id="variables"><summary>Variables</summary><div class="variable-body"><label class="check-label"><input type="checkbox" id="interpolate">Expand variables in custom text</label><div class="variable-chips" id="variable-chips" aria-label="Insert variable"></div><div id="custom-variables"></div><div class="variable-add"><label class="sr-only" for="variable-name">Variable name</label><input id="variable-name" placeholder="name" autocomplete="off"><label class="sr-only" for="variable-value">Variable value</label><input id="variable-value" placeholder="value" autocomplete="off"><button type="button" id="variable-add" aria-label="Add variable">+</button></div></div></details>
+		<details class="variables"><summary>Disabled tools</summary><div class="variable-body"><div class="tool-toggles" id="disabled-tools" aria-label="Disabled tools"></div></div></details>
+		<details class="variables"><summary>Variables</summary><div class="variable-body"><label class="check-label"><input type="checkbox" id="interpolate">Expand variables in custom text</label><div class="variable-chips" id="variable-chips" aria-label="Insert variable"></div><div id="custom-variables"></div><div class="variable-add"><label class="sr-only" for="variable-name">Variable name</label><input id="variable-name" placeholder="name" autocomplete="off"><label class="sr-only" for="variable-value">Variable value</label><input id="variable-value" placeholder="value" autocomplete="off"><button type="button" id="variable-add" aria-label="Add variable">+</button></div></div></details>
 		<details class="editor-details"><summary>Details</summary><div class="editor-status"><span id="cursor"></span><span id="selection-count"></span><span id="editor-size"></span></div><div class="prompt-metrics"><span id="token-total"></span><span id="context-label"></span><progress id="context-meter" max="100" value="0" aria-label="Estimated prompt share of context window"></progress><span id="composition-stats"></span><span id="contribution"></span></div></details>
 		<div class="history-actions"><button type="button" id="undo">Undo</button><button type="button" id="redo">Redo</button></div>
 	</dialog>

@@ -2,7 +2,8 @@ import type { EditorState, PromptConfig, PromptProfile, PromptSnapshot, Revision
 
 type Engine = typeof import("./engine.js");
 export type Composition = ReturnType<Engine["compose"]>;
-export type Task = "Load" | "Refresh" | "Save" | "Reload" | "Recovery" | "Import" | "Copy" | "Variable";
+export type DocumentTask = "Load" | "Refresh" | "Save" | "Reload" | "Recovery";
+export type Task = DocumentTask | "Import" | "Copy" | "Variable";
 export type Failure = { task: Task; message: string; retry: (() => unknown) | null };
 export type Dialog = { title: string; confirm?: string } & (
   { value: string; message?: never } | { message: string; value?: never }

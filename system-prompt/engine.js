@@ -18,6 +18,8 @@ const text = (value, field) => typeof value === "string" ? value : invalid(`${fi
 const named = (value, field) => typeof value === "string" && value.trim() ? value : invalid(`${field} must be a nonempty string`);
 /** @param {unknown} value @param {string} field */
 const boolean = (value, field) => typeof value === "boolean" ? value : invalid(`${field} must be a boolean`);
+/** @param {readonly unknown[]} items @returns {boolean} */
+const unique = (items) => new Set(items).size === items.length;
 
 /** @returns {PromptProfile} */
 export function newProfile() {
@@ -37,7 +39,7 @@ export function parseProfile(value) {
     const content = entry.text === null && source !== null ? null : text(entry.text, "block text");
     return { id: named(entry.id, "block id"), name: named(entry.name, "block name"), source, enabled: boolean(entry.enabled, "block enabled"), text: content };
   });
-  if (new Set(blocks.map((block) => block.id)).size !== blocks.length) return invalid("block ids must be unique within a profile");
+  if (!unique(blocks.map((block) => block.id))) return invalid("block ids must be unique within a profile");
   if (!object(value.variables)) return invalid("profile variables must be an object");
   const variables = Object.fromEntries(Object.entries(value.variables).map(([key, entry]) => {
     if (!/^[\w.:-]+$/.test(key)) return invalid(`invalid variable name: ${key}`);
@@ -45,7 +47,7 @@ export function parseProfile(value) {
   }));
   if (value.disabledTools !== undefined && !list(value.disabledTools)) return invalid("profile disabledTools must be an array");
   const disabledTools = (value.disabledTools ?? []).map((entry) => named(entry, "disabled tool"));
-  if (new Set(disabledTools).size !== disabledTools.length) return invalid("disabled tool names must be unique");
+  if (!unique(disabledTools)) return invalid("disabled tool names must be unique");
   return {
     id, name, mode: value.mode, raw: text(value.raw, "raw prompt"), blocks,
     includeNew: boolean(value.includeNew, "includeNew"), interpolate: boolean(value.interpolate, "interpolate"), variables, disabledTools,
@@ -57,7 +59,7 @@ export function parseConfig(value) {
   if (!object(value) || value.version !== 2) return invalid("expected a version 2 prompt configuration");
   if (!list(value.profiles) || value.profiles.length === 0) return invalid("at least one profile is required");
   const profiles = value.profiles.map(parseProfile);
-  if (new Set(profiles.map((profile) => profile.id)).size !== profiles.length) return invalid("profile ids must be unique");
+  if (!unique(profiles.map((profile) => profile.id))) return invalid("profile ids must be unique");
   const active = named(value.active, "active profile");
   if (!profiles.some((profile) => profile.id === active)) return invalid("active profile does not exist");
   return { version: 2, enabled: boolean(value.enabled, "enabled"), active, profiles };

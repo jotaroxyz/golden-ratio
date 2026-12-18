@@ -29,11 +29,14 @@ export interface ProcessInfo {
 	presenceError: string;
 }
 
+const PROCESS_STRING_KEYS = ["sessionId", "sessionName", "model", "provider", "project", "cwd", "branch", "thinking", "presenceError"] as const;
+const PROCESS_NUMBER_KEYS = ["pid", "sessionTokens", "sessionCost", "lastActivity", "startedAt", "updatedAt"] as const;
+
 const isProcessInfo = (value: unknown): value is ProcessInfo =>
 	isRecord(value)
-	&& ["sessionId", "sessionName", "model", "provider", "project", "cwd", "branch", "thinking", "presenceError"]
+	&& PROCESS_STRING_KEYS
 		.every((key) => typeof value[key] === "string")
-	&& ["pid", "sessionTokens", "sessionCost", "lastActivity", "startedAt", "updatedAt"]
+	&& PROCESS_NUMBER_KEYS
 		.every((key) => typeof value[key] === "number")
 	&& (value.contextPercent === null || typeof value.contextPercent === "number")
 	&& (value.streaming === undefined || typeof value.streaming === "boolean")

@@ -15,12 +15,17 @@ function count(summary: ShellEditSummary, key: Count, text: string | undefined):
   if (text !== undefined) summary[key] = (summary[key] ?? 0) + lines(text);
 }
 
+function onlyPath(values: Iterable<string | undefined>): string | undefined {
+  const unique = new Set(values);
+  const [path] = unique;
+  return unique.size === 1 ? path : undefined;
+}
+
 function merge(summaries: ShellEditSummary[]): ShellEditSummary | undefined {
   if (!summaries.length) return undefined;
   const result: ShellEditSummary = {};
-  const paths = new Set(summaries.map((summary) => summary.path));
-  const [path] = paths;
-  if (paths.size === 1 && path !== undefined) result.path = path;
+  const path = onlyPath(summaries.map((s) => s.path));
+  if (path !== undefined) result.path = path;
   for (const summary of summaries) {
     for (const key of ["added", "removed"] as const) {
       if (summary[key] !== undefined) result[key] = (result[key] ?? 0) + summary[key];
@@ -126,8 +131,8 @@ function scriptSummary(source: string, python: boolean): ShellEditSummary | unde
     }
   }
   if (!targets.size) return undefined;
-  const [path] = targets;
-  if (targets.size === 1 && path !== undefined) result.path = path;
+  const path = onlyPath(targets);
+  if (path !== undefined) result.path = path;
   return result;
 }
 
@@ -215,9 +220,8 @@ function shellSummary(words: string[], body?: string): ShellEditSummary | undefi
         } else if (literal !== undefined) files.push(literal);
       }
     }
-    const targets = new Set(files);
-    const [path] = targets;
-    if (targets.size === 1 && path !== undefined) script.path = path;
+    const path = onlyPath(files);
+    if (path !== undefined) script.path = path;
     for (const expression of expressions) {
       for (const part of expression.split(";")) substitution(part.trim(), script);
     }

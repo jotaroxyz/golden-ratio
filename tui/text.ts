@@ -37,9 +37,5 @@ export function terminalLine(value: unknown): string {
 
 /** Compact single-line label for headers, paths and subjects. */
 export function singleLine(value: unknown): string {
-  if (typeof value !== "string") return "";
-  return stripTerminalControls(value)
-    .replace(CONTROLS, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return terminalLine(value).replace(/\s+/g, " ").trim();
 }

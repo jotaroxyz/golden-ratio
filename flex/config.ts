@@ -126,7 +126,7 @@ export function sanitizeConfig(raw: unknown, defaults: FlexConfig = DEFAULT_CONF
 	const usage = isRecord(value.usage) ? value.usage : {};
 	const dirs = Array.isArray(usage.extraSessionDirs) ? usage.extraSessionDirs : defaults.usage.extraSessionDirs;
 	return {
-		source: value.source === "longest" ? "longest" : value.source === "latest" ? "latest" : defaults.source,
+		source: value.source === "latest" || value.source === "longest" ? value.source : defaults.source,
 		presence: sanitizePresence(value.presence, defaults.presence),
 		widget: sanitizeWidget(value.widget, defaults.widget),
 		usage: {
@@ -135,9 +135,12 @@ export function sanitizeConfig(raw: unknown, defaults: FlexConfig = DEFAULT_CONF
 	};
 }
 
+export const withGeneratedWidgetKey = (config: FlexConfig): FlexConfig =>
+	sanitizeConfig({ ...config, widget: { ...config.widget, key: generateWidgetKey() } }, config);
+
 export const flexConfigSchema: ConfigSection<FlexConfig> = {
 	parse: (value) => sanitizeConfig(value),
-	serialize: (value) => ({ ...sanitizeConfig(value) }),
+	serialize: (value) => sanitizeConfig(value),
 };
 defineConfigSection("flex", flexConfigSchema);
 

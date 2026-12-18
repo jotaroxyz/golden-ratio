@@ -74,11 +74,11 @@ export type WidgetServer = {
 export async function startWidgetServer(options: { port: number; key: string }): Promise<WidgetServer> {
 	let snapshot: unknown;
 	let closed = false;
+	const expectedKey = Buffer.from(options.key);
 	const keyMatches = (provided: string | null): boolean => {
 		if (!provided) return false;
 		const given = Buffer.from(provided);
-		const expected = Buffer.from(options.key);
-		return given.length === expected.length && timingSafeEqual(given, expected);
+		return given.length === expectedKey.length && timingSafeEqual(given, expectedKey);
 	};
 	const server = createServer((req, res) => {
 		try {

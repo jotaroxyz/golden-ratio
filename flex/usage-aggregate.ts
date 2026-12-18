@@ -53,14 +53,19 @@ type UsageWindow = {
 	projects: Record<string, ProjectUsage>;
 };
 
-const dayNumber = (iso: string): number => {
+const ymd = (iso: string): [number, number, number] => {
 	const [y, m, d] = iso.split("-").map(Number);
-	return Math.floor(Date.UTC(y || 1970, (m || 1) - 1, d || 1) / 86_400_000);
+	return [y || 1970, (m || 1) - 1, d || 1];
+};
+
+const dayNumber = (iso: string): number => {
+	const [y, m, d] = ymd(iso);
+	return Math.floor(Date.UTC(y, m, d) / 86_400_000);
 };
 
 const weekdayOf = (iso: string): number => {
-	const [y, m, d] = iso.split("-").map(Number);
-	return new Date(y || 1970, (m || 1) - 1, d || 1).getDay();
+	const [y, m, d] = ymd(iso);
+	return new Date(y, m, d).getDay();
 };
 
 function computeStreaks(byDay: Record<string, UsageTotals>, todayKey: string): UsageStreaks {
@@ -171,8 +176,8 @@ export function aggregate(records: Iterable<FileRecord>, sessions: number, updat
 		}
 	}
 
-	const keys = Object.keys(byDay).sort();
-	for (const [key, bucket] of Object.entries(byDay).sort(([a], [b]) => a.localeCompare(b))) {
+	const sortedDays = Object.entries(byDay).sort(([a], [b]) => a.localeCompare(b));
+	for (const [key, bucket] of sortedDays) {
 		const weekday = weekdayOf(key);
 		weekdays[weekday] = (weekdays[weekday] ?? 0) + bucket.total;
 	}
@@ -195,7 +200,7 @@ export function aggregate(records: Iterable<FileRecord>, sessions: number, updat
 		allTime: select(windows.allTime),
 	});
 	const allDaysKeys = (() => {
-		const firstKey = keys[0];
+		const firstKey = sortedDays[0]?.[0];
 		if (firstKey === undefined) return monthKeys;
 		const startIso = firstKey < todayKey ? firstKey : todayKey;
 		const span = Math.min(1826, Math.max(1, dayNumber(todayKey) - dayNumber(startIso) + 1));

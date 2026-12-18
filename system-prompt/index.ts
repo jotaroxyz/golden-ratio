@@ -64,9 +64,10 @@ export default function systemPrompt(pi: ExtensionAPI): void {
     baseOptions: () => context?.getSystemPromptOptions(),
     finalize: async ({ options, externalForce, ctx, messages }) => {
       if (isStopped()) return undefined;
+      const forced = externalForce === undefined ? undefined : { upstream: externalForce };
       const [snapshot, { config }] = await Promise.all([
         // A full prompt returned by another handler is opaque; sections are otherwise rendered from the final options.
-        capturePrompt(externalForce === undefined ? { ...options, forceSystemPrompt: undefined } : options, { model: ctx.model }, externalForce === undefined ? undefined : { upstream: externalForce }),
+        capturePrompt(forced === undefined ? { ...options, forceSystemPrompt: undefined } : options, { model: ctx.model }, forced),
         loadActiveConfig(),
       ]);
       if (isStopped()) return undefined;

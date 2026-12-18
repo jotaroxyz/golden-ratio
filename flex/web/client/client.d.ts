@@ -58,7 +58,7 @@ declare global {
 	const RH_ZERO_RATIO: number;
 	const api: (path: string, body?: unknown) => Promise<PanelApiResult>;
 	const el: <Tag extends keyof HTMLElementTagNameMap>(tag: Tag, className?: string, text?: string | number) => HTMLElementTagNameMap[Tag];
-	const syncInk: (container: HTMLElement | null, target: Element | null, animate?: boolean) => void;
+	const syncInk: (container: Element | null, target: Element | null, animate?: boolean) => void;
 	const syncSegInk: (seg: Element | null, animate?: boolean) => void;
 	const syncAllInks: (animate?: boolean) => void;
 	const updateEdgeNav: (id: "nav-prev" | "nav-next", meta?: { id: string; title: string; hash: string }) => void;
@@ -108,6 +108,7 @@ declare global {
 	const num: Format["num"];
 	const full: Format["full"];
 	const grouped: Format["grouped"];
+	const percent: Format["percent"];
 	const compact: Format["compact"];
 	const cost: Format["cost"];
 	const cents: Format["cents"];

@@ -3,7 +3,7 @@ import { basename, isAbsolute, relative } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { hostSessionsDir, subagentSessionsDir, usageCachePath } from "../paths.ts";
 import type { SessionFacts } from "../session-facts.ts";
-import { generateWidgetKey, loadConfigSnapshot, sanitizeConfig, saveConfig, type FlexConfig } from "./config.ts";
+import { loadConfigSnapshot, sanitizeConfig, saveConfig, withGeneratedWidgetKey, type FlexConfig } from "./config.ts";
 import type { ProcessInfo } from "./processes.ts";
 import { transcriptTotals, type UsageTotals } from "./totals.ts";
 import { createUsageStore, type UsageStore } from "./usage.ts";
@@ -116,22 +116,24 @@ export class FlexActivity {
     return Math.max(15, this.configValue.presence.updateIntervalSec) * 1000;
   }
 
+  private every(ms: number, tick: () => Promise<void>): NodeJS.Timeout {
+    const timer = setInterval(() => { void tick().catch(this.deps.reportError); }, ms);
+    timer.unref();
+    return timer;
+  }
+
   startRefreshTimer(): void {
     clearInterval(this.refreshTimer);
-    this.refreshTimer = setInterval(() => {
-      void (async () => {
-        this.reloadConfig();
-        await this.deps.syncPresence(true);
-        await this.deps.syncWidget();
-      })().catch(this.deps.reportError);
-    }, this.intervalMs());
-    this.refreshTimer.unref();
+    this.refreshTimer = this.every(this.intervalMs(), async () => {
+      this.reloadConfig();
+      await this.deps.syncPresence(true);
+      await this.deps.syncWidget();
+    });
   }
 
   reloadConfig(): void {
     const snapshot = loadConfigSnapshot();
-    if (snapshot.stamp === this.configStamp) return;
-    if (this.stopped) return;
+    if (snapshot.stamp === this.configStamp || this.stopped) return;
     const intervalChanged = snapshot.config.presence.updateIntervalSec !== this.configValue.presence.updateIntervalSec;
     this.configValue = snapshot.config;
     this.configStamp = snapshot.stamp;
@@ -142,21 +144,16 @@ export class FlexActivity {
     this.startRefreshTimer();
     clearInterval(this.selectionTimer);
     // Ownership is checked faster than the card refreshes so a window switch hands over quickly.
-    this.selectionTimer = setInterval(() => {
-      void (async () => {
-        this.reloadConfig();
-        await this.deps.syncPresence(false);
-        // Ownership is rechecked here; the snapshot itself only rebuilds on presence refresh.
-        await this.deps.syncWidget({ refresh: false });
-      })().catch(this.deps.reportError);
-    }, 5000);
-    this.selectionTimer.unref();
+    this.selectionTimer = this.every(5000, async () => {
+      this.reloadConfig();
+      await this.deps.syncPresence(false);
+      // Ownership is rechecked here; the snapshot itself only rebuilds on presence refresh.
+      await this.deps.syncWidget({ refresh: false });
+    });
   }
 
   async applyConfig(next: FlexConfig): Promise<void> {
-    const normalized = next.widget.enabled && !next.widget.key
-      ? sanitizeConfig({ ...next, widget: { ...next.widget, key: generateWidgetKey() } }, next)
-      : next;
+    const normalized = next.widget.enabled && !next.widget.key ? withGeneratedWidgetKey(next) : next;
     await saveConfig(normalized);
     // Pair the snapshot with its own stamp; another writer between the two cannot stale-cache us.
     const loaded = loadConfigSnapshot();

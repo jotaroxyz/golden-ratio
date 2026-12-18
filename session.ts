@@ -30,7 +30,9 @@ export const USER_ROLE = "user";
 export const ASSISTANT_ROLE = "assistant";
 export const TOOL_RESULT_ROLE = "toolResult";
 
-const amount = (value: unknown): number => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+const finiteAmount = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+const amount = (value: unknown): number => finiteAmount(value) ?? 0;
 const isArray = (value: unknown): value is readonly unknown[] => Array.isArray(value);
 
 export const emptyCount = (): UsageCount => ({ total: 0, cost: 0, messages: 0 });
@@ -38,6 +40,16 @@ export const emptyCount = (): UsageCount => ({ total: 0, cost: 0, messages: 0 })
 export const emptyTotals = (): UsageTotals => ({
   input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0, cost: 0, messages: 0,
 });
+
+const USAGE_COUNT_KEYS = ["total", "cost", "messages"] as const;
+const USAGE_TOTAL_KEYS = Object.keys(emptyTotals());
+
+const hasNumbers = (value: Record<string, unknown>, keys: readonly string[]): boolean => {
+  for (const key of keys) {
+    if (typeof value[key] !== "number") return false;
+  }
+  return true;
+};
 
 export function addCount(target: UsageCount, source: UsageCount): void {
   target.total += source.total;
@@ -55,15 +67,13 @@ export const addTotals = (target: UsageTotals, source: UsageTotals): void => {
 };
 
 export const isUsageCount = (value: unknown): value is UsageCount =>
-  isRecord(value) && ["total", "cost", "messages"].every((key) => typeof value[key] === "number");
+  isRecord(value) && hasNumbers(value, USAGE_COUNT_KEYS);
 
 export const isUsageTotals = (value: unknown): value is UsageTotals =>
-  isRecord(value) && Object.keys(emptyTotals()).every((key) => typeof value[key] === "number");
+  isRecord(value) && hasNumbers(value, USAGE_TOTAL_KEYS);
 
 export const usageTotal = (usage: UsageValues): number =>
-  typeof usage.totalTokens === "number" && Number.isFinite(usage.totalTokens) && usage.totalTokens >= 0
-    ? usage.totalTokens
-    : amount(usage.input) + amount(usage.output) + amount(usage.cacheRead) + amount(usage.cacheWrite);
+  finiteAmount(usage.totalTokens) ?? amount(usage.input) + amount(usage.output) + amount(usage.cacheRead) + amount(usage.cacheWrite);
 
 export const usageCost = (usage: UsageValues): number => amount(isRecord(usage.cost) ? usage.cost.total : undefined);
 
@@ -80,13 +90,11 @@ export function addUsage(target: UsageTotals, usage: UsageValues, turn: boolean)
 
 export type EntryKind = "session" | "message" | "usage" | "compaction" | "branch_summary" | "custom" | "other";
 
+const ENTRY_KINDS: ReadonlySet<unknown> = new Set(["session", "message", "usage", "compaction", "branch_summary", "custom"]);
+
 export function entryKind(entry: unknown): EntryKind {
   if (!isRecord(entry)) return "other";
-  const type = entry.type;
-  if (type === "session" || type === "message" || type === "usage" || type === "compaction" || type === "branch_summary" || type === "custom") {
-    return type;
-  }
-  return "other";
+  return ENTRY_KINDS.has(entry.type) ? entry.type as EntryKind : "other";
 }
 
 export const isSummaryEntry = (entry: unknown): boolean => {
@@ -191,14 +199,13 @@ export function sessionBufferHeader(buf: Buffer): { header?: SessionHeader; entr
 }
 
 /** Legacy parents duplicated subagent usage as `usage` entries; child session files own it now. */
-const isLegacyDelegatedUsage = (entry: Record<string, unknown>): boolean =>
-  entry.type === "usage" && typeof entry.kind === "string" && entry.kind.startsWith("subagent");
+const USAGE_KINDS: ReadonlySet<EntryKind> = new Set(["message", "usage", "compaction", "branch_summary"]);
 
 export function entryUsage(entry: unknown): UsageRecord | undefined {
   if (!isRecord(entry)) return;
   const kind = entryKind(entry);
-  if (kind === "other" || kind === "session" || kind === "custom") return;
-  if (kind === "usage" && isLegacyDelegatedUsage(entry)) return;
+  if (!USAGE_KINDS.has(kind)) return;
+  if (kind === "usage" && typeof entry.kind === "string" && entry.kind.startsWith("subagent")) return;
   let source: Record<string, unknown> | undefined;
   let turn = false;
   if (kind === "message") {
@@ -289,10 +296,10 @@ export function sessionMetrics(entries: readonly unknown[]): SessionMetrics {
 export interface PersonaState { name?: string; previousTools?: string[]; }
 
 export function isPersonaState(value: unknown): value is PersonaState {
-  if (!isRecord(value)) return false;
-  if (value.name !== undefined && typeof value.name !== "string") return false;
-  return value.previousTools === undefined
-    || (isArray(value.previousTools) && value.previousTools.every((tool) => typeof tool === "string"));
+  return isRecord(value)
+    && (value.name === undefined || typeof value.name === "string")
+    && (value.previousTools === undefined
+      || (isArray(value.previousTools) && value.previousTools.every((tool) => typeof tool === "string")));
 }
 
 export type ChildStatus = "idle" | "running" | "done" | "paused" | "interrupted" | "error";
@@ -313,15 +320,24 @@ export interface ChildState {
 export type ChildIndex = Pick<ChildState, "id" | "parentId" | "persona" | "sessionFile">;
 const CHILD_STATUSES: ReadonlySet<unknown> = new Set<ChildStatus>(["idle", "running", "done", "paused", "interrupted", "error"]);
 
-export function isChildState(value: unknown): value is ChildState {
+interface ChildRecord extends Record<string, unknown> {
+  id: string;
+  parentId: string;
+  sessionFile: string;
+  persona: Record<string, unknown> & { name: string };
+}
+
+function isChildRecord(value: unknown): value is ChildRecord {
   return isRecord(value)
     && typeof value.id === "string" && typeof value.parentId === "string" && typeof value.sessionFile === "string"
-    && isRecord(value.persona) && typeof value.persona.name === "string"
-    && CHILD_STATUSES.has(value.status);
+    && isRecord(value.persona) && typeof value.persona.name === "string";
+}
+
+export function isChildState(value: unknown): value is ChildState {
+  return isChildRecord(value) && CHILD_STATUSES.has(value.status);
 }
 
 export function childIndexOf(value: unknown): ChildIndex | undefined {
-  if (!isRecord(value) || typeof value.id !== "string" || typeof value.parentId !== "string"
-    || typeof value.sessionFile !== "string" || !isRecord(value.persona) || typeof value.persona.name !== "string") return undefined;
+  if (!isChildRecord(value)) return undefined;
   return { id: value.id, parentId: value.parentId, persona: value.persona as unknown as Persona, sessionFile: value.sessionFile };
 }

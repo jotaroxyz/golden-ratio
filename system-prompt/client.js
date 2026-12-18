@@ -1,8 +1,7 @@
 // @ts-check
 /// <reference path="./client.d.ts" />
-/** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Failure, Task, Dialog, RevisionSummary } from './client.d.ts' */
+/** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Failure, Task, DocumentTask, Dialog, RevisionSummary } from './client.d.ts' */
 
-/** @typedef {"Load" | "Refresh" | "Save" | "Reload" | "Recovery"} DocumentTask */
 /** @typedef {{ task: DocumentTask; generation: number; id: string }} DocumentOperation */
 
 /** @template {ElementId} Id
@@ -25,6 +24,10 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 const array = (value) => Array.isArray(value);
 /** @param {unknown} value @returns {value is string[]} */
 const strings = (value) => array(value) && value.every((item) => typeof item === "string");
+/** @type {Partial<Record<DocumentTask, string>>} */
+const CHANGED_MESSAGES = { Reload: "draft changed during reload; try again", Recovery: "draft changed while loading revision; recover again" };
+/** @type {Record<import('./model.ts').DiffLine["type"], string>} */
+const DIFF_SIGN = { add: "+", remove: "−", same: " " };
 
 /** @template T @param {(value: unknown) => T} parse @param {unknown} value @returns {value is T} */
 function accepts(parse, value) {
@@ -92,6 +95,12 @@ function createProfile(name, native) {
 	};
 }
 
+/** @param {PromptProfile} profile @param {string} [name] @returns {PromptProfile} */
+function cloneProfile(profile, name = profile.name) {
+	const copy = copyValue(profile);
+	return { ...copy, id: crypto.randomUUID(), name, disabledTools: [...(copy.disabledTools ?? [])], blocks: copy.blocks.map((block) => ({ ...block, id: crypto.randomUUID() })) };
+}
+
 /** @param {string} text @param {string} filename @param {PromptSnapshot} native @returns {PromptProfile[]} */
 function importedProfiles(text, filename, native) {
 	if (/\.(?:md|markdown|txt)$/i.test(filename)) return [{ ...createProfile(filename.replace(/\.[^.]+$/, ""), native), mode: "raw", raw: text }];
@@ -99,7 +108,7 @@ function importedProfiles(text, filename, native) {
 	const value = JSON.parse(text);
 	const profiles = validConfig(value) ? value.profiles : validProfile(value) ? [value] : null;
 	if (!profiles) throw new Error("expected a version 2 config or a complete prompt profile");
-	return profiles.map((profile) => ({ ...copyValue(profile), disabledTools: [...(profile.disabledTools ?? [])], id: crypto.randomUUID(), blocks: profile.blocks.map((block) => ({ ...block, id: crypto.randomUUID() })) }));
+	return profiles.map((profile) => cloneProfile(profile));
 }
 
 /** @template {keyof HTMLElementTagNameMap} Tag
@@ -181,7 +190,6 @@ let draggedId = "";
 let dialogAction = null;
 /** @type {number[]} */
 let matches = [];
-let matchIndex = -1;
 /** @type {Map<string, string | undefined>} */
 const selections = new Map();
 
@@ -203,8 +211,7 @@ const operationIs = (task) => documentOperation?.task === task;
 async function runDocumentOperation(task, load, commit, retry, id = "") {
 	if (operationIs("Save") || ((task === "Load" || task === "Refresh") && documentOperation)) return;
 	const owner = { task, generation: draftGeneration, id };
-	const changedMessage = task === "Reload" ? "draft changed during reload; try again"
-		: task === "Recovery" ? "draft changed while loading revision; recover again" : "";
+	const changedMessage = CHANGED_MESSAGES[task] ?? "";
 	documentOperation = owner;
 	let hadConflict = false;
 	render();
@@ -239,8 +246,7 @@ function clearPendingVariable() {
 	byId("variable-value").value = "";
 	noteDraftChange();
 }
-/** @param {string} query */
-const smallScreen = (query) => window.matchMedia(query).matches;
+const narrowScreen = () => window.matchMedia("(max-width: 620px)").matches;
 
 /** @param {unknown} value */
 function redact(value) {
@@ -365,11 +371,14 @@ function materialize(profile) {
 	return profile.blocks;
 }
 
+/** @param {string} id */
+const blockFor = (id) => /** @type {import('./model.ts').PromptBlock} */ (materialize(activeProfile()).find((block) => block.id === id));
+
 /** @param {(block: import('./model.ts').PromptBlock) => void} update @param {string} [group] */
 function changeBlock(update, group = "") {
 	const selected = currentBlock();
 	if (!selected) return;
-	changeConfig(() => update(/** @type {import('./model.ts').PromptBlock} */ (materialize(activeProfile()).find((block) => block.id === selected.id))), group);
+	changeConfig(() => update(blockFor(selected.id)), group);
 }
 
 function addVariable() {
@@ -439,24 +448,29 @@ async function reloadSaved() {
 
 /** @param {Dialog} options @param {(value: string) => unknown} action */
 function ask({ title, value, message, confirm = "Create" }, action) {
+	const name = byId("dialog-name");
+	const messageElement = byId("dialog-message");
 	byId("dialog-title").textContent = title;
-	byId("dialog-name").hidden = value === undefined;
-	byId("dialog-name").required = value !== undefined;
-	byId("dialog-name").value = value ?? "";
-	byId("dialog-message").hidden = !message;
-	byId("dialog-message").textContent = message ?? "";
+	name.hidden = value === undefined;
+	name.required = value !== undefined;
+	name.value = value ?? "";
+	messageElement.hidden = !message;
+	messageElement.textContent = message ?? "";
 	byId("dialog-confirm").textContent = confirm;
 	dialogAction = action;
 	byId("action-dialog").showModal();
-	if (value !== undefined) { byId("dialog-name").focus(); byId("dialog-name").select(); }
+	if (value !== undefined) { name.focus(); name.select(); }
 	else byId("dialog-cancel").focus();
 }
+
+/** @param {Dialog} options @param {() => unknown} action */
+function confirmDirty(options, action) { if (isDirty()) ask(options, action); else action(); }
 
 /** @param {string} id @param {boolean} [focus] */
 function selectBlock(id, focus = false) {
 	selections.set(draftConfig.active, id);
 	if (activeProfile().mode === "raw") switchMode("blocks");
-	if (smallScreen("(max-width: 620px)")) byId("app").classList.remove("nav-open");
+	if (narrowScreen()) byId("app").classList.remove("nav-open");
 	syncPaneButtons();
 	render();
 	if (focus) byId("editor").focus();
@@ -561,26 +575,29 @@ function openFind(show = true) {
 }
 
 function updateFind() {
-	matches = literalMatches(byId("editor").value, byId("find").value, byId("find-case").checked);
-	matchIndex = matches.indexOf(byId("editor").selectionStart);
-	byId("find-count").textContent = matches.length ? `${matchIndex < 0 ? "–" : matchIndex + 1}/${matches.length}` : "0";
-	for (const id of /** @type {const} */ (["find-prev", "find-next", "replace-one", "replace-all"])) byId(id).disabled = !matches.length || byId("editor").disabled;
+	const editor = byId("editor");
+	matches = literalMatches(editor.value, byId("find").value, byId("find-case").checked);
+	const index = matches.indexOf(editor.selectionStart);
+	byId("find-count").textContent = matches.length ? `${index < 0 ? "–" : index + 1}/${matches.length}` : "0";
+	for (const id of /** @type {const} */ (["find-prev", "find-next", "replace-one", "replace-all"])) byId(id).disabled = !matches.length || editor.disabled;
 }
 
 /** @param {1 | -1} direction */
 function findNext(direction) {
 	updateFind();
 	if (!matches.length) return;
-	const cursor = byId("editor").selectionStart;
+	const editor = byId("editor");
+	const find = byId("find");
+	const cursor = editor.selectionStart;
 	let index = matches.indexOf(cursor);
 	if (index >= 0) index = (index + direction + matches.length) % matches.length;
 	else if (direction > 0) { index = matches.findIndex((position) => position >= cursor); if (index < 0) index = 0; }
 	else { index = matches.findLastIndex((position) => position <= cursor); if (index < 0) index = matches.length - 1; }
 	const position = /** @type {number} */ (matches[index]);
-	byId("editor").focus();
-	byId("editor").setSelectionRange(position, position + byId("find").value.length);
-	const line = byId("editor").value.slice(0, position).split("\n").length - 1;
-	if (!byId("wrap").checked) byId("editor").scrollTop = Math.max(0, line * parseFloat(window.getComputedStyle(byId("editor")).lineHeight) - byId("editor").clientHeight / 2);
+	editor.focus();
+	editor.setSelectionRange(position, position + find.value.length);
+	const line = editor.value.slice(0, position).split("\n").length - 1;
+	if (!byId("wrap").checked) editor.scrollTop = Math.max(0, line * parseFloat(window.getComputedStyle(editor).lineHeight) - editor.clientHeight / 2);
 	syncGutter();
 	updateFind();
 	renderCursor();
@@ -619,6 +636,10 @@ function renderChrome() {
 	const loading = operationIs("Load");
 	const saving = operationIs("Save");
 	const errorText = failure?.message ?? "";
+	const status = byId("status");
+	const optionsError = byId("options-error");
+	const save = byId("save");
+	const piDefault = byId("pi-default");
 	byId("controls").disabled = !loaded;
 	byId("app").setAttribute("aria-busy", String(!loaded || saving));
 	byId("load-gate").hidden = loaded;
@@ -626,10 +647,11 @@ function renderChrome() {
 	byId("load-status").textContent = errorText || "Loading workspace…";
 	byId("load-retry").hidden = !errorText;
 	byId("load-retry").disabled = loading;
-	byId("save").disabled = !loaded || saving || conflict;
-	byId("save").setAttribute("aria-busy", String(saving));
-	byId("save").textContent = saving ? "Saving…" : "Apply";
-	byId("pi-default").disabled = !loaded || saving || conflict;
+	const locked = !loaded || saving || conflict;
+	save.disabled = locked;
+	save.setAttribute("aria-busy", String(saving));
+	save.textContent = saving ? "Saving…" : "Apply";
+	piDefault.disabled = locked;
 	byId("undo").disabled = !loaded || !undoStack.length;
 	byId("redo").disabled = !loaded || !redoStack.length;
 	byId("profile-delete").disabled = !loaded || draftConfig.profiles.length <= 1;
@@ -638,11 +660,13 @@ function renderChrome() {
 	byId("reload-remote").disabled = saving;
 	const dirty = isDirty();
 	const tone = errorText ? "error" : dirty || conflict ? "dirty" : "";
-	byId("status").textContent = errorText || (loading ? "Loading…" : saving ? "Saving…" : conflict ? "Revision conflict" : dirty ? "Unsaved" : notice);
-	byId("status").dataset.tone = tone;
-	byId("feedback-bar").hidden = !loaded || !byId("status").textContent;
-	byId("options-error").textContent = failure?.task === "Variable" ? errorText : "";
-	byId("options-error").hidden = !byId("options-error").textContent;
+	/** @type {[boolean, string][]} */
+	const statuses = [[loading, "Loading…"], [saving, "Saving…"], [conflict, "Revision conflict"], [dirty, "Unsaved"]];
+	status.textContent = errorText || (statuses.find(([active]) => active)?.[1] ?? notice);
+	status.dataset.tone = tone;
+	byId("feedback-bar").hidden = !loaded || !status.textContent;
+	optionsError.textContent = failure?.task === "Variable" ? errorText : "";
+	optionsError.hidden = !optionsError.textContent;
 	byId("retry").hidden = !loaded || !failure?.retry || conflict;
 	byId("retry").disabled = documentOperation !== null;
 }
@@ -669,9 +693,9 @@ function renderNavigator() {
 		if (query && !`${block.name}\n${block.content}\n${block.paths.join("\n")}`.toLowerCase().includes(query)) return;
 		const row = node("li", { className: `block-row${selected?.id === block.id ? " selected" : ""}${block.enabled ? "" : " is-off"}`, draggable: true, dataset: { block: block.id } });
 		const toggle = node("input", { type: "checkbox", checked: block.enabled, dataset: { focus: `toggle:${block.id}` }, attrs: { "aria-label": `Include ${block.name}` } });
-		toggle.addEventListener("change", () => changeConfig(() => { /** @type {import('./model.ts').PromptBlock} */ (materialize(activeProfile()).find((item) => item.id === block.id)).enabled = toggle.checked; }));
+		toggle.addEventListener("change", () => changeConfig(() => { blockFor(block.id).enabled = toggle.checked; }));
 		const select = button("", () => selectBlock(block.id), { className: "block-select", dataset: { focus: `select:${block.id}` }, attrs: { "aria-pressed": String(selected?.id === block.id) } });
-		select.append(node("span", { className: "block-row-name" }, block.name));
+		select.append(node("span", {}, block.name));
 		const state = !block.available && block.live ? "Source unavailable" : block.source !== null && !block.live ? "Edited" : "";
 		if (state) select.append(node("span", { className: "block-marker", attrs: { "aria-hidden": "true" } }, "·"));
 		select.setAttribute("aria-label", `${block.name}${state ? `, ${state.toLowerCase()}` : ""}${block.enabled ? "" : ", excluded"}`);
@@ -697,26 +721,30 @@ function renderEditor() {
 	const profile = activeProfile();
 	const block = currentBlock();
 	const raw = profile.mode === "raw";
+	const editor = byId("editor");
 	setTabs(["mode-blocks", "mode-raw"], raw ? 1 : 0);
 	byId("block-heading").hidden = raw || !block;
 	byId("block-controls").hidden = raw || !block;
 	byId("raw-heading").hidden = !raw;
 	byId("editor-empty").hidden = raw || Boolean(block);
-	byId("editor").disabled = !raw && !block;
+	editor.disabled = !raw && !block;
 	const key = `${profile.id}:${raw ? "raw" : block?.id ?? "empty"}`;
 	const text = raw ? profile.raw : block?.content ?? "";
-	if (editorKey !== key || byId("editor").value !== text) {
-		byId("editor").value = text;
-		if (editorKey !== key) { byId("editor").scrollTop = 0; byId("editor").setSelectionRange(0, 0); }
+	if (editorKey !== key || editor.value !== text) {
+		editor.value = text;
+		if (editorKey !== key) { editor.scrollTop = 0; editor.setSelectionRange(0, 0); }
 	}
 	editorKey = key;
-	byId("editor").setAttribute("aria-label", raw ? "Full raw prompt" : `${block?.name ?? "Block"} content`);
+	editor.setAttribute("aria-label", raw ? "Full raw prompt" : `${block?.name ?? "Block"} content`);
 	if (block) {
-		if (byId("block-name").value !== block.name) byId("block-name").value = block.name;
-		byId("block-kind").textContent = !block.enabled ? "Excluded" : !block.available && block.live ? "Unavailable" : block.source !== null && !block.live ? "Edited" : "";
-		byId("block-kind").hidden = !byId("block-kind").textContent;
-		byId("block-origin").textContent = block.paths.join(" · ") || (block.source ? block.source : "");
-		byId("block-origin").title = byId("block-origin").textContent;
+		const blockName = byId("block-name");
+		if (blockName.value !== block.name) blockName.value = block.name;
+		const blockKind = byId("block-kind");
+		blockKind.textContent = !block.enabled ? "Excluded" : !block.available && block.live ? "Unavailable" : block.source !== null && !block.live ? "Edited" : "";
+		blockKind.hidden = !blockKind.textContent;
+		const blockOrigin = byId("block-origin");
+		blockOrigin.textContent = block.paths.join(" · ") || (block.source ? block.source : "");
+		blockOrigin.title = blockOrigin.textContent;
 		byId("block-live").disabled = block.source === null;
 		byId("block-live").setAttribute("aria-pressed", String(block.enabled && block.live));
 		byId("block-edit").setAttribute("aria-pressed", String(block.enabled && !block.live));
@@ -728,9 +756,9 @@ function renderEditor() {
 		byId("move-down").disabled = index >= composition.blocks.length - 1;
 	}
 	byId("interpolate").checked = profile.interpolate;
-	byId("gutter").hidden = !byId("show-lines").checked || byId("wrap").checked;
-	byId("editor-surface").classList.toggle("is-wrapped", byId("wrap").checked);
-	byId("editor").wrap = byId("wrap").checked ? "soft" : "off";
+	const wrapped = byId("wrap").checked;
+	byId("gutter").hidden = !byId("show-lines").checked || wrapped;
+	editor.wrap = wrapped ? "soft" : "off";
 	const lines = text.split("\n").length;
 	byId("line-numbers").textContent = Array.from({ length: lines }, (_, index) => index + 1).join("\n");
 	byId("editor-size").textContent = `~${estimateTokens(text).toLocaleString()} tokens · ${text.length.toLocaleString()} chars`;
@@ -842,7 +870,7 @@ function renderDiff() {
 		const rows = lines.map((line) => node("div", { className: `diff-line ${line.type}` },
 			node("span", { className: "line-number" }, line.type === "add" ? "" : ++oldLine),
 			node("span", { className: "line-number" }, line.type === "remove" ? "" : ++newLine),
-			node("span", { className: "diff-sign" }, line.type === "add" ? "+" : line.type === "remove" ? "−" : " "),
+			node("span", { className: "diff-sign" }, DIFF_SIGN[line.type]),
 			node("span", { className: "diff-text", innerHTML: highlight(line.text) || " " }),
 		));
 		if (!additions && !removals) rows.unshift(node("p", { className: "empty" }, "No changes"));
@@ -905,10 +933,7 @@ function renderVersions() {
 	renderCached("version-list", [revisions, recovering, saving], () => {
 		const rows = revisions.map((entry) => node("div", { className: "version-row" },
 			node("div", {}, node("strong", {}, entry.name), node("time", { dateTime: entry.at }, formatTime(entry.at))),
-			button(recovering === entry.id ? "Loading…" : "Recover", () => {
-				if (isDirty()) ask({ title: "Recover saved revision?", message: "Replace this draft with the saved revision. You can undo this change.", confirm: "Recover" }, () => { void recoverRevision(entry.id); });
-				else void recoverRevision(entry.id);
-			}, { disabled: Boolean(recovering) || saving }),
+			button(recovering === entry.id ? "Loading…" : "Recover", () => confirmDirty({ title: "Recover saved revision?", message: "Replace this draft with the saved revision. You can undo this change.", confirm: "Recover" }, () => { void recoverRevision(entry.id); }), { disabled: Boolean(recovering) || saving }),
 		));
 		byId("version-list").replaceChildren(...(rows.length ? rows : [node("p", { className: "empty" }, "No saved revisions yet")]));
 	});
@@ -939,12 +964,10 @@ function wireTabs(ids, activate) {
 	ids.forEach((id, index) => {
 		listen(id, "click", () => { if (loaded) activate(index); });
 		listen(id, "keydown", (event) => {
-			let next;
-			if (["ArrowRight", "ArrowLeft"].includes(event.key)) next = (index + (event.key === "ArrowRight" ? 1 : -1) + ids.length) % ids.length;
-			else if (event.key === "Home") next = 0;
-			else if (event.key === "End") next = ids.length - 1;
-			else return;
+			const target = /** @type {Record<string, number>} */ ({ ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: ids.length - 1 })[event.key];
+			if (target === undefined) return;
 			event.preventDefault(); if (!loaded) return;
+			const next = (target + ids.length) % ids.length;
 			activate(next); byId(/** @type {ElementId} */ (ids[next])).focus();
 		});
 	});
@@ -965,7 +988,7 @@ async function copyPrompt() {
 		if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable; export the composed prompt instead");
 		await navigator.clipboard.writeText(displayedPrompt());
 		notice = "Prompt copied"; renderChrome();
-	} catch (failure) { reportFailure("Copy", failure, copyPrompt); }
+	} catch (error) { reportFailure("Copy", error, copyPrompt); }
 }
 
 function addBlock() {
@@ -1062,10 +1085,7 @@ listen("prompt-view", "change", () => { if (loaded) { renderStats(); renderPrevi
 listen("load-retry", "click", () => { void loadState(); });
 listen("retry", "click", () => { void failure?.retry?.(); });
 listen("keep-draft", "click", keepDraft);
-listen("reload-remote", "click", () => {
-	if (isDirty()) ask({ title: "Reload saved configuration?", message: "Discard this draft and load the latest saved configuration.", confirm: "Reload" }, () => { void reloadSaved(); });
-	else void reloadSaved();
-});
+listen("reload-remote", "click", () => confirmDirty({ title: "Reload saved configuration?", message: "Discard this draft and load the latest saved configuration.", confirm: "Reload" }, () => { void reloadSaved(); }));
 listen("dialog-cancel", "click", () => { byId("action-dialog").close(); dialogAction = null; });
 listen("action-dialog", "cancel", () => { dialogAction = null; });
 listen("dialog-form", "submit", (event) => {
@@ -1081,7 +1101,7 @@ profileAction("profile-rename", () => {
 profileAction("profile-new", () => ask({ title: "New profile from Pi", value: "New profile" }, (name) => changeConfig(() => { const profile = createProfile(name, nativeSnapshot); draftConfig.profiles.push(profile); draftConfig.active = profile.id; })));
 profileAction("profile-duplicate", () => {
 	const original = copyValue(activeProfile());
-	ask({ title: "Duplicate profile", value: `${original.name} copy`, confirm: "Duplicate" }, (name) => changeConfig(() => { const profile = { ...original, id: crypto.randomUUID(), name, disabledTools: [...(original.disabledTools ?? [])], blocks: original.blocks.map((block) => ({ ...block, id: crypto.randomUUID() })) }; draftConfig.profiles.push(profile); draftConfig.active = profile.id; }));
+	ask({ title: "Duplicate profile", value: `${original.name} copy`, confirm: "Duplicate" }, (name) => changeConfig(() => { const profile = cloneProfile(original, name); draftConfig.profiles.push(profile); draftConfig.active = profile.id; }));
 });
 profileAction("profile-delete", () => {
 	const next = draftConfig.profiles.find((profile) => profile.id !== draftConfig.active);
@@ -1102,17 +1122,17 @@ listen("import-file", "change", async () => {
 		changeConfig(() => { draftConfig.profiles.push(...profiles); draftConfig.active = first.id; });
 		failure = null;
 		notice = `Imported ${profiles.length} ${profiles.length === 1 ? "profile" : "profiles"}`;
-	} catch (failure) { reportFailure("Import", failure, () => byId("import-file").click()); }
+	} catch (error) { reportFailure("Import", error, () => byId("import-file").click()); }
 	finally { byId("import-file").value = ""; renderChrome(); }
 });
 
 listen("toggle-nav", "click", () => {
-	byId("app").classList.toggle(smallScreen("(max-width: 620px)") ? "nav-open" : "nav-collapsed");
+	byId("app").classList.toggle(narrowScreen() ? "nav-open" : "nav-collapsed");
 	syncPaneButtons();
 });
 function syncPaneButtons() {
 	const app = byId("app");
-	const navVisible = smallScreen("(max-width: 620px)") ? app.classList.contains("nav-open") : !app.classList.contains("nav-collapsed");
+	const navVisible = narrowScreen() ? app.classList.contains("nav-open") : !app.classList.contains("nav-collapsed");
 	if (!navVisible && byId("navigator").contains(document.activeElement)) byId("editor").focus();
 	byId("navigator").hidden = !navVisible;
 	byId("toggle-nav").setAttribute("aria-expanded", String(navVisible));

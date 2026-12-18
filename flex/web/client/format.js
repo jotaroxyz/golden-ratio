@@ -14,10 +14,13 @@ export const full = (value) => fullTokens(Math.round(num(value)));
 /** @param {unknown} value */
 export const grouped = (value) => full(value).replace(/,/g, "\u2009");
 
+/** @type {readonly (readonly [number, string])[]} */
+const COMPACT_SCALES = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]];
+
 /** @param {number} value */
 export const compactTokens = (value) => {
 	const magnitude = Math.abs(value);
-	for (const [scale, suffix] of /** @type {readonly (readonly [number, string])[]} */ ([[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]])) {
+	for (const [scale, suffix] of COMPACT_SCALES) {
 		if (magnitude >= scale) return `${Number((value / scale).toFixed(scale === 1e3 ? 1 : 2))}${suffix}`;
 	}
 	return fullTokens(value);
@@ -43,6 +46,9 @@ export const cents = (value) => `${(num(value) * 100).toLocaleString("en-US", { 
 export const clockTime = (date) => date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 /** @param {number} timestamp */
 export const clock = (timestamp) => clockTime(new Date(timestamp));
+
+/** @param {number} pct */
+export const percent = (pct) => `${pct >= 10 || pct === 0 ? Math.round(pct) : pct.toFixed(1)}%`;
 
 /** @param {number} milliseconds */
 export const formatDuration = (milliseconds) => {
@@ -130,15 +136,11 @@ export const interpolateTemplate = (template, vars = {}, options = {}) => {
 			const own = Object.hasOwn(source, lookup);
 			const value = own ? source[lookup] : undefined;
 			if (value != null && value !== "" && (!truthyValue || value)) return String(value);
-			if (own) {
-				if (allowFallback && fallback !== undefined) return trimFallback ? fallback.trim() : fallback;
-				return "";
-			}
-			if (keepUnknown) {
+			if (!own && keepUnknown) {
 				onUnknown?.(lookup);
 				return match;
 			}
-			if (allowFallback && fallback !== undefined) return trimFallback ? fallback.trim() : fallback;
+			if (fallback !== undefined) return trimFallback ? fallback.trim() : fallback;
 			return "";
 		},
 	);

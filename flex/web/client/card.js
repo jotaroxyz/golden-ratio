@@ -27,17 +27,18 @@ export const renderFlexCard = () => {
 		const pal = {
 			bg: cssVar("--bg", "#0b0c0e"),
 			accent: cssVar("--accent", "#d6a84e"),
-			lineStrong: cssVar("--line-strong", "#262a30"),
-			line: cssVar("--line", "#1c1f24"),
+			rule: cssVar("--rule", "#262a30"),
+			ruleSoft: cssVar("--rule-soft", "#1c1f24"),
 			ink: cssVar("--ink", "#e8e6e3"),
-			muted: cssVar("--muted", "#8a8f98"),
+			ink2: cssVar("--ink-2", "#8a8f98"),
+			ink3: cssVar("--ink-3", "#777d87"),
 		};
 
 		ctx.fillStyle = pal.bg;
 		ctx.fillRect(0, 0, W, H);
 		ctx.fillStyle = pal.accent;
 		ctx.fillRect(0, 0, W, 3);
-		ctx.strokeStyle = pal.lineStrong;
+		ctx.strokeStyle = pal.rule;
 		ctx.lineWidth = 1;
 		ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
 
@@ -51,12 +52,12 @@ export const renderFlexCard = () => {
 		const todayStr = localDateKey();
 		const rightMeta = `${full(stats?.sessions || 0)} sessions · ${todayStr}`;
 		ctx.font = `400 14px ${mono}`;
-		ctx.fillStyle = pal.muted;
+		ctx.fillStyle = pal.ink2;
 		ctx.textAlign = "right";
 		ctx.fillText(rightMeta, W - pad, 54);
 		ctx.textAlign = "left";
 
-		ctx.strokeStyle = pal.line;
+		ctx.strokeStyle = pal.ruleSoft;
 		ctx.beginPath();
 		ctx.moveTo(pad, 78);
 		ctx.lineTo(W - pad, 78);
@@ -64,12 +65,12 @@ export const renderFlexCard = () => {
 
 		const heroText = compact(all.total);
 		ctx.font = `400 84px ${mono}`;
-		ctx.fillStyle = "#e8e6e3";
+		ctx.fillStyle = pal.ink;
 		ctx.fillText(heroText, pad, 174);
 		const heroW = ctx.measureText(heroText).width;
 
 		ctx.font = `500 15px ${sans}`;
-		ctx.fillStyle = "#8a8f98";
+		ctx.fillStyle = pal.ink2;
 		ctx.fillText("TOKENS", pad + heroW + 20, 172);
 
 		const costText = all.total > 0 ? cost(all.cost) : "—";
@@ -80,7 +81,7 @@ export const renderFlexCard = () => {
 		ctx.fillRect(badgeX, 132, costW, 44);
 		ctx.strokeStyle = "rgba(214, 168, 78, 0.35)";
 		ctx.strokeRect(badgeX + 0.5, 132.5, costW - 1, 43);
-		ctx.fillStyle = "#d6a84e";
+		ctx.fillStyle = pal.accent;
 		ctx.textAlign = "center";
 		ctx.fillText(costText, badgeX + costW / 2, 161);
 		ctx.textAlign = "left";
@@ -95,7 +96,7 @@ export const renderFlexCard = () => {
 			...(streakVal > 0 ? [`${streakVal}d streak`] : []),
 		];
 		ctx.font = `400 14px ${mono}`;
-		ctx.fillStyle = "#8a8f98";
+		ctx.fillStyle = pal.ink2;
 		ctx.fillText(subParts.join("  ·  "), pad, 206);
 
 		const yearDays = stats?.yearDays;
@@ -105,8 +106,6 @@ export const renderFlexCard = () => {
 		if (calDays.length) {
 			const maxVal = Math.max(1, ...calDays.map((d) => num(d.total)));
 			const colors = ["#16191f", "rgba(214, 168, 78, 0.24)", "rgba(214, 168, 78, 0.46)", "rgba(214, 168, 78, 0.72)", pal.accent];
-			/** @param {number} v */
-			const levelOf = (v) => heatmapLevel(v, maxVal);
 			const { slots, weeks } = buildHeatmapSlots(calDays);
 			const gap = 4;
 			const sq = Math.min(16, Math.floor(((W - pad * 2) - (weeks - 1) * gap) / weeks));
@@ -120,13 +119,13 @@ export const renderFlexCard = () => {
 				const row = i % 7;
 				const x = startX + col * (sq + gap);
 				const y = hmY + row * (sq + gap);
-				ctx.fillStyle = colors[levelOf(num(entry.total))] ?? pal.accent;
+				ctx.fillStyle = colors[heatmapLevel(num(entry.total), maxVal)] ?? pal.accent;
 				ctx.beginPath();
 				ctx.roundRect(x, y, sq, sq, 2);
 				ctx.fill();
 			}
 			ctx.font = `400 11px ${mono}`;
-			ctx.fillStyle = "#777d87";
+			ctx.fillStyle = pal.ink3;
 			ctx.fillText(calDays.length > 30 ? "LAST 12 MONTHS" : "LAST 30 DAYS", startX, hmY + 7 * (sq + gap) + 14);
 			ctx.textAlign = "right";
 			ctx.fillText(`${calDays.filter((d) => num(d.total) > 0).length}/${calDays.length} ACTIVE DAYS`, startX + gridW, hmY + 7 * (sq + gap) + 14);
@@ -134,7 +133,7 @@ export const renderFlexCard = () => {
 		}
 
 		const footY = 414;
-		ctx.strokeStyle = "#262a30";
+		ctx.strokeStyle = pal.rule;
 		ctx.beginPath();
 		ctx.moveTo(pad, footY);
 		ctx.lineTo(W - pad, footY);
@@ -142,7 +141,7 @@ export const renderFlexCard = () => {
 
 		const colMid = pad + 560;
 		ctx.font = `500 12px ${sans}`;
-		ctx.fillStyle = "#777d87";
+		ctx.fillStyle = pal.ink3;
 		ctx.fillText("TOP MODELS", pad, footY + 30);
 
 		const topModels = (stats?.models || []).slice(0, 3);
@@ -152,22 +151,22 @@ export const renderFlexCard = () => {
 			const y = footY + 62 + idx * 46;
 			const name = m.model.length > 34 ? `${m.model.slice(0, 33)}…` : m.model;
 			ctx.font = `400 14px ${mono}`;
-			ctx.fillStyle = "#e8e6e3";
+			ctx.fillStyle = pal.ink;
 			ctx.fillText(name, pad, y);
 			ctx.textAlign = "right";
-			ctx.fillStyle = "#8a8f98";
+			ctx.fillStyle = pal.ink2;
 			ctx.fillText(`${Math.round(((m.total || 0) / totalTok) * 100)}%`, colMid - 120, y);
-			ctx.fillStyle = "#e8e6e3";
+			ctx.fillStyle = pal.ink;
 			ctx.fillText(compact(m.total), colMid - 36, y);
 			ctx.textAlign = "left";
 			const barW = colMid - 36 - pad;
-			ctx.fillStyle = "#1c1f24";
+			ctx.fillStyle = pal.ruleSoft;
 			ctx.fillRect(pad, y + 9, barW, 3);
-			ctx.fillStyle = "#d6a84e";
+			ctx.fillStyle = pal.accent;
 			ctx.fillRect(pad, y + 9, Math.max(4, barW * ((m.total || 0) / maxModelTok)), 3);
 		});
 
-		ctx.strokeStyle = "#1c1f24";
+		ctx.strokeStyle = pal.ruleSoft;
 		ctx.beginPath();
 		ctx.moveTo(colMid, footY + 18);
 		ctx.lineTo(colMid, H - 34);
@@ -175,16 +174,16 @@ export const renderFlexCard = () => {
 
 		const rx = colMid + 36;
 		ctx.font = `500 12px ${sans}`;
-		ctx.fillStyle = "#777d87";
+		ctx.fillStyle = pal.ink3;
 		ctx.fillText("RECORDS", rx, footY + 30);
 
 		const topProj = (stats?.projects || [])[0];
 		/** @type {readonly (readonly [string, string, string])[]} */
 		const recPairs = [
-			["STREAK", `${streaks?.current ?? 0}d`, (streaks?.current ?? 0) > 0 ? "#d6a84e" : "#e8e6e3"],
-			["LONGEST", `${streaks?.longest ?? 0}d`, "#e8e6e3"],
-			["BEST DAY", streaks?.bestDay ? `${compact(streaks.bestDay.total)} (${streaks.bestDay.date})` : "—", "#e8e6e3"],
-			["TOP PROJECT", topProj ? `${topProj.project.slice(0, 18)} · ${compact(topProj.total)}` : "—", "#e8e6e3"],
+			["STREAK", `${streakVal}d`, streakVal > 0 ? pal.accent : pal.ink],
+			["LONGEST", `${streaks?.longest ?? 0}d`, pal.ink],
+			["BEST DAY", streaks?.bestDay ? `${compact(streaks.bestDay.total)} (${streaks.bestDay.date})` : "—", pal.ink],
+			["TOP PROJECT", topProj ? `${topProj.project.slice(0, 18)} · ${compact(topProj.total)}` : "—", pal.ink],
 		];
 		recPairs.forEach(([label, val, color], idx) => {
 			const c = idx % 2;
@@ -192,7 +191,7 @@ export const renderFlexCard = () => {
 			const x = rx + c * 250;
 			const y = footY + 64 + r * 66;
 			ctx.font = `500 11px ${sans}`;
-			ctx.fillStyle = "#777d87";
+			ctx.fillStyle = pal.ink3;
 			ctx.fillText(label, x, y);
 			ctx.font = `400 18px ${mono}`;
 			ctx.fillStyle = color;

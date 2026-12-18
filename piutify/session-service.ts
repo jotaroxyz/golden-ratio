@@ -27,7 +27,7 @@ export interface SessionServiceDeps {
 export class SessionService {
   private currentContext?: ExtensionContext;
   private renderTheme!: Theme;
-  private metadataError = false;
+  private reportedError = false;
   private readonly disposers: (() => void)[] = [];
   private readonly tracker: SessionTracker;
   private readonly editor: EditorService;
@@ -35,8 +35,8 @@ export class SessionService {
   private stopEvents: (() => void) | undefined;
 
   readonly reportError = (error: unknown): void => {
-    if (!this.metadataError && this.currentContext) this.currentContext.ui.notify(`piutify: ${String(error)}`, "warning");
-    this.metadataError = true;
+    if (!this.reportedError && this.currentContext) this.currentContext.ui.notify(`piutify: ${String(error)}`, "warning");
+    this.reportedError = true;
   };
 
   constructor(private readonly deps: SessionServiceDeps) {

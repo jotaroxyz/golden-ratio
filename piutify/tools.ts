@@ -21,6 +21,7 @@ type RenderContext = Parameters<NonNullable<ToolDefinition["renderCall"]>>[2];
 type Result = AgentToolResult<unknown>;
 
 const builtinNames = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
+const isShell = (name: string) => name === "bash" || name === "powershell";
 
 function field(value: unknown, key: string): unknown {
   return value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
@@ -34,7 +35,7 @@ function colorCounts(text: string, theme: Theme): string {
 function subject(name: string, args: unknown): string {
   const path = field(args, "path") ?? field(args, "file_path");
   if (!builtinNames.has(name)) return singleLine(field(args, "command") ?? path ?? field(args, "query") ?? field(args, "pattern") ?? field(args, "action"));
-  if (name === "bash" || name === "powershell") return singleLine(field(args, "command")) || "…";
+  if (isShell(name)) return singleLine(field(args, "command")) || "…";
   if (name === "grep" || name === "find") {
     const query = singleLine(field(args, "pattern")) || "…";
     return singleLine(path) ? `${query} in ${singleLine(path)}` : query;
@@ -173,7 +174,7 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
             : context.isPartial ? theme.fg("dim", "·") : theme.fg("success", "✓");
           const toolName = singleLine(label?.name ?? name) || "Tool";
           const detail = label ? singleLine(label.detail) : subject(name, args);
-          if (!label && (name === "bash" || name === "powershell")) return `${glyph} ${theme.fg("accent", detail)}`;
+          if (!label && isShell(name)) return `${glyph} ${theme.fg("accent", detail)}`;
           const counts = editCounts.get(context.state);
           return `${glyph} ${theme.fg("accent", theme.bold(toolName))}${detail ? ` ${label ? colorCounts(detail, theme) : theme.fg("dim", detail)}` : ""}${counts ? ` ${colorCounts(counts, theme)}` : ""}`;
         };

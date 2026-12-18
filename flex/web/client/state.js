@@ -118,7 +118,7 @@ export const el = (tag, className, text) => {
 };
 
 /**
- * @param {HTMLElement | null} container
+ * @param {Element | null} container
  * @param {Element | null} target
  * @param {boolean} [animate]
  */
@@ -160,7 +160,7 @@ export const syncInk = (container, target, animate = true) => {
 export const syncSegInk = (seg, animate = true) => {
 	if (!seg) return;
 	const checked = seg.querySelector("input:checked");
-	syncInk(/** @type {HTMLElement} */ (seg), checked ? checked.closest("label") : null, animate);
+	syncInk(seg, checked ? checked.closest("label") : null, animate);
 };
 
 /** @param {boolean} [animate] */

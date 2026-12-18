@@ -5,12 +5,13 @@ export function checkBash(command: string, allowed: readonly string[]): string |
   let quote = "";
   let word = "";
   let started = false;
-  const state: { position: "empty" | "arguments" | "separator" | "required" } = { position: "empty" };
+  let position: "empty" | "arguments" | "separator" | "required" = "empty";
+  const isArguments = () => position === "arguments";
   const finishWord = (): string | undefined => {
     if (!started) return;
-    if (state.position !== "arguments") {
+    if (position !== "arguments") {
       if (!allowed.includes(word)) return `bash command is not allowed: ${word || "(empty)"}`;
-      state.position = "arguments";
+      position = "arguments";
     }
     word = "";
     started = false;
@@ -49,15 +50,15 @@ export function checkBash(command: string, allowed: readonly string[]): string |
       if (error) return error;
       const operator = command[index + 1] === char && (char === "|" || char === "&") ? char + command[++index] : char;
       if (operator === "&") return "background bash commands are unavailable with a command allowlist";
-      if (state.position !== "arguments" && operator !== "\n") return "expected a literal bash command";
-      if (state.position === "arguments") state.position = operator === ";" || operator === "\n" ? "separator" : "required";
+      if (!isArguments() && operator !== "\n") return "expected a literal bash command";
+      if (isArguments()) position = operator === ";" || operator === "\n" ? "separator" : "required";
     } else if (/\s/.test(char)) {
       const error = finishWord();
       if (error) return error;
     } else if ("<>(){}".includes(char)) {
       return "bash redirects and control syntax are unavailable with a command allowlist";
     } else {
-      if (state.position !== "arguments" && "*?[]~!=".includes(char)) return "bash command names must be literal";
+      if (!isArguments() && "*?[]~!=".includes(char)) return "bash command names must be literal";
       word += char;
       started = true;
     }
@@ -65,7 +66,7 @@ export function checkBash(command: string, allowed: readonly string[]): string |
   if (quote) return "unclosed bash quote";
   const error = finishWord();
   if (error) return error;
-  if (state.position === "empty" || state.position === "required") return "expected a literal bash command";
+  if (position === "empty" || position === "required") return "expected a literal bash command";
 }
 
 export function checkTool(capabilities: Capabilities, name: string, input: Record<string, unknown>): string | undefined {

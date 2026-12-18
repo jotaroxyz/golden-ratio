@@ -77,12 +77,9 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 				memoryFiles = { ...memoryFiles, ...data.files };
 				return { files: memoryFiles, diskStale: false };
 			}
-			cacheStamp = "";
-			return { files: memoryFiles, diskStale: true };
-		} catch {
-			cacheStamp = "";
-			return { files: memoryFiles, diskStale: true };
-		}
+		} catch {}
+		cacheStamp = "";
+		return { files: memoryFiles, diskStale: true };
 	};
 
 	const writeCache = async (cache: Cache) => {

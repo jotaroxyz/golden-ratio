@@ -190,8 +190,6 @@ export class PresenceService {
     this.stopPresence();
     this.self = undefined;
     this.presence = undefined;
-    this.presenceState = "off";
-    this.presenceError = "";
     this.reportedPresenceError = "";
   }
 

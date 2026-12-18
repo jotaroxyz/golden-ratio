@@ -62,19 +62,22 @@ const frame = (op: number, payload?: unknown): Buffer => {
 	return Buffer.concat([head, body]);
 };
 
+const pipes = (prefix: string): string[] => Array.from({ length: 10 }, (_, index) => `${prefix}discord-ipc-${index}`);
+
 /** Discord's local IPC socket, per platform and install flavour. */
 function pipePaths(): string[] {
-	if (process.platform === "win32") return Array.from({ length: 10 }, (_, index) => `\\\\.\\pipe\\discord-ipc-${index}`);
+	if (process.platform === "win32") return pipes("\\\\.\\pipe\\");
 	const bases = [process.env.XDG_RUNTIME_DIR, process.env.TMPDIR, process.env.TMP, process.env.TEMP, "/tmp"].filter(
 		(base): base is string => typeof base === "string" && !!base,
 	);
 	const dirs = new Set<string>();
 	for (const base of bases) {
-		dirs.add(base.replace(/\/$/, ""));
-		dirs.add(`${base.replace(/\/$/, "")}/snap.discord`);
-		dirs.add(`${base.replace(/\/$/, "")}/app/com.discordapp.Discord`);
+		const clean = base.replace(/\/$/, "");
+		dirs.add(clean);
+		dirs.add(`${clean}/snap.discord`);
+		dirs.add(`${clean}/app/com.discordapp.Discord`);
 	}
-	return [...dirs].flatMap((dir) => Array.from({ length: 10 }, (_, index) => `${dir}/discord-ipc-${index}`));
+	return [...dirs].flatMap((dir) => pipes(`${dir}/`));
 }
 
 type HandshakeResult = { socket: Socket; rest: Buffer };

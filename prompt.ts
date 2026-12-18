@@ -41,9 +41,9 @@ export interface AssemblyResult {
 }
 
 function ensureInputs(options: BuildSystemPromptOptions): PromptInputs {
-  const live = options as BuildSystemPromptOptions & { sections?: Record<string, string> };
-  live.sections ??= {};
-  return live as PromptInputs;
+  const inputs: BuildSystemPromptOptions & { sections?: Record<string, string> } = options;
+  inputs.sections ??= {};
+  return inputs as PromptInputs;
 }
 
 /**
@@ -205,12 +205,10 @@ function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): void 
   pi.on("context_with_system", async (event, ctx) => {
     const run = state.run;
     const adapter = state.profileAdapter;
-    if (!run || !adapter) return;
-    if (!adapter.finalize) return;
+    if (!run || !adapter?.finalize) return;
     const options = run.options;
     // Our own force from an earlier turn in the same run is not an upstream override.
-    const externalForce = options.forceSystemPrompt !== undefined && options.forceSystemPrompt !== run.ownPrompt
-      ? options.forceSystemPrompt : undefined;
+    const externalForce = options.forceSystemPrompt === run.ownPrompt ? undefined : options.forceSystemPrompt;
     const result = await adapter.finalize({ options, externalForce, ctx, messages: event.messages });
     if (!result) return;
     const base = adapter.baseOptions?.();

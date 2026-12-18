@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import type { IncomingMessage, RequestListener, Server, ServerResponse } from "node:http";
 
 const BODY_LIMIT = 256 * 1024;
+const LOOPBACK_PEERS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const RESPONSE_HEADERS = {
 	"cache-control": "no-store",
 	"x-content-type-options": "nosniff",
@@ -67,7 +68,7 @@ export function withLoopbackAuth(
 		try {
 			const peer = req.socket.remoteAddress;
 			const url = new URL(req.url || "/", "http://127.0.0.1");
-			if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(peer || "") || url.searchParams.get("token") !== token) {
+			if (!LOOPBACK_PEERS.has(peer ?? "") || url.searchParams.get("token") !== token) {
 				json(res, 403, { error: "forbidden" });
 				req.resume();
 				return;
@@ -80,8 +81,9 @@ export function withLoopbackAuth(
 				res.destroy();
 				return;
 			}
-			json(res, error instanceof HttpError ? error.status : 500, {
-				error: error instanceof HttpError ? error.message : "internal server error",
+			const httpError = error instanceof HttpError ? error : undefined;
+			json(res, httpError?.status ?? 500, {
+				error: httpError?.message ?? "internal server error",
 			});
 		}
 	}
@@ -138,6 +140,11 @@ function tokenizeScript(source: string): ScriptToken[] {
 	let parens = 0;
 	let previous = "";
 	const depth = () => braces + brackets + parens;
+	const emit = (value: string, end: number): void => {
+		tokens.push({ value, start: i, end, depth: depth() });
+		previous = value;
+		i = end;
+	};
 	const skipLineComment = () => {
 		i += 2;
 		while (i < length && source.charAt(i) !== "\n") i++;
@@ -221,9 +228,7 @@ function tokenizeScript(source: string): ScriptToken[] {
 				previous = "literal";
 				continue;
 			}
-			tokens.push({ value: char, start: i, end: i + 1, depth: depth() });
-			previous = char;
-			i++;
+			emit(char, i + 1);
 			continue;
 		}
 		if (/\s/.test(char)) {
@@ -239,33 +244,24 @@ function tokenizeScript(source: string): ScriptToken[] {
 		if (/[A-Za-z_$]/.test(char)) {
 			let end = i + 1;
 			while (end < length && /[\w$]/.test(source.charAt(end))) end++;
-			const value = source.slice(i, end);
-			tokens.push({ value, start: i, end, depth: depth() });
-			previous = value;
-			i = end;
+			emit(source.slice(i, end), end);
 			continue;
 		}
 		if (char === "{" || char === "[" || char === "(") {
-			tokens.push({ value: char, start: i, end: i + 1, depth: depth() });
+			emit(char, i + 1);
 			if (char === "{") braces++;
 			else if (char === "[") brackets++;
 			else parens++;
-			previous = char;
-			i++;
 			continue;
 		}
 		if (char === "}" || char === "]" || char === ")") {
 			if (char === "}") braces = Math.max(0, braces - 1);
 			else if (char === "]") brackets = Math.max(0, brackets - 1);
 			else parens = Math.max(0, parens - 1);
-			tokens.push({ value: char, start: i, end: i + 1, depth: depth() });
-			previous = char;
-			i++;
+			emit(char, i + 1);
 			continue;
 		}
-		tokens.push({ value: char, start: i, end: i + 1, depth: depth() });
-		previous = char;
-		i++;
+		emit(char, i + 1);
 	}
 	return tokens;
 }
@@ -299,7 +295,7 @@ function analyzeScript(source: string, label: string, declarations: Map<string, 
 		if (token.value === "export") {
 			const next = tokens[index + 1];
 			const afterAsync = tokens[index + 2];
-			const target = next && next.depth === 0 ? next.value : "";
+			const target = next?.depth === 0 ? next.value : "";
 			const asyncFunction = target === "async" && afterAsync !== undefined && afterAsync.depth === 0 && afterAsync.value === "function";
 			const allowed = DECLARATION_KEYS.has(target) || asyncFunction;
 			if (!allowed) throw new Error(`unstrippable module syntax "export ${target}" in ${label}`);
@@ -309,17 +305,11 @@ function analyzeScript(source: string, label: string, declarations: Map<string, 
 			continue;
 		}
 		if (!DECLARATION_KEYS.has(token.value) || !startsStatement(source, token, tokens[index - 1])) continue;
-		if (token.value === "function") {
+		if (token.value === "function" || token.value === "class") {
 			let cursor = index + 1;
-			if (tokens[cursor]?.value === "*") cursor++;
+			if (token.value === "function" && tokens[cursor]?.value === "*") cursor++;
 			const name = tokens[cursor];
-			if (!name || name.depth !== 0 || !IDENTIFIER.test(name.value)) throw new Error(`missing declaration name after function in ${label}`);
-			add(name.value);
-			continue;
-		}
-		if (token.value === "class") {
-			const name = tokens[index + 1];
-			if (!name || name.depth !== 0 || !IDENTIFIER.test(name.value)) throw new Error(`missing declaration name after class in ${label}`);
+			if (!name || name.depth !== 0 || !IDENTIFIER.test(name.value)) throw new Error(`missing declaration name after ${token.value} in ${label}`);
 			add(name.value);
 			continue;
 		}
@@ -389,14 +379,15 @@ export function assembleHtmlPage(options: { html: string; styles: readonly strin
 	const included = new Set<string>();
 	const basenames = new Set<string>();
 	const chunks: string[] = [];
+	const basename = (path: string): string => path.split(/[\\/]/).pop() ?? path;
 	for (const entry of options.scripts) {
 		const entryScript = typeof entry === "string" ? { path: entry } : entry;
-		const base = entryScript.path.split(/[\\/]/).pop() ?? entryScript.path;
+		const base = basename(entryScript.path);
 		if (!entryScript.path || included.has(entryScript.path) || basenames.has(base)) {
 			throw new Error(`duplicate or invalid page script: ${entryScript.path}`);
 		}
 		for (const dependency of entryScript.dependsOn ?? []) {
-			const dependencyBase = dependency.split(/[\\/]/).pop() ?? dependency;
+			const dependencyBase = basename(dependency);
 			if (!included.has(dependency) && !basenames.has(dependencyBase)) {
 				throw new Error(`page script ${entryScript.path} depends on ${dependency}, which must appear before it`);
 			}
@@ -414,8 +405,9 @@ export function assembleHtmlPage(options: { html: string; styles: readonly strin
 }
 
 export function openBrowser(url: string): boolean {
-	const command = process.platform === "win32" ? "rundll32.exe" : process.platform === "darwin" ? "open" : "xdg-open";
-	const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
+	const win = process.platform === "win32";
+	const command = win ? "rundll32.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+	const args = win ? ["url.dll,FileProtocolHandler", url] : [url];
 	try {
 		const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true });
 		child.on("error", () => {});

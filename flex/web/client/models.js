@@ -142,21 +142,17 @@ export const renderSession = () => {
 	const windows = meta.windows || [];
 	const wrap = $("windows-wrap");
 	const tbody = $("windows");
-	if (windows.length > 1) {
-		wrap.hidden = false;
-		tbody.textContent = "";
-		for (const win of windows) {
-			const tr = el("tr", win.selected ? "selected" : "");
-			tr.append(el("td", "win-proj", win.project || "—"));
-			tr.append(el("td", "", win.branch || "—"));
-			tr.append(el("td", "", win.model || "—"));
-			tr.append(el("td", "n", win.contextPercent != null ? `${win.contextPercent}%` : "—"));
-			tr.append(el("td", "n", compact(win.sessionTokens || 0)));
-			tr.append(el("td", "n", win.streaming ? "streaming" : win.selected ? "selected" : "idle"));
-			tbody.append(tr);
-		}
-	} else {
-		wrap.hidden = true;
-		tbody.textContent = "";
+	tbody.textContent = "";
+	wrap.hidden = windows.length <= 1;
+	if (windows.length <= 1) return;
+	for (const win of windows) {
+		const tr = el("tr", win.selected ? "selected" : "");
+		tr.append(el("td", "win-proj", win.project || "—"));
+		tr.append(el("td", "", win.branch || "—"));
+		tr.append(el("td", "", win.model || "—"));
+		tr.append(el("td", "n", win.contextPercent != null ? `${win.contextPercent}%` : "—"));
+		tr.append(el("td", "n", compact(win.sessionTokens || 0)));
+		tr.append(el("td", "n", win.streaming ? "streaming" : win.selected ? "selected" : "idle"));
+		tbody.append(tr);
 	}
 };

@@ -11,9 +11,10 @@ export const SUBAGENTS_SECTION = "golden_ratio_subagents";
 export const SUBAGENT_BLOCKED_TOOLS = ["delegate", "subagent"] as const;
 export const SUBAGENT_NOTE = "you are a subagent. complete the assigned task without delegating to other agents.";
 
+const ownDir = dirname(fileURLToPath(import.meta.url));
 const ownExtensions = new Set([
-  resolve(dirname(fileURLToPath(import.meta.url)), "../index.ts"),
-  resolve(dirname(fileURLToPath(import.meta.url)), "index.ts"),
+  resolve(ownDir, "../index.ts"),
+  resolve(ownDir, "index.ts"),
 ]);
 
 /** True for golden-ratio entry modules that a child session must not load again. */
@@ -22,7 +23,7 @@ export function isOwnExtension(resolvedPath: string): boolean {
 }
 
 export function isSubagentTool(name: string): boolean {
-  return (SUBAGENT_BLOCKED_TOOLS as readonly string[]).includes(name);
+  return SUBAGENT_BLOCKED_TOOLS.some((tool) => tool === name);
 }
 
 export function personaPromptSection(persona: Persona, note?: string): string {

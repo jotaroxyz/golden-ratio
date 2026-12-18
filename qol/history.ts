@@ -1,7 +1,8 @@
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { patchEditorHistory } from "../host.ts";
+import { readTextFileSync } from "../storage.ts";
 
 export function installHistory(path: string, onError: (error: unknown) => void): () => void {
   const history: string[] = [];
@@ -13,12 +14,7 @@ export function installHistory(path: string, onError: (error: unknown) => void):
     if (history.length > 100) history.shift();
   };
   let saved = "";
-  let contents = "";
-  try {
-    contents = readFileSync(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  const contents = readTextFileSync(path) ?? "";
   for (const line of contents.split("\n")) {
     let value: unknown;
     try { value = JSON.parse(line); } catch { continue; }

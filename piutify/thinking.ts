@@ -67,16 +67,19 @@ class ThinkingPanel implements Component {
 function thinkingRuns(message: Message): string[] {
   const runs: string[] = [];
   let run = "";
+  const flush = () => {
+    if (run) {
+      runs.push(sanitizeTerminal(run, 4));
+      run = "";
+    }
+  };
   for (const block of message.content) {
     if (block.type === "thinking") {
       const text = block.thinking.trim();
       if (text) run += (run ? "\n\n" : "") + text;
-    } else if (run) {
-      runs.push(sanitizeTerminal(run, 4));
-      run = "";
-    }
+    } else flush();
   }
-  if (run) runs.push(sanitizeTerminal(run, 4));
+  flush();
   return runs;
 }
 

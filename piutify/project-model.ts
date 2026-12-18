@@ -39,9 +39,9 @@ export const hash = (value: string): string => createHash("sha256").update(value
 export const recordName = (id: string): string => `${hash(id)}.json`;
 export const ackName = (id: string, completion: string): string => `${hash(`${id}\0${completion}`)}.json`;
 
-const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+export const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const timestamp = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
-const directoryPath = (value: unknown): value is string => text(value) && (value.startsWith("/") || win32.isAbsolute(value));
+export const directoryPath = (value: unknown): value is string => text(value) && (value.startsWith("/") || win32.isAbsolute(value));
 
 export function isProjectMetadata(value: unknown): value is ProjectMetadata & Record<string, unknown> {
   return isRecord(value) && directoryPath(value.cwd) && timestamp(value.updatedAt)

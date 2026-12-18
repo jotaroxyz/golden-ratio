@@ -28,30 +28,19 @@ export interface ConfigSection<T> {
   serialize(value: T): Record<string, unknown>;
 }
 
-type RegisteredSection = {
-  parse(value: unknown): unknown;
-  serialize(value: unknown): Record<string, unknown>;
-};
-
-const sections = new Map<ConfigSectionKey, RegisteredSection>();
+const sections = new Map<ConfigSectionKey, ConfigSection<unknown>>();
 
 export function defineConfigSection<K extends ConfigSectionKey>(
   key: K,
   section: ConfigSection<ConfigSectionMap[K]>,
 ): void {
-  sections.set(key, {
-    parse: (value) => section.parse(value),
-    serialize: (value) => section.serialize(value as ConfigSectionMap[K]),
-  });
+  sections.set(key, section);
 }
 
 function schemaFor<K extends ConfigSectionKey>(key: K): ConfigSection<ConfigSectionMap[K]> {
   const section = sections.get(key);
   if (!section) throw new Error(`config section schema is not registered: ${key}`);
-  return {
-    parse: (value) => section.parse(value) as ConfigSectionMap[K],
-    serialize: (value) => section.serialize(value),
-  };
+  return section as ConfigSection<ConfigSectionMap[K]>;
 }
 
 function parseConfigText(text: string | undefined): Config {
@@ -110,9 +99,8 @@ export async function updateSection<K extends ConfigSectionKey>(
   let result!: ConfigSectionMap[K];
   await updateConfig(key, (stored) => {
     if (typeof update === "function") {
-      const next = update(section.parse(stored));
-      result = next;
-      return section.serialize(next);
+      result = update(section.parse(stored));
+      return section.serialize(result);
     }
     const merged: Record<string, unknown> = Object.assign({}, stored, update);
     result = section.parse(merged);

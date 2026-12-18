@@ -97,13 +97,17 @@ export type PanelSessionRow = {
 
 export type SessionReview = { scopes: Record<SessionScopeId, SessionScopeStats>; recent: PanelSessionRow[] };
 
+const TOOL_USAGE_KEYS = ["calls", "errors", "durationMs"] as const;
+const SESSION_STRING_KEYS = ["id", "project", "label"] as const;
+const SESSION_NUMBER_KEYS = ["startedAt", "endedAt", "userMessages", "assistantMs", "longestRun", "peakContext", "compactions", "activeDays"] as const;
+
 const isToolUsage = (value: unknown): value is SessionToolUsage =>
-	isRecord(value) && ["calls", "errors", "durationMs"].every((key) => typeof value[key] === "number");
+	isRecord(value) && TOOL_USAGE_KEYS.every((key) => typeof value[key] === "number");
 
 export const isSessionSummary = (value: unknown): value is SessionSummary =>
 	isRecord(value)
-	&& ["id", "project", "label"].every((key) => typeof value[key] === "string")
-	&& ["startedAt", "endedAt", "userMessages", "assistantMs", "longestRun", "peakContext", "compactions", "activeDays"]
+	&& SESSION_STRING_KEYS.every((key) => typeof value[key] === "string")
+	&& SESSION_NUMBER_KEYS
 		.every((key) => typeof value[key] === "number")
 	&& typeof value.assistantOutput === "boolean"
 	&& isUsageTotals(value.totals)

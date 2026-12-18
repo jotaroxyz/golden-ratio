@@ -44,8 +44,7 @@ export default function flex(pi: ExtensionAPI): void {
     activity.startTimers();
     void widget.sync().catch(reportError);
     const config = activity.config();
-    if (!config.presence.enabled) return;
-    if (!isValidClientId(config.presence.clientId)) return;
+    if (!config.presence.enabled || !isValidClientId(config.presence.clientId)) return;
     void presence.syncPresence(true).catch(reportError);
   });
 

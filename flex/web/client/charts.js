@@ -38,7 +38,8 @@ export const renderMix = (animate = false) => {
 		const gap = 2;
 		const activeCount = values.filter((v) => v > 0).length;
 		const usable = Math.max(0, barW - Math.max(0, activeCount - 1) * gap);
-		const rawWidths = values.map((v) => (v > 0 && sumParts > 0 ? Math.max(2, (v / sumParts) * usable) : 0));
+		const pcts = values.map((val) => (sumParts > 0 ? (val / sumParts) * 100 : 0));
+		const rawWidths = values.map((v) => (v > 0 ? Math.max(2, (v / sumParts) * usable) : 0));
 		const rawSum = rawWidths.reduce((a, b) => a + b, 0);
 		const scale = rawSum > usable && rawSum > 0 ? usable / rawSum : 1;
 
@@ -49,7 +50,7 @@ export const renderMix = (animate = false) => {
 		let seenActive = 0;
 		MIX_BUCKETS.forEach(([, label], i) => {
 			const val = values[i] ?? 0;
-			const pct = sumParts > 0 ? (val / sumParts) * 100 : 0;
+			const pct = pcts[i] ?? 0;
 			const seg = bar.children.item(i);
 			if (!(seg instanceof HTMLElement)) return;
 			const w = val > 0 ? (rawWidths[i] ?? 0) * scale : 0;
@@ -70,7 +71,6 @@ export const renderMix = (animate = false) => {
 		grid.textContent = "";
 		MIX_BUCKETS.forEach(([, label, color], i) => {
 			const val = values[i] ?? 0;
-			const pct = sumParts > 0 ? (val / sumParts) * 100 : 0;
 			const item = el("div", "mix-item");
 			const head = el("div", "mix-item-head");
 			const swatch = el("span", "mix-swatch");
@@ -79,7 +79,7 @@ export const renderMix = (animate = false) => {
 			const row = el("div", "mix-item-val");
 			const valNode = el("span", "", compact(val));
 			valNode.title = `${full(val)} tokens`;
-			const pctNode = el("span", "mix-item-pct", sumParts > 0 ? `${pct >= 10 || pct === 0 ? Math.round(pct) : pct.toFixed(1)}%` : "0%");
+			const pctNode = el("span", "mix-item-pct", percent(pcts[i] ?? 0));
 			row.append(valNode, pctNode);
 			item.append(head, row);
 			grid.append(item);
@@ -210,6 +210,8 @@ export const RANGE_META = {
 		allTime: { margin: "all time", left: "start", right: "today", empty: "no activity recorded", unit: "day" },
 	};
 
+const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
+
 	/** @returns {ChartPoint[]} */
 	const getChartSeries = () => {
 		const stats = state?.stats;
@@ -229,15 +231,12 @@ export const RANGE_META = {
 			}));
 		}
 		const recent = stats.recentDays || [];
-		if (activePeriod === "week") {
-			const slice = recent.slice(-7);
-			return slice.map((d, i) => ({ ...d, label: d.date, current: i === slice.length - 1 }));
-		}
-		if (activePeriod === "allTime") {
-			const all = stats.allDays?.length ? stats.allDays : (stats.yearDays?.length ? stats.yearDays : recent);
-			return all.map((d, i) => ({ ...d, label: d.date, current: i === all.length - 1 }));
-		}
-		return recent.map((d, i) => ({ ...d, label: d.date, current: i === recent.length - 1 }));
+		const days = activePeriod === "week"
+			? recent.slice(-7)
+			: activePeriod === "allTime"
+				? (stats.allDays?.length ? stats.allDays : (stats.yearDays?.length ? stats.yearDays : recent))
+				: recent;
+		return days.map((d, i) => ({ ...d, label: d.date, current: i === days.length - 1 }));
 	};
 
 	/** @type {{ node: HTMLDivElement; fill: HTMLElement; point: ChartPoint }[]} */
@@ -397,7 +396,7 @@ export const RANGE_META = {
 		chart.append(hits);
 
 		focusIndex(defaultIdx);
-		const meta = RANGE_META[activePeriod] || RANGE_META.allTime;
+		const meta = rangeMeta();
 		$("axis-left").textContent = activePeriod === "allTime" ? (series[0]?.label ?? meta.left) : meta.left;
 		$("axis-right").textContent = meta.right;
 		const activeCount = stepVals.filter((v) => v > 0).length;
@@ -429,8 +428,6 @@ export const RANGE_META = {
 		if (!calDays.length) return;
 
 		const maxVal = Math.max(1, ...calDays.map((d) => num(d.total)));
-		/** @param {number} val */
-	const levelOf = (val) => heatmapLevel(val, maxVal);
 		const { slots: rawSlots, weeks } = buildHeatmapSlots(calDays);
 		let dayIdx = 0;
 		const slots = rawSlots.map((day) => (day ? { day, index: dayIdx++ } : null));
@@ -472,7 +469,7 @@ export const RANGE_META = {
 			const { day, index } = entry;
 			const val = num(day.total);
 			const sq = el("div", "hm-sq");
-			sq.dataset.level = String(levelOf(val));
+			sq.dataset.level = String(heatmapLevel(val, maxVal));
 			if (index === calDays.length - 1) sq.classList.add("today");
 			sq.title = `${day.date} · ${full(day.total)} tokens · ${cost(day.cost)}`;
 			sq.addEventListener("pointerenter", () => setReadout(day));
@@ -538,7 +535,7 @@ export const RANGE_META = {
 		let peakDayIdx = 0;
 		for (let d = 1; d < 7; d++) if (num(weekdays[d]) > num(weekdays[peakDayIdx])) peakDayIdx = d;
 		const peakDayLabel = WEEKDAY_ORDER.find(([idx]) => idx === peakDayIdx)?.[1] || "Mon";
-		const meta = RANGE_META[activePeriod] || RANGE_META.allTime;
+		const meta = rangeMeta();
 
 		const defaultReadout = () => {
 			if (totalHours <= 0) {
@@ -659,7 +656,7 @@ export const RANGE_META = {
 		$("heatmap-wrap").hidden = !isHeatmap;
 		$("rhythm-wrap").hidden = !isRhythm;
 		$("chart-axis").classList.toggle("no-scale", isHeatmap || isRhythm);
-		$("chart-margin-note").textContent = (RANGE_META[activePeriod] || RANGE_META.allTime).margin;
+		$("chart-margin-note").textContent = rangeMeta().margin;
 
 		if (!isRhythm) {
 			$("rhythm-wrap").textContent = "";

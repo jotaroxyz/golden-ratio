@@ -40,8 +40,10 @@ class Transcript {
   invalidate(): void { this.content.invalidate(); }
 }
 
-const STATUS: Record<Child["status"], string> = {
-  idle: "○", running: "●", done: "✓", paused: "Ⅱ", interrupted: "!", error: "×",
+const STATUS: Record<Child["status"], { icon: string; color: Parameters<Theme["fg"]>[0] }> = {
+  idle: { icon: "○", color: "muted" }, running: { icon: "●", color: "muted" },
+  done: { icon: "✓", color: "success" }, paused: { icon: "Ⅱ", color: "muted" },
+  interrupted: { icon: "!", color: "muted" }, error: { icon: "×", color: "error" },
 };
 
 export class SubagentsWindow implements Component {
@@ -85,7 +87,8 @@ export class SubagentsWindow implements Component {
       truncatePrimary: ({ item, maxWidth, isSelected }) => {
         const child = byId.get(item.value)!;
         const prefix = isSelected ? "→ " : "";
-        const icon = this.theme.fg(child.status === "done" ? "success" : child.status === "error" ? "error" : "muted", STATUS[child.status]);
+        const mark = STATUS[child.status];
+        const icon = this.theme.fg(mark.color, mark.icon);
         const personaWidth = maxWidth >= 22 ? Math.min(12, Math.floor(maxWidth * 0.4)) : 0;
         const nameWidth = Math.max(0, maxWidth - visibleWidth(prefix) - 2 - (personaWidth ? personaWidth + 1 : 0));
         const name = truncateToWidth(child.id, nameWidth, "…", true);
@@ -207,7 +210,8 @@ export class SubagentsWindow implements Component {
     const thumbSize = Math.max(1, Math.floor(this.pageSize * this.pageSize / Math.max(1, right.length)));
     const thumbStart = Math.round((this.scroll / Math.max(1, maximum)) * (this.pageSize - thumbSize));
     for (let index = 0; index < this.pageSize; index++) {
-      const scrollbar = maximum ? this.theme.fg(index >= thumbStart && index < thumbStart + thumbSize ? "muted" : "dim", index >= thumbStart && index < thumbStart + thumbSize ? "┃" : "│") : " ";
+      const inThumb = index >= thumbStart && index < thumbStart + thumbSize;
+      const scrollbar = maximum ? this.theme.fg(inThumb ? "muted" : "dim", inThumb ? "┃" : "│") : " ";
       const content = right.length ? right[this.scroll + index] ?? "" : index === Math.floor(this.pageSize / 2) ? this.theme.fg("dim", "no messages") : "";
       lines.push(columns(` ${fit(left[index] ?? "", Math.max(0, this.leftWidth - 2))} `, ` ${fit(content, textWidth)} ${scrollbar}`));
     }
@@ -222,7 +226,7 @@ export class SubagentsWindow implements Component {
     } else {
       const navigation = this.leftWidth >= 26 ? "↑↓ select · tab focus" : this.leftWidth >= 16 ? "↑↓ · tab focus" : "tab";
       const stop = this.selected?.run ? " · i interrupt" : "";
-      const controls = rightWidth >= 60 ? `pgup/pgdn scroll · r resume${stop} · esc close` : rightWidth >= 44 ? `r resume${stop} · esc close` : rightWidth >= 32 ? `r resume${stop} · esc close` : `r${this.selected?.run ? " · i" : ""} · esc`;
+      const controls = rightWidth >= 60 ? `pgup/pgdn scroll · r resume${stop} · esc close` : rightWidth >= 32 ? `r resume${stop} · esc close` : `r${this.selected?.run ? " · i" : ""} · esc`;
       lines.push(border("╰") + borderText(this.theme, this.leftWidth, label(navigation))
         + border("┴") + borderText(this.theme, rightWidth, label(this.error || controls)) + border("╯"));
     }

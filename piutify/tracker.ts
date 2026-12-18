@@ -22,22 +22,6 @@ export class SessionTracker {
     });
   }
 
-  get tracking(): boolean {
-    return this.facts.snapshot().tracking;
-  }
-
-  get working(): boolean {
-    return this.facts.snapshot().working;
-  }
-
-  get elapsedMs(): number {
-    return this.facts.snapshot().elapsedMs;
-  }
-
-  get turnCount(): number {
-    return this.facts.snapshot().turns;
-  }
-
   dispose(): void {
     this.offSettled();
     this.offShutdown();

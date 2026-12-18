@@ -60,6 +60,8 @@ export function createFooter(deps: FooterDependencies) {
   let sidebarUsageKey: string | undefined;
   let sidebarUsage = "";
   let sidebarSignature = "";
+  const statusText = () => [...footerData.getExtensionStatuses().values()].filter(Boolean).join(" · ");
+  const modelText = (model: ReturnType<typeof facts.snapshot>["model"]) => model?.name ?? model?.id ?? "no model";
 
   const refresh = () => {
     if (!sidebar.visible()) return;
@@ -75,10 +77,10 @@ export function createFooter(deps: FooterDependencies) {
       elapsed: snapshot.elapsedMs,
       working: snapshot.working,
       turns: snapshot.turns,
-      model: model?.name ?? model?.id ?? "no model",
+      model: modelText(model),
       thinking: snapshot.thinking,
       context: sidebarUsage,
-      statuses: [...footerData.getExtensionStatuses().values()].filter(Boolean).join(" · "),
+      statuses: statusText(),
       projects: sidebar.rows,
     };
     const signature = JSON.stringify([
@@ -118,11 +120,11 @@ export function createFooter(deps: FooterDependencies) {
       if (terminal.restoreTerminal && !tui.getShowHardwareCursor()) tui.setShowHardwareCursor(true);
       if (sidebar.visible()) { refresh(); return []; }
       sidebar.unfocus();
-      const statuses = [...footerData.getExtensionStatuses().values()].filter(Boolean).join(" · ");
+      const statuses = statusText();
       const snapshot = facts.snapshot();
       const level = snapshot.thinking;
       const model = snapshot.model;
-      const modelLabel = model?.name ?? model?.id ?? "no model";
+      const modelLabel = modelText(model);
       const key = `${ctx.sessionManager.getSessionId()}:${ctx.sessionManager.getLeafId()}:${model?.provider}/${model?.id}`;
       if (key !== usageKey) {
         usageKey = key;

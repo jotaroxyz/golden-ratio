@@ -37,16 +37,18 @@ export function createPresenceLock(lockPath: () => string, pid = process.pid): P
   return {
     claim(): boolean {
       const path = lockPath();
+      const settle = (owned: boolean): boolean => {
+        ownsLock = owned;
+        return owned;
+      };
       const owner = lockPid(path);
       if (owner === pid) {
         // Refreshing our own lock doubles as the liveness heartbeat other windows check.
         try { writeFileSync(path, String(pid), { mode: 0o600 }); } catch {}
-        ownsLock = true;
-        return true;
+        return settle(true);
       }
       if (owner !== undefined && isAlive(owner) && lockFresh(path, PRESENCE_LOCK_STALE_MS)) {
-        ownsLock = false;
-        return false;
+        return settle(false);
       }
       if (owner !== undefined) {
         try { unlinkSync(path); } catch {}
@@ -56,15 +58,9 @@ export function createPresenceLock(lockPath: () => string, pid = process.pid): P
         // Exclusive create is the claim; two processes cannot both win.
         writeFileSync(path, String(pid), { flag: "wx", mode: 0o600 });
       } catch {
-        ownsLock = false;
-        return false;
+        return settle(false);
       }
-      if (lockPid(path) !== pid) {
-        ownsLock = false;
-        return false;
-      }
-      ownsLock = true;
-      return true;
+      return settle(lockPid(path) === pid);
     },
     release(): void {
       if (!ownsLock) return;
@@ -84,16 +80,14 @@ export function createPresenceLock(lockPath: () => string, pid = process.pid): P
 export async function withFileLock<T>(lockPath: string, run: () => Promise<T>): Promise<T> {
   await mkdir(dirname(lockPath), { recursive: true });
   const deadline = Date.now() + LOCK_WAIT_MS;
-  let acquired = false;
-  while (!acquired) {
+  for (;;) {
     try {
       const handle = await open(lockPath, "wx", 0o600);
       try { await handle.writeFile(String(process.pid)); } finally { await handle.close(); }
-      acquired = true;
+      break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      let stale = false;
-      try { stale = Date.now() - (await stat(lockPath)).mtimeMs > LOCK_STALE_MS; } catch {}
+      const stale = await stat(lockPath).then((info) => Date.now() - info.mtimeMs > LOCK_STALE_MS, () => false);
       if (stale) {
         await rm(lockPath, { force: true });
         continue;
@@ -192,27 +186,33 @@ export class JsonDirectory {
       else if (name.endsWith(".json")) this.changed.add(name);
     });
     this.watcher = watcher;
-    watcher.on("error", () => {
-      if (this.watcher !== watcher) return;
+    const detach = (): boolean => {
+      if (this.watcher !== watcher) return false;
       this.watcher = undefined;
       this.scan = true;
-      watcher.close();
+      return true;
+    };
+    watcher.on("error", () => {
+      if (detach()) watcher.close();
     });
     watcher.on("close", () => {
-      if (this.watcher === watcher) {
-        this.watcher = undefined;
-        this.scan = true;
-      }
+      detach();
     });
+  }
+
+  private flushScan(): boolean {
+    if (!this.scan) return false;
+    this.scan = false;
+    for (const name of this.cache.keys()) this.changed.add(name);
+    return true;
   }
 
   async all(): Promise<Map<string, { stamp?: string; value: unknown }>> {
     if (!this.closed) {
+      const scanned = this.flushScan();
       const changed = new Set(this.changed);
       this.changed.clear();
-      if (this.scan) {
-        this.scan = false;
-        for (const name of this.cache.keys()) changed.add(name);
+      if (scanned) {
         for (const entry of await directoryEntries(this.directory)) {
           if (entry.isFile() && entry.name.endsWith(".json")) changed.add(entry.name);
         }
@@ -224,10 +224,7 @@ export class JsonDirectory {
 
   async get(name: string): Promise<unknown> {
     if (!this.closed) {
-      if (this.scan) {
-        this.scan = false;
-        for (const cached of this.cache.keys()) this.changed.add(cached);
-      }
+      this.flushScan();
       const changed = this.changed.delete(name);
       if (!this.cache.has(name) || changed) await this.load(name);
     }
@@ -252,8 +249,8 @@ export class JsonDirectory {
 
   private async signature(path: string): Promise<string | undefined> {
     const info = await stat(path, { bigint: true }).catch(() => undefined);
-    return info && !info.isDirectory() && !info.isFile() ? undefined
-      : info && `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}:${info.size}`;
+    if (!info || (!info.isDirectory() && !info.isFile())) return undefined;
+    return `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}:${info.size}`;
   }
 
   private async read(path: string): Promise<unknown> {

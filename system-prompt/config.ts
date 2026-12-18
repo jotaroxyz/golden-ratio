@@ -33,8 +33,8 @@ function historyOf(section: unknown): StoredRevision[] {
   });
 }
 
-function documentOf(config: PromptConfig, history: StoredRevision[]): PromptDocument {
-  return { config, revision: revisionOf(config), history: history.map(({ id, at, name }) => ({ id, at, name })) };
+function documentOf(config: PromptConfig, history: StoredRevision[], revision = revisionOf(config)): PromptDocument {
+  return { config, revision, history: history.map(({ id, at, name }) => ({ id, at, name })) };
 }
 
 function parseSection(section: unknown): SystemPromptSection {
@@ -71,9 +71,11 @@ export async function saveConfig(value: unknown): Promise<PromptDocument> {
   let result!: PromptDocument;
   await updateSection("system-prompt", (section) => {
     const previous = section.config;
-    if (value.revision !== revisionOf(previous)) throw new ConfigError(409, "configuration changed in another editor; reload saved settings or keep your draft before applying");
+    const previousRevision = revisionOf(previous);
+    const revision = revisionOf(config);
+    if (value.revision !== previousRevision) throw new ConfigError(409, "configuration changed in another editor; reload saved settings or keep your draft before applying");
     let history = section.history;
-    if (revisionOf(config) !== revisionOf(previous)) {
+    if (revision !== previousRevision) {
       const name = previous.profiles.find((profile) => profile.id === previous.active)!.name;
       history = [
         { id: randomUUID(), at: new Date().toISOString(), name: previous.enabled ? name : `${name} · Pi default`, config: previous },
@@ -85,7 +87,7 @@ export async function saveConfig(value: unknown): Promise<PromptDocument> {
         return index === 0 || bytes <= 4 * 1024 * 1024;
       });
     }
-    result = documentOf(config, history);
+    result = documentOf(config, history, revision);
     return { config, history };
   });
   return result;

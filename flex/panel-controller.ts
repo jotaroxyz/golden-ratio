@@ -4,7 +4,7 @@ import type { SessionFacts } from "../session-facts.ts";
 import { isRecord } from "../util.ts";
 import { openBrowser } from "../web.ts";
 import type { FlexActivity } from "./activity-service.ts";
-import { generateWidgetKey, sanitizeConfig } from "./config.ts";
+import { sanitizeConfig, withGeneratedWidgetKey } from "./config.ts";
 import { buildPanelState } from "./panel-state.ts";
 import type { PresenceService } from "./presence-service.ts";
 import { selectProcess } from "./processes.ts";
@@ -58,10 +58,13 @@ export class PanelController {
     this.deps.activity.reloadConfig();
     const config = this.deps.activity.config();
     const patch = isRecord(body) ? body : {};
-    const presencePatch = isRecord(patch.presence) ? { ...config.presence, ...patch.presence } : config.presence;
-    const widgetPatch = isRecord(patch.widget) ? { ...config.widget, ...patch.widget } : config.widget;
     const next = sanitizeConfig(
-      { source: config.source, presence: presencePatch, widget: widgetPatch, usage: patch.usage ?? config.usage },
+      {
+        ...config,
+        presence: { ...config.presence, ...(isRecord(patch.presence) ? patch.presence : {}) },
+        widget: { ...config.widget, ...(isRecord(patch.widget) ? patch.widget : {}) },
+        usage: patch.usage ?? config.usage,
+      },
       config,
     );
     await this.deps.activity.applyConfig(next);
@@ -81,16 +84,16 @@ export class PanelController {
     const action = isRecord(body) ? body.action : undefined;
     if (action !== "regenerate") return { ok: false, error: "unknown action" };
     const config = this.deps.activity.config();
-    await this.deps.activity.applyConfig(sanitizeConfig({ ...config, widget: { ...config.widget, key: generateWidgetKey() } }, config));
+    await this.deps.activity.applyConfig(withGeneratedWidgetKey(config));
     return { ok: true, key: this.deps.activity.config().widget.key };
   }
 
   async open(ctx: ExtensionCommandContext): Promise<void> {
     void this.deps.activity.store.get().catch(() => {});
-    let panel = this.panel;
-    if (panel?.closed()) panel = undefined;
-    if (!panel) {
-      panel = await startPanel({
+    const existing = this.panel;
+    const panel = existing && !existing.closed()
+      ? existing
+      : await startPanel({
         state: () => this.panelState(),
         save: (body) => this.panelSave(body),
         source: (body) => this.panelSource(body),
@@ -100,7 +103,6 @@ export class PanelController {
           void this.deps.presence.syncPresence(true).catch(this.deps.reportError);
         },
       });
-    }
     this.panel = panel;
     const url = panel.url;
     ctx.ui.notify(openBrowser(url) ? `flex panel opened · ${url}` : `open ${url}`, "info");

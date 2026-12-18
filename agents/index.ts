@@ -59,9 +59,11 @@ export default function agents(pi: ExtensionAPI): void {
     return isAbsolute(value) ? value : resolve(getAgentDir(), value);
   };
 
+  const findMain = (name?: string) => name ? mainPersonas(personas).find((candidate) => candidate.name === name) : undefined;
+
   function resolved(): { persona?: Persona; unavailable?: string } {
     if (!state.name) return {};
-    const persona = mainPersonas(personas).find((candidate) => candidate.name === state.name);
+    const persona = findMain(state.name);
     return persona ? { persona } : { unavailable: state.name };
   }
 
@@ -69,20 +71,21 @@ export default function agents(pi: ExtensionAPI): void {
 
   function applyState(next: PersonaState, ctx: ExtensionContext): void {
     const { name, previousTools } = next;
-    const persona = name ? mainPersonas(personas).find((candidate) => candidate.name === name) : undefined;
+    const persona = findMain(name);
     if (!name) {
       if (previousTools) setTools(previousTools);
       state = {};
       unavailableNotified = "";
-    } else if (persona?.tools) {
-      state = { name, previousTools: previousTools ?? pi.getActiveTools() };
-      setTools(persona.tools);
-      unavailableNotified = "";
     } else if (persona) {
       // A persona without a tool list is a filter that does not narrow anything, so the host set is authoritative.
-      state = { name };
-      if (previousTools) setTools(previousTools);
       unavailableNotified = "";
+      if (persona.tools) {
+        state = { name, previousTools: previousTools ?? pi.getActiveTools() };
+        setTools(persona.tools);
+      } else {
+        state = { name };
+        if (previousTools) setTools(previousTools);
+      }
     } else {
       state = { ...(previousTools ? { previousTools } : {}), name };
       setTools([]);
@@ -100,7 +103,7 @@ export default function agents(pi: ExtensionAPI): void {
   }
 
   function apply(name: string | undefined, ctx: ExtensionContext): void {
-    const persona = name ? mainPersonas(personas).find((candidate) => candidate.name === name) : undefined;
+    const persona = findMain(name);
     if (name && !persona) throw new Error(`unknown main persona: ${name}`);
     // Only a persona that declares tools needs a restore baseline; clearing it restores that baseline.
     const previousTools = persona?.tools ? state.previousTools ?? pi.getActiveTools() : state.previousTools;

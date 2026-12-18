@@ -1,14 +1,11 @@
 import { open, readdir, stat } from "node:fs/promises";
-import { join, win32 } from "node:path";
+import { join } from "node:path";
 import { projectKey } from "../paths.ts";
 import { readJsonFile, writeJsonFile } from "../storage.ts";
 import { isRecord } from "../util.ts";
-import { hash, isProjectMetadata, type ProjectMetadata } from "./project-model.ts";
+import { directoryPath, hash, isProjectMetadata, text, type ProjectMetadata } from "./project-model.ts";
 
 const entries = (path: string) => readdir(path, { withFileTypes: true }).catch(() => []);
-
-const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
-const cwd = (value: unknown): value is string => text(value) && (value.startsWith("/") || win32.isAbsolute(value));
 
 async function historical(directory: string): Promise<ProjectMetadata | undefined> {
   let newest: { file: string; updatedAt: number } | undefined;
@@ -29,7 +26,7 @@ async function historical(directory: string): Promise<ProjectMetadata | undefine
       const end = header.indexOf("\n");
       if (end < 0 && bytesRead === buffer.length) return undefined;
       const value: unknown = JSON.parse(end < 0 ? header : header.slice(0, end));
-      if (isRecord(value) && value.type === "session" && text(value.id) && cwd(value.cwd)
+      if (isRecord(value) && value.type === "session" && text(value.id) && directoryPath(value.cwd)
         && text(value.timestamp) && Number.isFinite(Date.parse(value.timestamp))) return { ...newest, cwd: value.cwd };
     } finally { await handle.close(); }
   } catch { /* incomplete or inaccessible history is optional. */ }

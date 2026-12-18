@@ -4,17 +4,21 @@ import { clockTime, compactTokens, formatCost } from "../format.ts";
 import { contributeSettings } from "../settings.ts";
 import type { SessionFacts } from "../session-facts.ts";
 import type { FlexActivity } from "./activity-service.ts";
-import { generateWidgetKey, isValidClientId, sanitizeConfig } from "./config.ts";
+import { isValidClientId, sanitizeConfig, withGeneratedWidgetKey } from "./config.ts";
 import type { PanelController } from "./panel-controller.ts";
 import { selectProcess, type PresenceState } from "./processes.ts";
 import type { PresenceService } from "./presence-service.ts";
-import { showUsage, usageText } from "./view.ts";
+import { showUsage } from "./view.ts";
 import type { WidgetService } from "./widget-service.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 
 const SUBCOMMANDS = ["open", "panel", "web", "usage", "stats", "on", "off", "status", "reconnect", "refresh", "widget", "help"] as const;
 
 const isInteractive = (ctx: ExtensionContext): boolean => ctx.mode === "tui" || ctx.mode === "rpc";
+
+const WIDGET_ACTION: Record<string, "on" | "off" | "key"> = {
+  on: "on", enable: "on", off: "off", disable: "off", key: "key", regenerate: "key",
+};
 
 export interface FlexCommandDeps {
   facts: SessionFacts;
@@ -71,7 +75,7 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): v
             await panel.open(ctx);
             return;
           }
-          ctx.ui.notify(usageText(await activity.store.get(), activity.config(), presence.publicState()).replace(/\n+/g, " · "), "info");
+          await showUsage(ctx, await activity.store.get(), activity.config(), presence.publicState());
           return;
         case "usage":
         case "stats":
@@ -105,15 +109,15 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): v
           ctx.ui.notify(describeStatus(await activity.store.get()), "info");
           return;
         case "widget": {
-          if (arg === "on" || arg === "enable") {
+          const action = arg ? WIDGET_ACTION[arg] : undefined;
+          if (action === "on") {
             await widget.setEnabled(true);
             ctx.ui.notify(`flex: ${widget.statusText()} · tunnel port ${activity.config().widget.port} and paste the https URL into the widget site`, "info");
-          } else if (arg === "off" || arg === "disable") {
+          } else if (action === "off") {
             await widget.setEnabled(false);
             ctx.ui.notify("flex: widget off", "info");
-          } else if (arg === "key" || arg === "regenerate") {
-            const current = activity.config();
-            await activity.applyConfig(sanitizeConfig({ ...current, widget: { ...current.widget, key: generateWidgetKey() } }, current));
+          } else if (action === "key") {
+            await activity.applyConfig(withGeneratedWidgetKey(activity.config()));
             ctx.ui.notify(`flex: widget key rotated · ${widget.statusText()}`, "info");
           } else {
             ctx.ui.notify(`flex: ${widget.statusText()} · tunnel port ${activity.config().widget.port} (cloudflared/ngrok) and use the same path with ?key=`, "info");

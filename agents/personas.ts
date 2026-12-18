@@ -1,6 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "../util.ts";
 
 export interface Capabilities {
   tools: string[] | null;
@@ -15,11 +16,12 @@ export interface Persona extends Capabilities {
 }
 
 export function parseCapabilities(value: unknown): Capabilities {
-  if (value == null || value === "" || (typeof value === "string" && !value.trim())) {
+  if (value == null || (typeof value === "string" && !value.trim())) {
     return { tools: null, bash: null };
   }
   if (typeof value !== "string") throw new Error("tools must be a string");
-  if (value.trim() === "all") return { tools: null, bash: null };
+  const trimmed = value.trim();
+  if (trimmed === "all") return { tools: null, bash: null };
   const tools: string[] = [];
   let bash: string[] | null = null;
   const entry = /([a-zA-Z_][\w:.-]*)(?:\(([^()]*)\))?/y;
@@ -58,9 +60,7 @@ export function parsePersona(name: string, source: string): Persona {
     throw new Error("unclosed frontmatter");
   }
   const { frontmatter, body } = parseFrontmatter(text);
-  if (typeof frontmatter !== "object" || Array.isArray(frontmatter)) {
-    throw new Error("frontmatter must be a mapping");
-  }
+  if (!isRecord(frontmatter)) throw new Error("frontmatter must be a mapping");
   const extra = Object.keys(frontmatter).filter((key) => !["description", "mode", "tools"].includes(key));
   if (extra.length) throw new Error(`unknown fields: ${extra.join(", ")}`);
   const mode = frontmatter.mode == null || frontmatter.mode === "" ? "agent" : frontmatter.mode;

@@ -159,7 +159,7 @@ export function buildPanelState(input: {
 						allTime: models,
 					}
 				: undefined,
-			modelCount: Object.keys(modelMap).length,
+			modelCount: models.length,
 			projects,
 			projectsByPeriod: projectsByPeriod
 				? {

@@ -11,6 +11,7 @@ export interface PiutifyConfig {
 
 const defaults: PiutifyConfig = { sidebar: false, centerConversation: false, conversationWidth: 100, minimalPrompt: true, toolPreviews: true };
 const validWidth = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+const bool = (value: unknown, fallback: boolean): boolean => typeof value === "boolean" ? value : fallback;
 
 export function parseConversationWidth(value: string): number {
   const width = Number(value);
@@ -22,11 +23,11 @@ export const piutifyConfigSchema: ConfigSection<PiutifyConfig> = {
   parse(value) {
     const stored = isRecord(value) ? value : {};
     return {
-      sidebar: typeof stored.sidebar === "boolean" ? stored.sidebar : defaults.sidebar,
-      centerConversation: typeof stored.centerConversation === "boolean" ? stored.centerConversation : defaults.centerConversation,
+      sidebar: bool(stored.sidebar, defaults.sidebar),
+      centerConversation: bool(stored.centerConversation, defaults.centerConversation),
       conversationWidth: validWidth(stored.conversationWidth) ? stored.conversationWidth : defaults.conversationWidth,
-      minimalPrompt: typeof stored.minimalPrompt === "boolean" ? stored.minimalPrompt : defaults.minimalPrompt,
-      toolPreviews: typeof stored.toolPreviews === "boolean" ? stored.toolPreviews : defaults.toolPreviews,
+      minimalPrompt: bool(stored.minimalPrompt, defaults.minimalPrompt),
+      toolPreviews: bool(stored.toolPreviews, defaults.toolPreviews),
     };
   },
   serialize: (value) => ({

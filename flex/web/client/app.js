@@ -4,6 +4,18 @@
 /** @param {unknown} error */
 const errorMessage = (error) => error instanceof Error ? error.message : String(error);
 
+/** @param {unknown} error */
+const reportError = (error) => setBar("error", errorMessage(error));
+
+/** @template {{ ok?: boolean; error?: string }} T @param {T} result @param {string} fallback @returns {T} */
+const okResult = (result, fallback) => {
+	if (result.ok === false) throw new Error(result.error || fallback);
+	return result;
+};
+
+/** @param {(blob: Blob) => void} handle */
+const cardBlob = (handle) => $("card-canvas").toBlob((blob) => { if (blob) handle(blob); }, "image/png");
+
 export const loadState = async (keepForm = false) => {
 		state = await api("/api/state");
 		if (!keepForm) {
@@ -37,7 +49,7 @@ export const loadState = async (keepForm = false) => {
 		setBar("dirty", "saving…");
 		try {
 			const result = await api("/api/config", { presence: readForm(), widget: readWidget(), usage: state?.usage });
-			if (result.ok === false) throw new Error(result.error || "save failed");
+			okResult(result, "save failed");
 			saving = false;
 			if (editGeneration === generation) {
 				dirty = false;
@@ -50,29 +62,33 @@ export const loadState = async (keepForm = false) => {
 			}
 		} catch (error) {
 			saving = false;
-			setBar("error", errorMessage(error));
+			reportError(error);
 		}
 	};
 
+	const onFieldEdit = () => {
+		edit();
+		renderPreview("input");
+	};
 	for (const field of fields) {
-		field.addEventListener("input", () => { edit(); renderPreview("input"); });
-		field.addEventListener("change", () => { edit(); renderPreview("input"); });
+		field.addEventListener("input", onFieldEdit);
+		field.addEventListener("change", onFieldEdit);
 	}
 	const widgetFieldIds = /** @type {("widget-enabled" | "widget-port" | "widget-key")[]} */ (["widget-enabled", "widget-port", "widget-key"]);
+	const onWidgetEdit = () => edit();
 	for (const id of widgetFieldIds) {
-		$(id).addEventListener("input", () => edit());
-		$(id).addEventListener("change", () => edit());
+		$(id).addEventListener("input", onWidgetEdit);
+		$(id).addEventListener("change", onWidgetEdit);
 	}
 	$("widget-url").addEventListener("click", () => $("widget-url").select());
 	$("widget-regenerate").addEventListener("click", async () => {
 		try {
-			const result = await api("/api/widget", { action: "regenerate" });
-			if (result.ok === false) throw new Error(result.error || "could not rotate the key");
+			const result = okResult(await api("/api/widget", { action: "regenerate" }), "could not rotate the key");
 			const key = result.key;
 			if (key) $("widget-key").value = key;
 			await loadState(dirty);
 		} catch (error) {
-			setBar("error", errorMessage(error));
+			reportError(error);
 		}
 	});
 	for (const radio of radios) {
@@ -129,8 +145,7 @@ export const loadState = async (keepForm = false) => {
 		if (event.target === $("card-modal")) closeCardModal();
 	});
 	$("card-download").addEventListener("click", () => {
-		$("card-canvas").toBlob((blob) => {
-			if (!blob) return;
+		cardBlob((blob) => {
 			const url = URL.createObjectURL(blob);
 			const link = document.createElement("a");
 			link.href = url;
@@ -138,11 +153,10 @@ export const loadState = async (keepForm = false) => {
 			link.click();
 			setTimeout(() => URL.revokeObjectURL(url), 1000);
 			$("card-status").textContent = "downloaded png";
-		}, "image/png");
+		});
 	});
 	$("card-copy").addEventListener("click", () => {
-		$("card-canvas").toBlob(async (blob) => {
-			if (!blob) return;
+		cardBlob(async (blob) => {
 			try {
 				if (!navigator.clipboard || typeof ClipboardItem === "undefined") throw new Error("clipboard unsupported");
 				await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
@@ -150,7 +164,7 @@ export const loadState = async (keepForm = false) => {
 			} catch {
 				$("card-status").textContent = "clipboard unavailable — use download png";
 			}
-		}, "image/png");
+		});
 	});
 	for (const radio of sourceRadios) {
 		radio.addEventListener("change", async () => {
@@ -158,10 +172,10 @@ export const loadState = async (keepForm = false) => {
 			syncSegInk(radio.closest(".seg"), true);
 			try {
 				const result = await api("/api/source", { source: radio.value });
-				if (result.ok === false) throw new Error(result.error || "could not switch source");
+				okResult(result, "could not switch source");
 				await loadState(dirty);
 			} catch (error) {
-				setBar("error", errorMessage(error));
+				reportError(error);
 			}
 		});
 	}
@@ -182,7 +196,7 @@ export const loadState = async (keepForm = false) => {
 			await loadState(dirty);
 			if (!dirty) setBar("hidden", "");
 		} catch (error) {
-			setBar("error", errorMessage(error));
+			reportError(error);
 		}
 	});
 	$("reconnect").addEventListener("click", async () => {
@@ -190,7 +204,7 @@ export const loadState = async (keepForm = false) => {
 			await api("/api/reconnect", {});
 			setTimeout(() => loadState(dirty).catch(() => {}), 1500);
 		} catch (error) {
-			setBar("error", errorMessage(error));
+			reportError(error);
 		}
 	});
 	document.addEventListener("keydown", (event) => {

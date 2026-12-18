@@ -38,10 +38,7 @@ function userMessageText(message: TranscriptMessage): string {
   const content: unknown = (message as { content?: unknown }).content;
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  return content.flatMap((part: unknown) => {
-    if (!isRecord(part)) return ["[image]"];
-    return [part.type === "text" && typeof part.text === "string" ? part.text : "[image]"];
-  }).join("\n");
+  return content.map((part: unknown) => isRecord(part) && part.type === "text" && typeof part.text === "string" ? part.text : "[image]").join("\n");
 }
 
 
@@ -85,13 +82,12 @@ export class TranscriptRenderer {
         container.addChild(assistant);
         for (const part of message.content) {
           if (part.type !== "toolCall") continue;
-          const existing = this.tools.get(part.id);
-          const tool = existing ?? new ToolExecutionComponent(
+          let tool = this.tools.get(part.id);
+          if (tool) tool.updateArgs(part.arguments);
+          else this.tools.set(part.id, tool = new ToolExecutionComponent(
             part.name, part.id, part.arguments, { showImages: false },
             context.resolveTool?.(part.name), this.options.tui, context.cwd,
-          );
-          if (!existing) this.tools.set(part.id, tool);
-          else tool.updateArgs(part.arguments);
+          ));
           if (!streaming) tool.setArgsComplete();
           container.addChild(tool);
         }

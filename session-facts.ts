@@ -43,10 +43,6 @@ export interface SessionFactEvents {
 
 type FactListener<K extends keyof SessionFactEvents> = (event: SessionFactEvents[K]) => void | Promise<void>;
 
-function isInteractive(mode: SessionMode): boolean {
-  return mode === "tui" || mode === "rpc";
-}
-
 /** Shared session state and event fan-out, installed once per ExtensionAPI. */
 export class SessionFacts {
   private readonly listeners: { [K in keyof SessionFactEvents]: Set<FactListener<K>> } = {
@@ -173,7 +169,7 @@ export class SessionFacts {
     this.currentContext = ctx;
     this.cwd = ctx.cwd;
     this.mode = ctx.mode;
-    this.interactive = this.active && isInteractive(ctx.mode);
+    this.interactive = this.active && (ctx.mode === "tui" || ctx.mode === "rpc");
     const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]>;
     if (typeof manager.getSessionId === "function") this.sessionId = manager.getSessionId();
     if (typeof manager.getSessionName === "function") this.sessionName = manager.getSessionName() ?? "";
@@ -194,13 +190,15 @@ export class SessionFacts {
     return this.emit("session_start", { ctx });
   }
 
+  private checkpointRun(): boolean {
+    if (this.runStarted === undefined) return false;
+    this.elapsed += Math.max(0, Date.now() - this.runStarted);
+    this.runStarted = undefined;
+    return true;
+  }
+
   private handleSessionShutdown(ctx: ExtensionContext | undefined): void | Promise<void> {
-    let finalized = false;
-    if (this.runStarted !== undefined) {
-      this.elapsed += Math.max(0, Date.now() - this.runStarted);
-      this.runStarted = undefined;
-      finalized = true;
-    }
+    const finalized = this.checkpointRun();
     const eventContext = ctx ?? this.currentContext;
     this.active = false;
     this.interactive = false;
@@ -222,12 +220,7 @@ export class SessionFacts {
 
   private handleAgentSettled(aborted: boolean, ctx: ExtensionContext): void | Promise<void> {
     this.syncContext(ctx);
-    let checkpoint = false;
-    if (this.runStarted !== undefined) {
-      this.elapsed += Math.max(0, Date.now() - this.runStarted);
-      this.runStarted = undefined;
-      checkpoint = true;
-    }
+    const checkpoint = this.checkpointRun();
     const outcome = this.failed || aborted ? "failed" : "done";
     return this.emit("agent_settled", { ctx, aborted, outcome, checkpoint });
   }
