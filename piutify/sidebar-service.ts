@@ -1,8 +1,8 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Container, type TUI } from "@earendil-works/pi-tui";
 import type { PiutifyConfig } from "./config.ts";
+import { EDITOR_CHILD } from "../host.ts";
 import { sidebarWidth } from "./dock.ts";
-import { EDITOR_CHILD } from "./native.ts";
 import type { SidebarProject, SidebarProjects } from "./projects.ts";
 import { PiutifySidebar, type SidebarAction, type SidebarData } from "./sidebar.ts";
 
@@ -74,11 +74,6 @@ export class SidebarService {
 
   animate(): void {
     this.sidebar?.animate();
-  }
-
-  /** Compatibility shim for legacy session-event wiring; the session controller owns refreshes. */
-  refreshView(): void {
-    this.sidebar?.invalidate();
   }
 
   /** Returns true when the polled project rows changed and the view should be refreshed. */

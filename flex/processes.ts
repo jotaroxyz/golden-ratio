@@ -44,7 +44,6 @@ const isProcessInfo = (value: unknown): value is ProcessInfo =>
 	&& (value.presence === "off" || value.presence === "connecting" || value.presence === "connected" || value.presence === "error");
 
 export const flexStateDir = (): string => join(dataDir(), "flex");
-export const usageCachePath = (): string => join(flexStateDir(), "usage-cache.json");
 export const presenceLockPath = (): string => join(flexStateDir(), "presence.pid");
 export const processesDir = (): string => join(flexStateDir(), "processes");
 

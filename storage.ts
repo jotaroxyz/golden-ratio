@@ -146,13 +146,6 @@ export async function readJsonFile<T>(path: string, validate: (value: unknown) =
   return validate(value) ? value : undefined;
 }
 
-export function readJsonFileSync<T>(path: string, validate: (value: unknown) => value is T): T | undefined {
-  const text = readTextFileSync(path);
-  if (text === undefined) return undefined;
-  const value: unknown = JSON.parse(text);
-  return validate(value) ? value : undefined;
-}
-
 /** Read a disposable cache/snapshot: any read, parse, or validation failure is a cache miss. */
 export async function readCachedJsonFile<T>(path: string, validate: (value: unknown) => value is T): Promise<T | undefined> {
   try {

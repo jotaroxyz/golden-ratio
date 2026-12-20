@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAnsiStripper } from "./ansi.ts";
+import { createTerminalStripper } from "../tui/text.ts";
 
 function clean(text: string, chunkSize = 0): string {
-  const stripper = createAnsiStripper();
+  const stripper = createTerminalStripper();
   if (!chunkSize) return stripper.push(text) + stripper.flush();
   let out = "";
   for (let index = 0; index < text.length; index += chunkSize) {
@@ -69,7 +69,7 @@ test("C1 controls, bidi overrides, and line separators follow the shared termina
 });
 
 test("flush is final and an empty input stays empty", () => {
-  const stripper = createAnsiStripper();
+  const stripper = createTerminalStripper();
   assert.equal(stripper.push(""), "");
   assert.equal(stripper.flush(), "");
   assert.equal(stripper.flush(), "");

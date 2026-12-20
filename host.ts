@@ -26,14 +26,8 @@ import {
 
 // Every private host detail piutify and qol depend on lives in this adapter.
 
-/**
- * Compatibility aliases for callers that still index the native child array directly.
- * host.ts discovers the dock and editor structurally; these positions stay truthful only
- * inside the supported pi range declared in package.json.
- */
+/** Native child positions stay truthful only inside the supported pi range declared in package.json. */
 export const TUI_CHILD_COUNT = 7;
-export const TRANSCRIPT_CHILD = 0;
-export const PROMPT_DOCK_CHILD = 3;
 export const EDITOR_CHILD = 4;
 export const LAYOUT_NODE = Symbol.for("@earendil-works/pi-tui/layout-node");
 

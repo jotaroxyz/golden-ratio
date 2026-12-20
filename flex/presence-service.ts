@@ -1,5 +1,5 @@
 import type { PresenceState } from "./processes.ts";
-import { buildActivity, DiscordPresence, type Activity } from "./presence.ts";
+import { DiscordPresence, type Activity } from "./presence.ts";
 
 /** The coordinator-prepared activity push; Discord never selects ownership or reads config. */
 export interface PresencePlan {
@@ -91,6 +91,3 @@ export class PresenceService {
     return created;
   }
 }
-
-// Keep buildActivity referenced for consumers that import it through this module.
-export { buildActivity };

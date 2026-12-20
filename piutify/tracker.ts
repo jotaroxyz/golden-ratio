@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getSessionFacts, type SessionFacts } from "../session-facts.ts";
+import type { SessionFacts } from "../session-facts.ts";
 import { METRICS_ENTRY } from "../session.ts";
 
 /** Metrics persistence and read-only session timing adapter over the shared session facts. */
@@ -11,7 +11,7 @@ export class SessionTracker {
   constructor(
     private readonly pi: ExtensionAPI,
     private readonly reportError: (error: unknown) => void,
-    facts: SessionFacts = getSessionFacts(pi),
+    facts: SessionFacts,
   ) {
     this.facts = facts;
     this.offSettled = facts.on("agent_settled", (event) => {

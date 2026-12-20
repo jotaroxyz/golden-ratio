@@ -11,7 +11,6 @@ import { TerminalService } from "./terminal-service.ts";
 import { registerToolReceipts } from "./tools.ts";
 
 export type { PiutifyConfig } from "./config.ts";
-export { piutifyConfigSchema } from "./config.ts";
 export { footerLine, footerShimmer } from "./footer.ts";
 
 export default function piutify(pi: ExtensionAPI): void {

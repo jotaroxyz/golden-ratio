@@ -316,10 +316,6 @@ export class RuntimeScope {
   private readonly disposers: (() => void | Promise<void>)[] = [];
   private disposed = false;
 
-  get isDisposed(): boolean {
-    return this.disposed;
-  }
-
   onDispose(disposer: () => void | Promise<void>): () => void {
     if (this.disposed) {
       void Promise.resolve().then(disposer).catch(() => {});
@@ -372,19 +368,4 @@ export function createRuntime(pi: ExtensionAPI): PluginRuntime {
   const prompt = createPromptPipeline(pi);
   session.scope.onDispose(() => prompt.dispose());
   return { ...session, prompt };
-}
-
-const shared = new WeakMap<ExtensionAPI, SessionFacts>();
-
-/**
- * Compatibility accessor for independently loaded extension code that cannot receive the
- * composition root's session facts. Bundle subsystems receive facts explicitly.
- */
-export function getSessionFacts(pi: ExtensionAPI): SessionFacts {
-  let facts = shared.get(pi);
-  if (!facts) {
-    facts = new SessionFacts(pi);
-    shared.set(pi, facts);
-  }
-  return facts;
 }

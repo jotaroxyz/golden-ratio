@@ -154,10 +154,6 @@ export class FlexCoordinator {
     };
   }
 
-  selfInfo(): ProcessInfo | undefined {
-    return this.self;
-  }
-
   activeProcesses(): ProcessInfo[] {
     return listProcesses(Date.now(), this.self);
   }
@@ -171,10 +167,6 @@ export class FlexCoordinator {
 
   presencePublicState(): PresenceState {
     return this.presenceState;
-  }
-
-  presenceErrorState(): string {
-    return this.presenceError;
   }
 
   presenceClientState(): PresenceState | undefined {

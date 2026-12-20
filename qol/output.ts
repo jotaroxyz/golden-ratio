@@ -1,6 +1,6 @@
-import { createAnsiStripper } from "./ansi.ts";
 import { createProgressCleaner } from "./progress.ts";
 import { createRepeatFolder } from "./repeats.ts";
+import { createTerminalStripper } from "../tui/text.ts";
 
 export interface ShellOutput {
   push(data: Buffer | string): void;
@@ -10,7 +10,7 @@ export interface ShellOutput {
 /** Streaming shell output pipeline: UTF-8 decode, ANSI strip, progress cleanup, repeat folding. */
 export function createShellOutput(onData: (data: Buffer) => void): ShellOutput {
   const decoder = new TextDecoder();
-  const ansi = createAnsiStripper();
+  const ansi = createTerminalStripper();
   const progress = createProgressCleaner();
   const repeats = createRepeatFolder();
   const emit = (text: string) => {

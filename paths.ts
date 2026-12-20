@@ -24,10 +24,6 @@ export const subagentSessionsDir = (): string => join(dataDir(), "subagents");
 export const hostAuthPath = (): string => join(getAgentDir(), "auth.json");
 export const hostModelsPath = (): string => join(getAgentDir(), "models.json");
 
-// Compatibility shims for out-of-scope consumers. Their owners are:
-// - usageCachePath: flex/processes.ts (update flex/activity-service.ts, flex/panel-controller.ts)
-// - qolHistoryPath: qol/history.ts (update qol/index.ts)
-// - subagentDir: agents/subagents.ts (update agents/subagents.ts)
 export const usageCachePath = (): string => join(dataDir(), "flex", "usage-cache.json");
 export const qolHistoryPath = (): string => join(dataDir(), "qol", "history.jsonl");
 export const subagentDir = (parentId: string): string =>
