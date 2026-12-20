@@ -13,6 +13,7 @@ import { contributeSettings } from "../settings.ts";
 import { isRecord } from "../util.ts";
 import { PERSONA_STATE, isPersonaState, lastCustomEntryData, type PersonaState } from "../session.ts";
 import { childPersonas, loadPersonas, mainPersonas, type Persona } from "./personas.ts";
+import { autoResumeEnabled } from "../qol/auto-resume.ts";
 import { blockedToolReason } from "./policy.ts";
 import { Subagents, type ChildResult } from "./subagents.ts";
 import { pickPersona } from "./picker.ts";
@@ -52,7 +53,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   let state: PersonaState = {};
   let unavailableNotified = "";
   let config: AgentsConfig = {};
-  const subagents = new Subagents(pi, () => context);
+  const subagents = new Subagents(pi, () => context, autoResumeEnabled);
 
   const directory = () => {
     const value = config.directory;
@@ -161,8 +162,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
         await discover(ctx);
         const choice = await pickPersona(ctx, mainPersonas(personas), config.persona, "default persona");
         if (choice === undefined) return;
-        config.persona = choice || undefined;
-        await updateSection("agents", { persona: config.persona });
+        config = await updateSection("agents", { persona: choice || undefined });
       },
     },
     {
@@ -170,8 +170,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
       open: async (ctx) => {
         const value = await ctx.ui.input("agent-files directory", directory());
         if (value === undefined) return;
-        config.directory = value.trim() || undefined;
-        await updateSection("agents", { directory: config.directory });
+        config = await updateSection("agents", { directory: value.trim() || undefined });
         await discover(ctx);
       },
     },

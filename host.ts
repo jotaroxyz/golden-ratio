@@ -26,9 +26,8 @@ import {
 
 // Every private host detail piutify and qol depend on lives in this adapter.
 
-/** Native child positions stay truthful only inside the supported pi range declared in package.json. */
-export const TUI_CHILD_COUNT = 7;
-export const EDITOR_CHILD = 4;
+/** Native order fallback for fixtures and custom editors that expose no Editor component. */
+const NATIVE_EDITOR_CHILD = 4;
 export const LAYOUT_NODE = Symbol.for("@earendil-works/pi-tui/layout-node");
 
 export type LayoutNode = { type: string; gap?: number; entries?: readonly StackEntry[]; component?: Component };
@@ -125,20 +124,8 @@ function findEditorChild(tui: TUI): Container | undefined {
   if (matches.length === 1) return matches[0];
   if (matches.length > 1) return undefined;
   // Fixtures and custom editors without an Editor instance still follow the supported native order.
-  const fallback = tui.children[EDITOR_CHILD];
+  const fallback = tui.children[NATIVE_EDITOR_CHILD];
   return fallback instanceof Container ? fallback : undefined;
-}
-
-function isPatchableContainer(component: Container | undefined): component is Container {
-  if (!component) return false;
-  if (component.render !== Container.prototype.render || component.handleMouse !== Container.prototype.handleMouse || !Object.isExtensible(component)) {
-    return false;
-  }
-  for (const key of ["render", "handleMouse"] as const) {
-    const descriptor = Object.getOwnPropertyDescriptor(component, key);
-    if (descriptor && !descriptor.configurable) return false;
-  }
-  return true;
 }
 
 function startsWithNativeSpacer(container: Container): boolean {
@@ -160,7 +147,7 @@ function findAboveFromRoot(tui: TUI, editor: Container): Container | undefined {
     const index = dockStack.entries.indexOf(entry);
     if (index < 0) continue;
     const candidate = dockStack.entries[index - 1]?.component;
-    return candidate instanceof Container && isPatchableContainer(candidate) ? candidate : undefined;
+    return candidate instanceof Container ? candidate : undefined;
   }
   return undefined;
 }
@@ -169,10 +156,10 @@ function findAboveFromRoot(tui: TUI, editor: Container): Container | undefined {
 function findAboveContainer(tui: TUI, children: readonly Container[], editor: Container): Container | undefined {
   const fromRoot = findAboveFromRoot(tui, editor);
   if (fromRoot) return fromRoot;
-  const spaced = children.filter((child) => child !== editor && isPatchableContainer(child) && startsWithNativeSpacer(child));
+  const spaced = children.filter((child) => child !== editor && startsWithNativeSpacer(child));
   if (spaced.length === 1) return spaced[0];
   const predecessor = children[children.indexOf(editor) - 1];
-  return isPatchableContainer(predecessor) ? predecessor : undefined;
+  return predecessor instanceof Container ? predecessor : undefined;
 }
 
 export function dockHost(tui: TUI): DockHost | undefined {
@@ -186,7 +173,13 @@ export function dockHost(tui: TUI): DockHost | undefined {
   return { children, above, editor };
 }
 
-export function dockEditorEntry(tui: TUI, root: unknown): StackEntry | undefined {
+interface DockLayout {
+  readonly document: Component;
+  readonly entries: readonly StackEntry[];
+  readonly editorEntry?: StackEntry;
+}
+
+function dockLayout(tui: TUI, root: unknown): DockLayout | undefined {
   // pi has no public layout-root getter; locate the transcript and dock structurally before editing them.
   if (!(root instanceof VStack)) return undefined;
   const rootStack = stackNode(root);
@@ -221,7 +214,42 @@ export function dockEditorEntry(tui: TUI, root: unknown): StackEntry | undefined
     seen.add(component);
     if (component === editorChild) editorEntry = entry;
   }
-  return editorEntry;
+  if (!transcriptChild) return undefined;
+  return { document: transcriptChild, entries: layout.entries, editorEntry };
+}
+
+export function dockEditorEntry(tui: TUI, root: unknown): StackEntry | undefined {
+  return dockLayout(tui, root)?.editorEntry;
+}
+
+export interface DockSlots {
+  readonly editor: Container;
+  readonly document?: Container;
+  readonly pending?: Container;
+}
+
+/** Structurally locate the editor and the transcript/pending containers conversation columns patch. */
+export function dockSlots(tui: TUI): DockSlots | undefined {
+  const host = dockHost(tui);
+  if (!host) return undefined;
+  const root = layoutRoot(tui);
+  if (root !== undefined) {
+    const layout = dockLayout(tui, root);
+    if (!layout?.editorEntry) return undefined;
+    const pending = layout.entries[0]?.component;
+    return {
+      editor: host.editor,
+      document: layout.document instanceof Container ? layout.document : undefined,
+      pending: pending instanceof Container && pending !== host.editor ? pending : undefined,
+    };
+  }
+  // Without layout metadata the native child array is the only signal. Verify the native mount
+  // contract around the structurally located editor before trusting positional slots.
+  const children = host.children;
+  const editorIndex = children.indexOf(host.editor);
+  const expectedEditor = children.length === 7 ? 4 : children.length === 5 ? 3 : -1;
+  if (editorIndex !== expectedEditor) return undefined;
+  return { editor: host.editor, document: children[0], pending: children[1] };
 }
 
 export function bindLayoutEntryBasis(component: Component, index: number, basis: () => number): void {

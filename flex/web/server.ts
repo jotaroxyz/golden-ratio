@@ -1,16 +1,12 @@
 import { fileURLToPath } from "node:url";
-import { buildPage, htmlHeaders, idleShutdown, json, listenPanel, readBody, type PanelRoute } from "../../web.ts";
+import { buildPage, htmlHeaders, idleShutdown, json, listenPanel, readBody, staticModuleAssets, type PanelRoute } from "../../web.ts";
 
 const PAGE = fileURLToPath(new URL("./page.html", import.meta.url));
-const pageAsset = (name: string) => ({
-	url: `/assets/flex/${name}`,
-	file: fileURLToPath(new URL(name === "styles.css" ? "./styles.css" : `./client/${name}`, import.meta.url)),
+const STYLE = fileURLToPath(new URL("./styles.css", import.meta.url));
+const MODULES = staticModuleAssets({
+	url: "/assets/flex/main.js",
+	file: fileURLToPath(new URL("./client/main.js", import.meta.url)),
 });
-const MODULES = [
-	"main.js", "app.js", "api.js", "state.js", "ui.js", "metrics.js", "format.js",
-	"charts.js", "models.js", "sessions.js", "presence.js", "card.js",
-	"pages/usage.js", "pages/sessions.js", "pages/presence.js",
-];
 
 export type PanelDeps = {
 	state: () => Promise<unknown>;
@@ -25,7 +21,7 @@ export type Panel = { url: string; close: () => void; closed: () => boolean };
 export async function startPanel(deps: PanelDeps): Promise<Panel> {
 	const page = buildPage({
 		html: PAGE,
-		assets: [pageAsset("styles.css"), ...MODULES.map(pageAsset)],
+		assets: [{ url: "/assets/flex/styles.css", file: STYLE }, ...MODULES],
 		replace: {
 			__PAGE_STYLE__: "/assets/flex/styles.css",
 			__PAGE_SCRIPT__: "/assets/flex/main.js",

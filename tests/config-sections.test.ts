@@ -39,7 +39,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     assert.deepEqual(await readSection("piutify"), {
       sidebar: false, centerConversation: false, conversationWidth: 100, minimalPrompt: true, toolPreviews: true,
     });
-    assert.deepEqual(await readSection("qol"), { history: true, shellEdits: true, bashqol: true, repeatGuard: false });
+    assert.deepEqual(await readSection("qol"), { history: true, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false });
     assert.deepEqual(await readSection("flex"), DEFAULT_FLEX_CONFIG);
     assert.deepEqual(await readSection("system-prompt"), {
       config: {
@@ -49,7 +49,6 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
           includeNew: true, interpolate: false, variables: {}, disabledTools: [],
         }],
       },
-      history: [],
     });
 
     const prompt = promptConfig(["write"]);
@@ -72,7 +71,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
       sidebar: true, centerConversation: false, conversationWidth: 120, minimalPrompt: false, toolPreviews: true,
     });
     await updateSection("qol", { history: false });
-    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: true, bashqol: true, repeatGuard: false });
+    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false });
 
     const flexNext = sanitizeFlexConfig({
       source: "longest",
@@ -94,8 +93,9 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     assert.deepEqual(flexNext.usage.extraSessionDirs, ["/tmp/extra"]);
 
     const currentPrompt = await readSection("system-prompt");
-    const updatedPrompt = await updateSection("system-prompt", (current) => ({ config: nextPrompt, history: current.history }));
-    assert.deepEqual(updatedPrompt, { config: nextPrompt, history: currentPrompt.history });
+    const updatedPrompt = await updateSection("system-prompt", { config: nextPrompt });
+    assert.deepEqual(updatedPrompt, { config: nextPrompt });
+    assert.equal(updatedPrompt.config.enabled, currentPrompt.config.enabled);
     assert.deepEqual(await readSection("system-prompt"), updatedPrompt);
 
     await updateConfig("unrelated", { keep: true, nested: { value: 1 } });
@@ -104,14 +104,14 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
       updateSection("piutify", { toolPreviews: false }),
       updateSection("qol", { shellEdits: false }),
       updateSection("flex", { source: "latest" }),
-      updateSection("system-prompt", (current) => ({ config: { ...current.config, enabled: true }, history: current.history })),
+      updateSection("system-prompt", (current) => ({ config: { ...current.config, enabled: true } })),
     ]);
     assert.deepEqual((await readConfig()).unrelated, { keep: true, nested: { value: 1 } });
     assert.deepEqual(await readSection("agents"), { directory: "agents-dir", persona: "concurrent-writer" });
     assert.deepEqual(await readSection("piutify"), {
       sidebar: true, centerConversation: false, conversationWidth: 120, minimalPrompt: false, toolPreviews: false,
     });
-    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: false, bashqol: true, repeatGuard: false });
+    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: false, bashqol: true, repeatGuard: false, autoResume: false });
     assert.equal((await readSection("system-prompt")).config.enabled, true);
 
     const snapshot = loadFlexSnapshot();
@@ -150,7 +150,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     assert.deepEqual(await readSection("agents"), { directory: undefined, persona: "fixed" });
     await updateConfig("system-prompt", () => ({ version: 3 }));
     await assert.rejects(readSection("system-prompt"), (error: unknown) => error instanceof ConfigError && error.status === 400);
-    await updateConfig("system-prompt", () => ({ ...nextPrompt, history: [] }));
-    assert.deepEqual(await readSection("system-prompt"), { config: nextPrompt, history: [] });
+    await updateConfig("system-prompt", () => ({ ...nextPrompt }));
+    assert.deepEqual(await readSection("system-prompt"), { config: nextPrompt });
   });
 });

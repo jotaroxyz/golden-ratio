@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { contributeSettings } from "../settings.ts";
+import { contributeSettings, toggleSetting } from "../settings.ts";
 import { parseConversationWidth, type PiutifyConfig, type PiutifyConfigStore } from "./config.ts";
 import type { SessionService } from "./session-service.ts";
 import type { SidebarService } from "./sidebar-service.ts";
@@ -34,28 +34,26 @@ export function registerPiutifySettings(deps: PiutifyCommandDeps): void {
     await setConversation({ conversationWidth: parseConversationWidth(value) });
   };
 
-  const toggled = (args: string, current: boolean) => args === "on" || (args !== "off" && !current);
-
   contributeSettings(pi, () => {
     const config = configStore.get();
     return [
-      {
+      toggleSetting({
         id: "piutify.sidebar",
-        label: config.sidebar ? `sidebar on${sidebar.tooNarrow() ? " · needs 100+ columns" : ""}` : "sidebar off",
-        open: () => setSidebar(!config.sidebar),
-        run: (args) => setSidebar(toggled(args, config.sidebar)),
-      },
-      {
+        label: (on) => on ? `sidebar on${sidebar.tooNarrow() ? " · needs 100+ columns" : ""}` : "sidebar off",
+        get: () => configStore.get().sidebar,
+        set: (enabled) => setSidebar(enabled),
+      }),
+      toggleSetting({
         id: "piutify.center",
-        label: `center conversation ${config.centerConversation ? "on" : "off"}`,
-        open: () => setConversation({ centerConversation: !config.centerConversation }),
-        run: (args) => setConversation({ centerConversation: toggled(args, config.centerConversation) }),
-      },
+        label: (on) => `center conversation ${on ? "on" : "off"}`,
+        get: () => configStore.get().centerConversation,
+        set: (enabled) => setConversation({ centerConversation: enabled }),
+      }),
       {
         id: "piutify.width",
         label: `conversation width ${config.conversationWidth}`,
         open: async (ctx) => {
-          const value = await ctx.ui.input("conversation width", String(config.conversationWidth));
+          const value = await ctx.ui.input("conversation width", String(configStore.get().conversationWidth));
           if (value !== undefined) await setConversationWidth(value);
         },
         run: (args) => setConversationWidth(args),
@@ -66,21 +64,21 @@ export function registerPiutifySettings(deps: PiutifyCommandDeps): void {
         open: (ctx) => session.showProjects(ctx),
         run: (_args, ctx) => session.showProjects(ctx),
       },
-      {
+      toggleSetting({
         id: "piutify.prompt",
-        label: `minimal prompt ${config.minimalPrompt ? "on" : "off"}`,
-        open: async () => {
-          await configStore.toggleMinimalPrompt();
+        label: (on) => `minimal prompt ${on ? "on" : "off"}`,
+        get: () => configStore.get().minimalPrompt,
+        set: async (enabled) => {
+          await configStore.setMinimalPrompt(enabled);
           session.applyEditor();
         },
-      },
-      {
+      }),
+      toggleSetting({
         id: "piutify.previews",
-        label: `tool previews ${config.toolPreviews ? "on" : "off"}`,
-        open: async () => {
-          await configStore.toggleToolPreviews();
-        },
-      },
+        label: (on) => `tool previews ${on ? "on" : "off"}`,
+        get: () => configStore.get().toolPreviews,
+        set: (enabled) => configStore.setToolPreviews(enabled),
+      }),
     ];
   });
 

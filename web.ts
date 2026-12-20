@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from "node:http";
+import { dirname, posix, resolve } from "node:path";
 
 const BODY_LIMIT = 256 * 1024;
 const LOOPBACK_PEERS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
@@ -111,6 +112,32 @@ function assetType(file: string): string {
 	const type = ASSET_TYPES[extension];
 	if (!type) throw new Error(`unsupported page asset type: ${file}`);
 	return type;
+}
+
+const STATIC_IMPORT = /(?:^|\n)[ \t]*(?:import|export)\b[^;]*?\bfrom\s*["']([^"']+)["']|(?:^|\n)[ \t]*import\s*["']([^"']+)["']/g;
+
+/**
+ * Resolve the static import closure of one client module into page assets. Every referenced file
+ * must exist (a missing module throws while the panel starts instead of 404ing in the browser),
+ * and adding a module its importer reaches needs no manifest edit.
+ */
+export function staticModuleAssets(entry: { url: string; file: string }): PageAssetInput[] {
+  const files = new Map<string, string>();
+  const pending = [{ url: entry.url, file: entry.file }];
+  while (pending.length) {
+    const current = pending.pop()!;
+    if (files.has(current.url)) continue;
+    const body = readFileSync(current.file, "utf8");
+    files.set(current.url, current.file);
+    for (const match of body.matchAll(STATIC_IMPORT)) {
+      const specifier = match[1] ?? match[2];
+      if (!specifier?.startsWith(".")) continue;
+      const url = posix.normalize(posix.join(posix.dirname(current.url), specifier));
+      if (files.has(url)) continue;
+      pending.push({ url, file: resolve(dirname(current.file), specifier) });
+    }
+  }
+  return [...files].map(([url, file]) => ({ url, file }));
 }
 
 /**

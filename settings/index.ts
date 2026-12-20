@@ -31,8 +31,10 @@ export default function settings(pi: ExtensionAPI): void {
     try {
       if (id) {
         const item = entries().find((item) => item.id === id);
+        const direct = rest.join(" ");
         if (!item) ctx.ui.notify(`unknown golden-ratio action: ${id}`, "warning");
-        else if (item.run) await item.run(rest.join(" "), ctx);
+        else if (item.run) await item.run(direct, ctx);
+        else if (direct) ctx.ui.notify(`golden-ratio action ${id} does not accept arguments`, "warning");
         else await item.open(ctx);
       } else if (ctx.hasUI) {
         await openMenu(ctx);

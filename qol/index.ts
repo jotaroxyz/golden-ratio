@@ -1,9 +1,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { defineConfigSection, readSection, readSectionSnapshotSync, updateSection, type ConfigSection } from "../config.ts";
+import type { SessionFacts } from "../session-facts.ts";
 import { qolHistoryPath } from "../paths.ts";
-import { contributeSettings } from "../settings.ts";
+import { contributeSettings, toggleSetting } from "../settings.ts";
 import type { Subsystem } from "../subsystems.ts";
 import { isRecord } from "../util.ts";
+import { registerAutoResume } from "./auto-resume.ts";
 import { registerBashqol, registerPowerShellqol } from "./bashqol.ts";
 import { createBackgroundJobs, registerJobsCommand } from "./jobs.ts";
 import { registerRepeatGuard } from "./repeat-guard.ts";
@@ -15,6 +17,7 @@ export interface QolConfig {
   shellEdits: boolean;
   bashqol: boolean;
   repeatGuard: boolean;
+  autoResume: boolean;
 }
 
 export const qolConfigSchema: ConfigSection<QolConfig> = {
@@ -25,6 +28,7 @@ export const qolConfigSchema: ConfigSection<QolConfig> = {
       shellEdits: stored.shellEdits !== false,
       bashqol: stored.bashqol !== false,
       repeatGuard: stored.repeatGuard === true,
+      autoResume: stored.autoResume === true,
     };
   },
   serialize: (value) => ({
@@ -32,20 +36,23 @@ export const qolConfigSchema: ConfigSection<QolConfig> = {
     shellEdits: value.shellEdits,
     bashqol: value.bashqol,
     repeatGuard: value.repeatGuard,
+    autoResume: value.autoResume,
   }),
 };
 defineConfigSection("qol", qolConfigSchema);
 
-export default function qol(pi: ExtensionAPI): void {
+export default function qol(pi: ExtensionAPI, facts?: SessionFacts): void {
   let history = true;
   let shellEdits = true;
   let bashqol = true;
   let repeatGuard = false;
+  let autoResume = false;
   let tui = false;
   try {
-    ({ history, shellEdits, bashqol, repeatGuard } = readSectionSnapshotSync("qol").value);
+    ({ history, shellEdits, bashqol, repeatGuard, autoResume } = readSectionSnapshotSync("qol").value);
   } catch {
-    // session_start reports config read failures.
+    // An unreadable config leaves every qol feature off until a session_start read succeeds.
+    history = shellEdits = bashqol = repeatGuard = autoResume = false;
   }
   let dispose: (() => void) | undefined;
   const cleanup = () => {
@@ -69,48 +76,63 @@ export default function qol(pi: ExtensionAPI): void {
   };
   registerJobsCommand(pi, jobs);
   const guard = registerRepeatGuard(pi, () => repeatGuard);
+  registerAutoResume(pi, () => autoResume, facts);
 
   registerShellEditCounts(pi, () => tui && shellEdits);
-  contributeSettings(pi, () => [{
-    id: "qol.history",
-    label: `persistent history ${history ? "on" : "off"}`,
-    open: async (ctx) => {
-      const enabled = !history;
-      await updateSection("qol", { history: enabled });
-      history = enabled;
-      apply(ctx);
-    },
-  }, {
-    id: "qol.shellEdits",
-    label: `shell edit counts ${shellEdits ? "on" : "off"}`,
-    open: async (_ctx) => {
-      const enabled = !shellEdits;
-      await updateSection("qol", { shellEdits: enabled });
-      shellEdits = enabled;
-    },
-  }, {
-    id: "qol.bashqol",
-    label: `bash qol ${bashqol ? "on" : "off"}`,
-    open: async (ctx) => {
-      const enabled = !bashqol;
-      await updateSection("qol", { bashqol: enabled });
-      bashqol = enabled;
-      if (!enabled && typeof ctx.reload === "function") {
-        await ctx.reload();
-        return;
-      }
-      refreshShellqol();
-    },
-  }, {
-    id: "qol.repeatGuard",
-    label: `repeat guard ${repeatGuard ? "on" : "off"}`,
-    open: async (_ctx) => {
-      const enabled = !repeatGuard;
-      await updateSection("qol", { repeatGuard: enabled });
-      repeatGuard = enabled;
-      if (!enabled) guard.reset();
-    },
-  }]);
+  contributeSettings(pi, () => [
+    toggleSetting({
+      id: "qol.history",
+      label: (on) => `persistent history ${on ? "on" : "off"}`,
+      get: () => history,
+      set: async (enabled, ctx) => {
+        await updateSection("qol", { history: enabled });
+        history = enabled;
+        apply(ctx);
+      },
+    }),
+    toggleSetting({
+      id: "qol.shellEdits",
+      label: (on) => `shell edit counts ${on ? "on" : "off"}`,
+      get: () => shellEdits,
+      set: async (enabled) => {
+        await updateSection("qol", { shellEdits: enabled });
+        shellEdits = enabled;
+      },
+    }),
+    toggleSetting({
+      id: "qol.bashqol",
+      label: (on) => `bash qol ${on ? "on" : "off"}`,
+      get: () => bashqol,
+      set: async (enabled, ctx) => {
+        await updateSection("qol", { bashqol: enabled });
+        bashqol = enabled;
+        if (!enabled && typeof ctx.reload === "function") {
+          await ctx.reload();
+          return;
+        }
+        refreshShellqol();
+      },
+    }),
+    toggleSetting({
+      id: "qol.repeatGuard",
+      label: (on) => `repeat guard ${on ? "on" : "off"}`,
+      get: () => repeatGuard,
+      set: async (enabled) => {
+        await updateSection("qol", { repeatGuard: enabled });
+        repeatGuard = enabled;
+        if (!enabled) guard.reset();
+      },
+    }),
+    toggleSetting({
+      id: "qol.autoResume",
+      label: (on) => `auto-resume ${on ? "on" : "off"}`,
+      get: () => autoResume,
+      set: async (enabled) => {
+        await updateSection("qol", { autoResume: enabled });
+        autoResume = enabled;
+      },
+    }),
+  ]);
 
   pi.on("agent_settled", () => {
     jobs.killAll();
@@ -119,7 +141,7 @@ export default function qol(pi: ExtensionAPI): void {
     tui = ctx.mode === "tui";
     guard.reset();
     try {
-      ({ history, shellEdits, bashqol, repeatGuard } = await readSection("qol"));
+      ({ history, shellEdits, bashqol, repeatGuard, autoResume } = await readSection("qol"));
       refreshShellqol();
       if (tui) apply(ctx);
     } catch (error) {
@@ -134,4 +156,4 @@ export default function qol(pi: ExtensionAPI): void {
   });
 }
 
-export const subsystem: Subsystem = { id: "qol", init: (runtime) => qol(runtime.pi) };
+export const subsystem: Subsystem = { id: "qol", init: (runtime) => qol(runtime.pi, runtime.facts) };

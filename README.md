@@ -64,6 +64,7 @@ qol:
 - `qol.shellEdits` — shell edit counts
 - `qol.bashqol` — shell argument aliases, 300s default timeout, ANSI stripping, progress cleanup, repeated-line folding, and PowerShell parity on Windows. Background jobs are preserved on timeout and tracked by `/jobs` on Linux only; on other platforms `/jobs` stays empty and timeouts kill the whole command instead of preserving background jobs
 - `qol.repeatGuard` — block an identical retry of the last failed tool call until new input or a successful tool result (off by default)
+- `qol.autoResume` — automatically resume a failed session and failed subagent runs, without a retry cap (off by default)
 
 flex:
 
@@ -79,7 +80,7 @@ Personas are markdown files in the agent-files directory with frontmatter (`desc
 
 A selected persona replaces the active tool set and its prompt joins the system prompt. `delegate` runs child agents in parallel, keyed by id; reuse an id to resume it. `/subagents` shows the same agents with keys to resume and interrupt.
 
-Child sessions inherit host extensions except golden-ratio's own entry modules. `subagentComposition` in `agents/policy.ts` is the single child composition rule: it filters synthetic wake messages, applies the child persona and delegation block through the shared prompt pipeline, and declares the tools excluded from children.
+Child sessions inherit host extensions except golden-ratio's own entry modules. `subagentComposition` in `agents/policy.ts` is the single child composition rule: it filters synthetic wake messages, applies the child persona, delegation block, and active system-prompt profile (prompt and disabled tools) through the shared prompt pipeline, and declares the tools excluded from children.
 
 ## themes
 

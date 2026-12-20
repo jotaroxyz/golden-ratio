@@ -2,7 +2,7 @@ import {
   type ExtensionCommandContext, type KeybindingsManager, type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
-  Container, Input, SelectList, Text, matchesKey, sliceByColumn, truncateToWidth, visibleWidth,
+  Container, Input, SelectList, Text, TuiAltScreen, matchesKey, sliceByColumn, truncateToWidth, visibleWidth,
   type Component, type TUI, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { type Child, elapsedTime, Subagents } from "./subagents.ts";
@@ -104,6 +104,7 @@ export class SubagentsWindow implements Component {
       this.scroll = 0;
       this.follow = true;
       this.error = "";
+      if (this.tui instanceof TuiAltScreen) this.tui.resetTextSelection();
     };
     this.list.onSelect = () => { this.rightFocus = true; };
     this.list.onCancel = this.done;
@@ -137,8 +138,10 @@ export class SubagentsWindow implements Component {
     else if (matchesKey(data, "i") && this.selected?.run) {
       void this.agents.interrupt(this.selected).catch((error) => { this.error = String(error); this.tui.requestRender(); });
     } else if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) this.rightFocus = !this.rightFocus;
-    else if (matchesKey(data, "pageUp")) this.scrollBy(-this.pageSize);
-    else if (matchesKey(data, "pageDown")) this.scrollBy(this.pageSize);
+    else if (this.keys.matches(data, "app.message.copy")) {
+      if (this.tui instanceof TuiAltScreen && this.tui.hasActiveSelection()) void this.tui.copyActiveSelectionToClipboard();
+    } else if (matchesKey(data, "pageUp")) this.scrollBy(-Math.max(1, Math.floor(this.pageSize / 2)));
+    else if (matchesKey(data, "pageDown")) this.scrollBy(Math.max(1, Math.floor(this.pageSize / 2)));
     else if (matchesKey(data, "home")) { this.scroll = 0; this.follow = false; }
     else if (matchesKey(data, "end")) this.follow = true;
     else if (this.rightFocus) {
@@ -162,7 +165,7 @@ export class SubagentsWindow implements Component {
       this.tui.requestRender();
       return { handled: true };
     }
-    if (event.type === "press" && event.button === "left") {
+    if (event.type === "click" && event.button === "left") {
       this.rightFocus = true;
       this.tui.requestRender();
       return { handled: true };

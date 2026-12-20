@@ -32,6 +32,7 @@ export interface FlexCoordinatorDeps {
   presence: PresenceService;
   widget: WidgetService;
   reportError: (error: unknown) => void;
+  clearError: () => void;
   onSessionEnd?: () => void;
 }
 
@@ -224,6 +225,7 @@ export class FlexCoordinator {
     const intervalChanged = snapshot.config.presence.updateIntervalSec !== this.configValue.presence.updateIntervalSec;
     this.configValue = snapshot.config;
     this.configStamp = snapshot.stamp;
+    this.deps.clearError();
     if (intervalChanged && this.deps.facts.snapshot().interactive) this.startRefreshTimer();
   }
 
@@ -422,6 +424,7 @@ export class FlexCoordinator {
     const loaded = loadConfigSnapshot();
     this.configValue = loaded.config;
     this.configStamp = loaded.stamp;
+    this.deps.clearError();
     if (this.deps.facts.snapshot().interactive) this.startRefreshTimer();
     this.publishSelfProcess();
     if (this.stopped || !this.deps.facts.snapshot().interactive) return;

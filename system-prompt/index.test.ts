@@ -92,10 +92,27 @@ test("authenticated workspace routes assemble both clients, validate saves, dete
       assert.ok(scriptTag);
       const scriptPath = scriptTag[1]!;
       assert.ok(scriptPath.startsWith("/assets/"), "page must load scripts as static assets");
-      const scriptResponse = await request(`${origin}${scriptPath}`);
-      assert.equal(scriptResponse.status, 200);
-      assert.match(scriptResponse.headers.get("content-type") ?? "", /javascript/);
-      new Script(await scriptResponse.text(), { filename: "system-prompt-workbench.js" });
+      const loaded = new Map<string, string>();
+      const pendingModules = [scriptPath];
+      while (pendingModules.length) {
+        const modulePath = pendingModules.shift()!;
+        if (loaded.has(modulePath)) continue;
+        const moduleResponse = await request(`${origin}${modulePath}`);
+        assert.equal(moduleResponse.status, 200, modulePath);
+        assert.match(moduleResponse.headers.get("content-type") ?? "", /javascript/, modulePath);
+        const moduleText = await moduleResponse.text();
+        loaded.set(modulePath, moduleText);
+        if (modulePath === scriptPath) new Script(moduleText, { filename: "system-prompt-workbench.js" });
+        for (const match of moduleText.matchAll(/import\(\s*["']([^"']+)["']\s*\)/g)) {
+          const specifier = match[1]!;
+          if (specifier.startsWith("/assets/")) pendingModules.push(specifier);
+        }
+        for (const match of moduleText.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;]*?\bfrom\s+["'](\.[^"']+)["']/g)) {
+          pendingModules.push(new URL(match[1]!, `http://127.0.0.1${modulePath}`).pathname);
+        }
+      }
+      assert.ok(loaded.size >= 3, "workbench import closure resolves bootstrap, client, and engine modules");
+      assert.match([...loaded.values()].join("\n"), /PromptDocumentModel/);
       const styleTag = /<link\s+rel="stylesheet"\s+href="([^"]+)">/.exec(html);
       assert.ok(styleTag);
       const stylePath = styleTag[1]!;

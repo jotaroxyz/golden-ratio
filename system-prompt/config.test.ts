@@ -18,6 +18,7 @@ beforeEach(async () => {
 afterEach(() => restoreAgentDir());
 
 const storagePath = () => join(agentDir, "golden-ratio", "config.json");
+const historyPath = () => join(agentDir, "golden-ratio", "system-prompt", "history.json");
 
 async function seedConfig(value: Record<string, unknown>) {
   await mkdir(dirname(storagePath()), { recursive: true });
@@ -26,8 +27,17 @@ async function seedConfig(value: Record<string, unknown>) {
 
 async function storedConfig() {
   return JSON.parse(await readFile(storagePath(), "utf8")) as Record<string, unknown> & {
-    "system-prompt": PromptConfig & { history: (RevisionSummary & { config: PromptConfig })[] };
+    "system-prompt": PromptConfig;
   };
+}
+
+async function storedHistory(): Promise<(RevisionSummary & { config: PromptConfig })[]> {
+  try {
+    const stored = JSON.parse(await readFile(historyPath(), "utf8")) as { history?: (RevisionSummary & { config: PromptConfig })[] };
+    return stored.history ?? [];
+  } catch {
+    return [];
+  }
 }
 
 function rawConfig(raw: string): PromptConfig {
@@ -231,9 +241,10 @@ test("profile order, active selection, blocks, variables, and exact text survive
   const next = await saveConfig({ config: reordered, revision: saved.revision });
   assert.deepEqual(next.config, reordered);
   assert.deepEqual(await loadConfig(), next);
-  const { history, ...persisted } = (await storedConfig())["system-prompt"];
+  const persisted = (await storedConfig())["system-prompt"];
   assert.deepEqual(persisted, reordered);
-  assert.equal(history.length, 2);
+  assert.equal(Object.hasOwn(persisted, "history"), false);
+  assert.equal((await storedHistory()).length, 2);
 });
 
 test("saving prompt settings preserves the complete agents and piutify sections", async () => {
@@ -278,7 +289,7 @@ test("history restores prior configs and stores snapshots without recursively co
   assert.deepEqual(await loadRevision(restored.history[0]!.id), { config: third.config });
   assert.deepEqual(await loadConfig(), restored);
 
-  const history = (await storedConfig())["system-prompt"].history;
+  const history = await storedHistory();
   assert.deepEqual(history.map((entry) => entry.config), [third.config, ...expected]);
   for (const entry of history) {
     assert.equal(Object.hasOwn(entry.config, "history"), false);
@@ -295,7 +306,7 @@ test("repeated identical saves keep the revision and history unchanged", async (
     document = await saveConfig({ config: structuredClone(document.config), revision: document.revision });
     assert.deepEqual(document, expected);
   }
-  assert.equal((await storedConfig())["system-prompt"].history.length, 1);
+  assert.equal((await storedHistory()).length, 1);
   assert.deepEqual(await loadConfig(), expected);
 });
 
@@ -323,9 +334,10 @@ test("queued atomic saves from the same revision allow exactly one winner", asyn
   assert.equal(winner.history.length, 1, "the failed save must not add a snapshot");
   assert.deepEqual(await loadRevision(winner.history[0]!.id), { config: initial.config });
   assert.deepEqual(await loadConfig(), winner);
-  const { history, ...persisted } = (await storedConfig())["system-prompt"];
+  const persisted = (await storedConfig())["system-prompt"];
   assert.deepEqual(persisted, winner.config);
-  assert.deepEqual(history.map((entry) => entry.config), [initial.config]);
+  assert.equal(Object.hasOwn(persisted, "history"), false);
+  assert.deepEqual((await storedHistory()).map((entry) => entry.config), [initial.config]);
 });
 
 test("history retains the newest 20 configs and stays within the archive byte limit", async () => {
@@ -338,7 +350,7 @@ test("history retains the newest 20 configs and stays within the archive byte li
     assert.equal(document.history.length, Math.min(index + 1, 20));
     if (index === 0) evictedId = document.history[0]!.id;
   }
-  const history = (await storedConfig())["system-prompt"].history;
+  const history = await storedHistory();
   const retained = previous.slice(-20).reverse();
   assert.equal(history.length, 20);
   assert.deepEqual(history.map((entry) => entry.config), retained);

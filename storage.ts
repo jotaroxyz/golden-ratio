@@ -1,91 +1,13 @@
-import { randomUUID } from "node:crypto";
 import { readFileSync, watch, type FSWatcher } from "node:fs";
-import { link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { atomicWriteFile, atomicWriteFileSync, isAlive } from "./fs.ts";
+import { atomicWriteFile, atomicWriteFileSync } from "./fs.ts";
+import { lockToken, releaseLock, tryAcquireLock } from "./lock.ts";
 
-const LOCK_STALE_MS = 5_000;
-// A waiter outlives the stale threshold so a crashed holder's lock is recoverable in one call.
+// A waiter outlives dead-owner lock recovery so a crashed holder's lock is reclaimed in one call.
 const LOCK_WAIT_MS = 10_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const tempSibling = (path: string): string => `${path}.${process.pid}.${randomUUID()}.tmp`;
-
-interface LockSnapshot {
-  dev: number;
-  ino: number;
-  stale: boolean;
-}
-
-const lockPidFromContent = (content: string): number | undefined => {
-  const parsed = Number(content.trim().split(":", 1)[0]);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
-};
-
-const createExclusive = async (path: string, content: string): Promise<boolean> => {
-  const temp = tempSibling(path);
-  try {
-    await writeFile(temp, content, { mode: 0o600 });
-    await link(temp, path);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
-  } finally {
-    await rm(temp, { force: true }).catch(() => {});
-  }
-};
-
-const snapshotLock = async (path: string): Promise<LockSnapshot | undefined> => {
-  try {
-    const info = await stat(path);
-    const content = await readFile(path, "utf8").catch(() => undefined);
-    const owner = content === undefined ? undefined : lockPidFromContent(content);
-    const stale = Date.now() - info.mtimeMs > LOCK_STALE_MS || (owner !== undefined && !isAlive(owner));
-    return { dev: info.dev, ino: info.ino, stale };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-};
-
-// Atomically move a stale lock aside, then verify the moved file is the stale lock we inspected.
-// If a fresh lock replaced it in the meantime, restore it without overwriting any newer lock.
-const reclaimStaleLock = async (path: string, snapshot: LockSnapshot): Promise<boolean> => {
-  const temp = tempSibling(path);
-  try {
-    await rename(path, temp);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
-  }
-  const moved = await stat(temp).catch(() => undefined);
-  const sameFile = moved !== undefined && moved.dev === snapshot.dev && moved.ino === snapshot.ino;
-  if (!sameFile) {
-    await link(temp, path).catch(() => {});
-    await rm(temp, { force: true }).catch(() => {});
-    return false;
-  }
-  await rm(temp, { force: true }).catch(() => {});
-  return true;
-};
-
-const releaseFileLock = async (path: string, token: string): Promise<void> => {
-  const current = await readFile(path, "utf8").catch(() => undefined);
-  if (current !== token) return;
-  const temp = tempSibling(path);
-  try {
-    await rename(path, temp);
-  } catch {
-    return;
-  }
-  const moved = await readFile(temp, "utf8").catch(() => undefined);
-  if (moved !== token) {
-    await link(temp, path).catch(() => {});
-    await rm(temp, { force: true }).catch(() => {});
-    return;
-  }
-  await rm(temp, { force: true }).catch(() => {});
-};
 
 /**
  * Serialize read-merge-write across processes with a token lock file. The in-process mutation queue
@@ -93,20 +15,16 @@ const releaseFileLock = async (path: string, token: string): Promise<void> => {
  */
 export async function withFileLock<T>(lockPath: string, run: () => Promise<T>): Promise<T> {
   await mkdir(dirname(lockPath), { recursive: true });
-  const token = `${process.pid}:${randomUUID()}`;
+  const token = lockToken();
   const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    if (await createExclusive(lockPath, token)) break;
-    const snapshot = await snapshotLock(lockPath);
-    if (snapshot === undefined) continue;
-    if (snapshot.stale && await reclaimStaleLock(lockPath, snapshot)) continue;
+  while (!tryAcquireLock(lockPath, token)) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${lockPath}`);
     await sleep(5 + Math.random() * 15);
   }
   try {
     return await run();
   } finally {
-    await releaseFileLock(lockPath, token);
+    releaseLock(lockPath, token);
   }
 }
 

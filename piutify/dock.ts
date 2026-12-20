@@ -12,8 +12,6 @@ import {
   patchComponentMethods,
   watchDockMount,
   watchDockRender,
-  EDITOR_CHILD,
-  TUI_CHILD_COUNT,
 } from "../host.ts";
 
 const unsupported = () => new Error("piutify: unsupported native input dock layout");
@@ -26,7 +24,7 @@ export function sidebarWidth(width: number): number {
 export function installCompactDock(tui: TUI, sidebar?: { component: Component; enabled(): boolean }): () => void {
   const host = dockHost(tui);
   if (!host) throw unsupported();
-  const { children, above } = host;
+  const { children, above, editor: editorContainer } = host;
   const mode = dockMode(tui);
   if (!mode) throw unsupported();
   const nativeRoot: unknown = layoutRoot(tui);
@@ -41,12 +39,13 @@ export function installCompactDock(tui: TUI, sidebar?: { component: Component; e
   };
   let source: readonly string[] | undefined;
   let compact: readonly string[] = [];
-  const matches = (mounted: TUI) => mounted.children.length === TUI_CHILD_COUNT && children.every((child, index) => child === mounted.children[index]);
+  const matches = (mounted: TUI) => mounted.children.length === children.length
+    && children.every((child, index) => child === mounted.children[index]);
   const roots = new Map<TuiAltScreen, { native: Component; wrapper: HStack }>();
   let composition: {
     main: readonly string[]; side: readonly string[]; width: number; rows: number; lines: readonly string[];
   } | undefined;
-  const unwatchRender = sidebar ? watchDockRender(children[EDITOR_CHILD]!, (mounted, width, render) => {
+  const unwatchRender = sidebar ? watchDockRender(editorContainer, (mounted, width, render) => {
     const size = matches(mounted) && sidebar.enabled() ? sidebarWidth(width) : 0;
     const main = render.call(mounted, width - size);
     if (!size) return main;
@@ -65,7 +64,7 @@ export function installCompactDock(tui: TUI, sidebar?: { component: Component; e
   }) : () => {};
   let unwatchMount: () => void;
   try {
-    unwatchMount = watchDockMount(children[EDITOR_CHILD]!, (mounted, root) => {
+    unwatchMount = watchDockMount(editorContainer, (mounted, root) => {
       if (!matches(mounted)) return root;
       const previous = roots.get(mounted);
       const native = root === previous?.wrapper ? previous.native : root;

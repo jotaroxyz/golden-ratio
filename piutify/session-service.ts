@@ -4,6 +4,7 @@ import type { PiutifyActions, ActionOptions } from "./actions.ts";
 import { installCollapsedToolImages } from "./tools.ts";
 import { installThinkingPanels } from "./thinking.ts";
 import { installUserPrompts } from "./user.ts";
+import { dockSlots } from "../host.ts";
 import { installCompactDock } from "./dock.ts";
 import { installConversationColumn } from "./conversation.ts";
 import type { PiutifyConfigStore } from "./config.ts";
@@ -30,7 +31,7 @@ export interface SessionServiceDeps {
 export class SessionService {
   private currentContext?: ExtensionContext;
   private renderTheme!: Theme;
-  private reportedError = false;
+  private reportedError = "";
   private readonly disposers: (() => void)[] = [];
   private tracker?: SessionTracker;
   private readonly editor: EditorService;
@@ -47,8 +48,10 @@ export class SessionService {
   private readonly offs: (() => void)[] = [];
 
   readonly reportError = (error: unknown): void => {
-    if (!this.reportedError && this.currentContext) this.currentContext.ui.notify(`piutify: ${String(error)}`, "warning");
-    this.reportedError = true;
+    const message = String(error);
+    if (!this.currentContext || message === this.reportedError) return;
+    this.reportedError = message;
+    this.currentContext.ui.notify(`piutify: ${message}`, "warning");
   };
 
   constructor(private readonly deps: SessionServiceDeps) {
@@ -103,7 +106,7 @@ export class SessionService {
       return;
     }
     if (this.currentContext || this.tracker || this.footer || this.disposers.length) await this.cleanup();
-    this.reportedError = false;
+    this.reportedError = "";
     this.currentContext = ctx;
     this.renderTheme = ctx.ui.theme;
     this.resetViewCaches();
@@ -137,11 +140,14 @@ export class SessionService {
       this.editor.apply(ctx, this.deps.config.get().minimalPrompt);
       const tui = this.deps.terminal.tui;
       if (tui) {
+        // Resolve slots before the compact dock replaces the fullscreen root with the sidebar wrapper.
+        const slots = dockSlots(tui);
+        if (!slots?.document || !slots.pending) throw new Error("piutify: unsupported native conversation layout");
         this.disposers.push(installCompactDock(tui, {
           component: sidebarComponent,
           enabled: () => this.deps.sidebar.visible(),
         }));
-        for (const component of tui.children.slice(0, 2)) {
+        for (const component of [slots.document, slots.pending]) {
           this.disposers.push(installConversationColumn(component, () => {
             const config = this.deps.config.get();
             return config.centerConversation ? config.conversationWidth : undefined;

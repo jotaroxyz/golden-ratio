@@ -978,17 +978,20 @@ test("usage store retains in-memory cache across foreign cache versions and rest
 test("presence lock claims, respects live owners, takes over dead pids, and releases", async () => {
 	const root = await tmp();
 	const lockPath = join(root, "presence.pid");
+	const pidPrefix = new RegExp(`^${process.pid}:`);
 	const lock = createPresenceLock(() => lockPath, process.pid);
 	assert.equal(lock.claim(), true);
-	assert.equal((await readFile(lockPath, "utf8")).trim(), String(process.pid));
+	assert.match((await readFile(lockPath, "utf8")).trim(), pidPrefix);
 
+	const sameProcessRival = createPresenceLock(() => lockPath, process.pid);
+	assert.equal(sameProcessRival.claim(), false, "each acquisition owns its own token");
 	const rival = createPresenceLock(() => lockPath, process.pid + 1);
 	assert.equal(rival.claim(), false);
 
 	lock.release();
 	await writeFile(lockPath, "999999");
 	assert.equal(lock.claim(), true);
-	assert.equal((await readFile(lockPath, "utf8")).trim(), String(process.pid));
+	assert.match((await readFile(lockPath, "utf8")).trim(), pidPrefix);
 	lock.release();
 });
 
@@ -998,7 +1001,7 @@ test("presence lock self-heals corrupt, empty, and dead-owner lock files", async
 		await writeFile(lockPath, content);
 		const lock = createPresenceLock(() => lockPath, process.pid);
 		assert.equal(lock.claim(), true, `claim should recover from ${JSON.stringify(content)}`);
-		assert.equal((await readFile(lockPath, "utf8")).trim(), String(process.pid));
+		assert.match((await readFile(lockPath, "utf8")).trim(), new RegExp(`^${process.pid}:`));
 		lock.release();
 		await assert.rejects(stat(lockPath), { code: "ENOENT" });
 	}

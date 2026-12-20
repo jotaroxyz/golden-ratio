@@ -2,7 +2,9 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { PromptPipeline } from "../prompt.ts";
+import { createPromptProfileAdapter } from "../system-prompt/profile.ts";
 import { WAKE } from "../session.ts";
+import { modelContextFilter } from "../session-facts.ts";
 import { checkTool } from "./capabilities.ts";
 import { capabilityPrompt, type Persona } from "./personas.ts";
 
@@ -64,8 +66,11 @@ export function subagentComposition(persona: Persona): SubagentComposition {
     excludes: isOwnExtension,
     excludedTools: SUBAGENT_BLOCKED_TOOLS,
     install(pi, pipeline) {
-      pi.on("context", (event) => ({ messages: event.messages.filter((message) => message.role !== "custom" || message.customType !== WAKE) }));
+      pi.on("context", (event) => ({
+        messages: event.messages.filter(modelContextFilter([WAKE])),
+      }));
       pipeline.setPersona(() => ({ persona, subagent: true }));
+      pipeline.setProfile(createPromptProfileAdapter());
       pi.on("tool_call", (event) => {
         const reason = blockedToolReason(persona, event.toolName, event.input, true);
         if (reason) return { block: true, reason };

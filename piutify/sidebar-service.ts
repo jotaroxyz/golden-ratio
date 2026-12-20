@@ -1,7 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { Container, type TUI } from "@earendil-works/pi-tui";
+import type { TUI } from "@earendil-works/pi-tui";
 import type { PiutifyConfig } from "./config.ts";
-import { EDITOR_CHILD } from "../host.ts";
+import { dockHost } from "../host.ts";
 import { sidebarWidth } from "./dock.ts";
 import type { SidebarProject, SidebarProjects } from "./projects.ts";
 import { PiutifySidebar, type SidebarAction, type SidebarData } from "./sidebar.ts";
@@ -64,8 +64,8 @@ export class SidebarService {
     const sidebar = this.sidebar;
     const tui = this.deps.getTui();
     if (!sidebar?.focused || !tui) return;
-    const editor = tui.children[EDITOR_CHILD];
-    if (editor instanceof Container) tui.setFocus(editor.children[0] ?? null);
+    const editor = dockHost(tui)?.editor;
+    if (editor) tui.setFocus(editor.children[0] ?? null);
   }
 
   update(data: SidebarData | undefined): void {

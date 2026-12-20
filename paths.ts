@@ -26,5 +26,6 @@ export const hostModelsPath = (): string => join(getAgentDir(), "models.json");
 
 export const usageCachePath = (): string => join(dataDir(), "flex", "usage-cache.json");
 export const qolHistoryPath = (): string => join(dataDir(), "qol", "history.jsonl");
+export const systemPromptHistoryPath = (): string => join(dataDir(), "system-prompt", "history.json");
 export const subagentDir = (parentId: string): string =>
   join(subagentSessionsDir(), createHash("sha256").update(parentId).digest("hex"));

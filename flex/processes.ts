@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isAlive } from "../fs.ts";
+import { lockToken, ownsLock, releaseLock, tryAcquireLock } from "../lock.ts";
 import { dataDir } from "../paths.ts";
 import { readCachedJsonFileSync, writeJsonFileSync } from "../storage.ts";
 import { isRecord } from "../util.ts";
@@ -88,129 +88,27 @@ export interface PresenceLock {
 	release(): void;
 }
 
-const PRESENCE_LOCK_STALE_MS = 60_000;
-const tempSibling = (path: string): string => `${path}.${process.pid}.${randomUUID()}.tmp`;
-
-const lockPid = (path: string): number | undefined => {
-	try {
-		const parsed = Number(readFileSync(path, "utf8").trim());
-		return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
-	} catch {
-		return undefined;
-	}
-};
-
-const lockFresh = (path: string, staleMs: number): boolean => {
-	try {
-		return Date.now() - statSync(path).mtimeMs < staleMs;
-	} catch {
-		return false;
-	}
-};
-
-const lockExists = (path: string): boolean => {
-	try {
-		statSync(path);
-		return true;
-	} catch {
-		return false;
-	}
-};
-
-// Create the complete lock file first, then link it into place so a contender never sees a
-// half-written lock. link() fails with EEXIST when another file already holds the path.
-const createExclusiveSync = (path: string, content: string): boolean => {
-	const temp = tempSibling(path);
-	try {
-		writeFileSync(temp, content, { mode: 0o600 });
-		linkSync(temp, path);
-		return true;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-		throw error;
-	} finally {
-		try { unlinkSync(temp); } catch {}
-	}
-};
-
-// Move a stale/corrupt lock out of the way atomically, then verify it was still the stale file.
-// If another process replaced it first, restore the fresh lock without clobbering it.
-const reclaimSync = (path: string, isStale: (temp: string) => boolean): boolean => {
-	const temp = tempSibling(path);
-	try {
-		renameSync(path, temp);
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT";
-	}
-	if (!isStale(temp)) {
-		try { linkSync(temp, path); } catch {}
-		try { unlinkSync(temp); } catch {}
-		return false;
-	}
-	try { unlinkSync(temp); } catch {}
-	return true;
-};
-
-/** Flex presence ownership: one live process owns Discord presence and refreshes the lock as a heartbeat. */
+/** Flex presence ownership: one live process owns Discord presence for this instance. */
 export function createPresenceLock(lockPath: () => string, pid = process.pid): PresenceLock {
-	let ownsLock = false;
-	const presenceStale = (path: string): boolean => {
-		const owner = lockPid(path);
-		return owner === undefined || !isAlive(owner) || !lockFresh(path, PRESENCE_LOCK_STALE_MS);
-	};
+	const token = lockToken(pid);
+	let owns = false;
 
 	return {
 		claim(): boolean {
 			const path = lockPath();
-			const settle = (owned: boolean): boolean => {
-				ownsLock = owned;
-				return owned;
-			};
 			try {
 				mkdirSync(dirname(path), { recursive: true });
 			} catch {
-				return settle(false);
+				owns = false;
+				return false;
 			}
-			for (let attempt = 0; attempt < 4; attempt++) {
-				const owner = lockPid(path);
-				if (owner === pid) {
-					// Refreshing our own lock doubles as the liveness heartbeat other windows check.
-					try { writeFileSync(path, String(pid), { mode: 0o600 }); } catch {}
-					return settle(true);
-				}
-				if (owner !== undefined && isAlive(owner) && lockFresh(path, PRESENCE_LOCK_STALE_MS)) {
-					return settle(false);
-				}
-				if (lockExists(path)) {
-					// Empty, corrupt, dead-owner, and stale locks all self-heal here.
-					if (!reclaimSync(path, presenceStale)) return settle(false);
-					continue;
-				}
-				try {
-					if (createExclusiveSync(path, String(pid))) return settle(lockPid(path) === pid);
-				} catch {
-					return settle(false);
-				}
-			}
-			return settle(false);
+			owns = ownsLock(path, token) || tryAcquireLock(path, token);
+			return owns;
 		},
 		release(): void {
-			if (!ownsLock) return;
-			ownsLock = false;
-			const path = lockPath();
-			if (lockPid(path) !== pid) return;
-			const temp = tempSibling(path);
-			try {
-				renameSync(path, temp);
-			} catch {
-				return;
-			}
-			if (lockPid(temp) !== pid) {
-				try { linkSync(temp, path); } catch {}
-				try { unlinkSync(temp); } catch {}
-				return;
-			}
-			try { unlinkSync(temp); } catch {}
+			if (!owns) return;
+			owns = false;
+			releaseLock(lockPath(), token);
 		},
 	};
 }

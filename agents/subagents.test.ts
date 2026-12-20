@@ -260,7 +260,7 @@ test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hid
     let renderRequests = 0;
     const tui = { terminal, requestRender() { renderRequests++; } } as unknown as TUI;
     const keys = {
-      matches: (data: string, action: string) => matchesKey(data, action === "tui.select.cancel" ? "escape" : action === "tui.select.up" ? "up" : "down"),
+      matches: (data: string, action: string) => matchesKey(data, action === "tui.select.cancel" ? "escape" : action === "tui.select.up" ? "up" : action === "app.message.copy" ? "ctrl+x" : "down"),
       getKeys: (action: string) => [action === "tui.select.confirm" ? "enter" : "escape"],
     } as unknown as KeybindingsManager;
     const described = parsePersona("writer", "---\ndescription: write clear explanations with concrete examples and complete context\n---\nwrite");

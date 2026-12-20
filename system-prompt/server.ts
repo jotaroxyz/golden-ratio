@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { buildPage, htmlHeaders, json, listenPanel, readBody, type PanelRoute } from "../web.ts";
+import { buildPage, htmlHeaders, idleShutdown, json, listenPanel, readBody, staticModuleAssets, type PanelRoute } from "../web.ts";
 import type { EditorState, PromptConfig, PromptDocument } from "./model.ts";
 
 export interface Editor {
@@ -18,8 +18,7 @@ export async function startEditor(deps: {
     assets: [
       { url: "/assets/system-prompt/styles.css", file: asset("./styles.css") },
       { url: "/assets/system-prompt/bootstrap.js", body: 'import("/assets/system-prompt/client.js");\n', type: "text/javascript; charset=utf-8" },
-      { url: "/assets/system-prompt/client.js", file: asset("./client.js") },
-      { url: "/assets/system-prompt/engine.js", file: asset("./engine.js") },
+      ...staticModuleAssets({ url: "/assets/system-prompt/client.js", file: asset("./client.js") }),
     ],
     replace: {
       __PAGE_STYLE__: "/assets/system-prompt/styles.css",
@@ -41,5 +40,8 @@ export async function startEditor(deps: {
       json(res, 200, await deps.history(url.searchParams.get("id") ?? ""));
     },
   };
-  return listenPanel({ page, publicPaths: ["/"], routes });
+  const idle = idleShutdown(() => panel.close());
+  const panel = await listenPanel({ page, publicPaths: ["/"], routes, touch: idle.touch, onClose: idle.stop });
+  idle.touch();
+  return panel;
 }

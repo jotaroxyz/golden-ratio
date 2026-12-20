@@ -14,6 +14,7 @@ import {
   type ProviderConfig,
 } from "@earendil-works/pi-coding-agent";
 import { parsePersona } from "../agents/personas.ts";
+import { updateSection } from "../config.ts";
 import { blockedToolReason, personaPromptSection, personaToolSelection, PERSONA_SECTION, SUBAGENT_NOTE, SUBAGENTS_SECTION } from "../agents/policy.ts";
 import { Subagents } from "../agents/subagents.ts";
 import { assemblePromptInputs, usePromptPipeline, type PromptInputs } from "../prompt.ts";
@@ -207,6 +208,77 @@ test("real child sessions keep shared persona/tool selection and filter WAKE cus
     const sessionTools = session.getAllTools().map((tool) => tool.name);
     assert.ok(!sessionTools.includes("delegate"));
     assert.ok(!sessionTools.includes("subagent"));
+  } finally {
+    await agents?.close();
+    await restore();
+  }
+});
+
+test("real child sessions apply the active system-prompt profile and its disabled tools", { timeout: 30000 }, async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-child-profile-");
+  let agents: Subagents | undefined;
+  try {
+    const requests: { prompt: string; tools: string[] }[] = [];
+    const provider: ProviderConfig = {
+      api: "openai-completions", apiKey: "fixture", baseUrl: "http://unused.invalid",
+      models: [{
+        id: "mock", name: "mock", reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 2048,
+      }],
+      streamSimple(model, context) {
+        requests.push({
+          prompt: getCurrentSystemPrompt(context.messages),
+          tools: getCurrentTools(context.messages).map((tool) => tool.name),
+        });
+        const stream = createAssistantMessageEventStream();
+        const message: AssistantMessage = {
+          role: "assistant", content: [{ type: "text", text: "ok" }],
+          api: model.api, provider: model.provider, model: model.id,
+          stopReason: "stop", timestamp: Date.now(),
+          usage: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        };
+        queueMicrotask(() => { stream.push({ type: "done", reason: "stop", message }); stream.end(message); });
+        return stream;
+      },
+    };
+    const runtime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, refreshOnCreate: false });
+    runtime.registerProvider("fixture", provider);
+    const model = runtime.getModel("fixture", "mock");
+    assert.ok(model);
+    const settingsManager = SettingsManager.inMemory({
+      packages: [], cacheWarming: "off", retry: { enabled: false }, compaction: { enabled: false },
+    });
+    const parentManager = SessionManager.create(root, root);
+    const context = {
+      cwd: root, sessionManager: parentManager, model, thinkingLevel: "off",
+      modelRegistry: {
+        getRegisteredProviderIds: () => ["fixture"],
+        getRegisteredNativeProvider: () => undefined,
+        getRegisteredProviderConfig: () => provider,
+      },
+      isProjectTrusted: () => false,
+      abort: () => {},
+    } as unknown as ExtensionContext;
+    const pi = {
+      getSettings: () => settingsManager.getSettings(),
+      appendEntry: (customType: string, data: unknown) => { parentManager.appendCustomEntry(customType, data); },
+    } as unknown as ExtensionAPI;
+    await updateSection("system-prompt", () => ({
+      config: {
+        version: 2, enabled: true, active: "custom",
+        profiles: [{
+          id: "custom", name: "Custom", mode: "raw", raw: "PROFILE\n{{section:golden_ratio_persona}}", blocks: [],
+          includeNew: false, interpolate: true, variables: {}, disabledTools: ["read"],
+        }],
+      },
+    }));
+    agents = new Subagents(pi, () => context);
+    const childPersona = parsePersona("worker", "---\nmode: all\ntools: read bash(echo)\n---\nCHILD_PERSONA");
+    const result = await agents.delegate({ id: "a", persona: "worker", task: "ping" }, [childPersona]);
+    assert.equal(result.status, "done");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]!.prompt, `PROFILE\n<golden_ratio_persona>\n${personaPromptSection(childPersona, SUBAGENT_NOTE)}\n</golden_ratio_persona>`);
+    assert.deepEqual(requests[0]!.tools, ["bash"]);
   } finally {
     await agents?.close();
     await restore();

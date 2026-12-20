@@ -58,7 +58,7 @@ export class Subagents {
   private runtime?: Promise<ModelRuntime>;
   private closing = false;
 
-  constructor(private pi: ExtensionAPI, private context: () => ExtensionContext) {}
+  constructor(private pi: ExtensionAPI, private context: () => ExtensionContext, private autoResume: () => boolean = () => false) {}
 
   list(): Child[] { return [...this.children.values()]; }
 
@@ -171,11 +171,7 @@ export class Subagents {
   private start(child: Child, task?: string, signal?: AbortSignal): Promise<ChildResult> {
     if (child.run) return Promise.reject(new Error(`${child.id} is already running`));
     if (this.closing) return Promise.reject(new Error("subagent session is closing"));
-    child.status = "running";
-    child.error = undefined;
-    child.elapsedMs = elapsedTime(child);
-    child.startedAt = Date.now();
-    child.finishedAt = undefined;
+    this.prepare(child);
     const controller = new AbortController();
     const cancel = async () => {
       controller.abort();
@@ -184,7 +180,7 @@ export class Subagents {
     };
     const abort = () => { void cancel(); };
     signal?.addEventListener("abort", abort, { once: true });
-    const result = Promise.resolve().then(() => this.run(child, task, controller.signal)).finally(() => {
+    const result = Promise.resolve().then(() => this.runUntilSettled(child, task, controller.signal)).finally(() => {
       signal?.removeEventListener("abort", abort);
       child.run = undefined;
       this.changed(child);
@@ -192,6 +188,25 @@ export class Subagents {
     child.run = { result, cancel };
     this.save(child);
     if (signal?.aborted) abort();
+    return result;
+  }
+
+  private prepare(child: Child): void {
+    child.status = "running";
+    child.error = undefined;
+    child.elapsedMs = elapsedTime(child);
+    child.startedAt = Date.now();
+    child.finishedAt = undefined;
+  }
+
+  /** Failed runs resume automatically until one succeeds, the user pauses, or the subagent closes. */
+  private async runUntilSettled(child: Child, task: string | undefined, signal: AbortSignal): Promise<ChildResult> {
+    let result = await this.run(child, task, signal);
+    while (result.status === "error" && !signal.aborted && !this.closing && this.autoResume()) {
+      this.prepare(child);
+      this.save(child);
+      result = await this.run(child, undefined, signal);
+    }
     return result;
   }
 

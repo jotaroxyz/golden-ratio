@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { lockToken, tryAcquireLock } from "./lock.ts";
 import { readCachedJsonFile, readJsonFile, withFileLock } from "./storage.ts";
 
 const tempDirs: string[] = [];
@@ -23,10 +24,10 @@ const ageFile = async (path: string, ageMs: number): Promise<void> => {
   await utimes(path, time, time);
 };
 
-test("withFileLock recovers a stale lock and removes it after the critical section", async () => {
+test("withFileLock recovers a dead-owner lock and removes it after the critical section", async () => {
   const root = await tmp();
   const lockPath = join(root, "config.json.lock");
-  await writeFile(lockPath, `${process.pid}:stale`);
+  await writeFile(lockPath, "999999:stale");
   await ageFile(lockPath, 60_000);
 
   let ran = false;
@@ -35,6 +36,15 @@ test("withFileLock recovers a stale lock and removes it after the critical secti
   });
   assert.equal(ran, true);
   await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+test("a live owner's aged lock is never displaced and a rival acquisition fails", async () => {
+  const lockPath = join(await tmp(), "live.lock");
+  const token = lockToken();
+  assert.equal(tryAcquireLock(lockPath, token), true);
+  await ageFile(lockPath, 60_000);
+  assert.equal(tryAcquireLock(lockPath, lockToken()), false);
+  assert.equal(await readFile(lockPath, "utf8"), token);
 });
 
 test("withFileLock recovers a freshly dead holder's lock without waiting for the stale timeout", async () => {
@@ -51,7 +61,7 @@ test("concurrent stale-lock reclamation serializes read-merge-write updates", as
   const root = await tmp();
   const lockPath = join(root, "config.json.lock");
   const statePath = join(root, "state.json");
-  await writeFile(lockPath, `${process.pid}:stale`);
+  await writeFile(lockPath, "999999:stale");
   await ageFile(lockPath, 60_000);
   await writeFile(statePath, "0");
 
@@ -90,7 +100,7 @@ test("release after a stale takeover leaves the new holder's lock intact", async
   });
   await aAcquired;
   const aToken = await readFile(lockPath, "utf8");
-  await ageFile(lockPath, 60_000);
+  await writeFile(lockPath, "999999:crashed");
 
   const b = withFileLock(lockPath, async () => {
     signalBAcquired();

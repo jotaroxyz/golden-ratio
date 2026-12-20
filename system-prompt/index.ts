@@ -1,14 +1,14 @@
-import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { usePromptPipeline, type PromptPipeline } from "../prompt.ts";
 import type { SessionGuard, SessionIdentity } from "../session-facts.ts";
 import { contributeSettings } from "../settings.ts";
 import type { Subsystem } from "../subsystems.ts";
 import { openBrowser } from "../web.ts";
 import { loadActiveConfig, loadConfig, loadRevision, saveConfig } from "./config.ts";
-import { compose } from "./engine.js";
 import { capturePrompt } from "./host.ts";
+import { createPromptProfileAdapter, disabledToolsOf } from "./profile.ts";
 import type { EditorState, PromptConfig } from "./model.ts";
+import { ErrorReporter } from "../util.ts";
 import { startEditor, type Editor } from "./server.ts";
 
 export default function systemPrompt(pi: ExtensionAPI): void {
@@ -20,6 +20,11 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
   let contextToken: SessionIdentity | undefined;
   let applied: EditorState["applied"] = null;
   let editor: Promise<Editor> | undefined;
+  let promptContext: ExtensionContext | undefined;
+  const errors = new ErrorReporter((message) => {
+    const ui = promptContext?.ui ?? context?.ui;
+    ui?.notify(`system prompt: ${message}`, "warning");
+  });
   const local = session ? undefined : { active: true, generation: 0 };
   const guard: SessionGuard = session ?? {
     identity: () => ({ key: "system-prompt:local", generation: local!.generation }),
@@ -32,10 +37,6 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
     });
     void off;
   }
-  const disabledToolsOf = (config: PromptConfig) => {
-    if (!config.enabled) return [];
-    return config.profiles.find((profile) => profile.id === config.active)!.disabledTools;
-  };
   const liveContext = (token: SessionIdentity): ExtensionCommandContext | undefined =>
     guard.isCurrent(token) && contextToken !== undefined && guard.isCurrent(contextToken) ? context : undefined;
 
@@ -76,35 +77,15 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
     }
   }
 
-  pipeline.setProfile({
-    load: async () => {
-      const token = guard.identity();
-      if (!guard.isCurrent(token)) return undefined;
-      const { config } = await loadActiveConfig();
-      if (!guard.isCurrent(token)) return undefined;
-      return { disabledTools: disabledToolsOf(config) };
-    },
+  pipeline.setProfile(createPromptProfileAdapter({
+    guard,
     baseOptions: () => context && contextToken && guard.isCurrent(contextToken) ? context.getSystemPromptOptions() : undefined,
-    finalize: async ({ options, externalForce, ctx, messages }) => {
-      const token = guard.identity();
-      if (!guard.isCurrent(token)) return undefined;
-      const forced = externalForce === undefined ? undefined : { upstream: externalForce };
-      const [snapshot, { config }] = await Promise.all([
-        // A full prompt returned by another handler is opaque; sections are otherwise rendered from the final options.
-        capturePrompt(forced === undefined ? { ...options, forceSystemPrompt: undefined } : options, { model: ctx.model }, forced),
-        loadActiveConfig(),
-      ]);
-      if (!guard.isCurrent(token)) return undefined;
-      const profile = config.profiles.find((candidate) => candidate.id === config.active)!;
-      if (config.enabled) {
-        const prompt = compose(profile, snapshot).prompt;
-        applied = { at: new Date().toISOString(), profile: profile.name, prompt };
-        return { forcePrompt: prompt };
-      }
-      applied = { at: new Date().toISOString(), profile: null, prompt: externalForce ?? getCurrentSystemPrompt(messages) };
-      return {};
+    onApplied: (value) => { applied = value; errors.reset(); },
+    reportError: (error, ctx) => {
+      promptContext = ctx;
+      errors.report(error);
     },
-  });
+  }));
 
   pi.registerCommand("system-prompt", { description: "open the system prompt workbench", handler: (_args, ctx) => open(ctx) });
   contributeSettings(pi, [{ id: "system-prompt", label: "system prompt", open, run: (_args, ctx) => open(ctx) }]);
@@ -117,7 +98,9 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
     if (local) { local.active = false; local.generation++; }
     context = undefined;
     contextToken = undefined;
+    promptContext = undefined;
     applied = null;
+    errors.reset();
     pipeline.reset();
     const pending = editor;
     editor = undefined;

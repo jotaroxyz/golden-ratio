@@ -120,7 +120,7 @@ export interface ProfileFinalizeResult {
 
 export interface ProfileAdapter {
   /** Load the profile inputs that participate in this request's assembly. */
-  load(): Promise<ProfilePromptInput | undefined>;
+  load(ctx?: ExtensionContext): ProfilePromptInput | undefined | Promise<ProfilePromptInput | undefined>;
   /** Host base options used by preview upstream retention, when available. */
   baseOptions?(): BuildSystemPromptOptions | undefined;
   /** Compose the finalized request prompt after every before_agent_start handler ran. */
@@ -186,7 +186,7 @@ function trackDisposer(off: unknown): () => void {
 }
 
 function installBeforeAgentStart(pi: ExtensionAPI, state: PipelineState): () => void {
-  return trackDisposer(pi.on("before_agent_start", (event) => {
+  return trackDisposer(pi.on("before_agent_start", (event, ctx) => {
     const options = ensureInputs(event.systemPromptOptions);
     const finish = (profile: ProfilePromptInput | undefined): void => {
       const persona = state.personaProvider?.();
@@ -205,7 +205,7 @@ function installBeforeAgentStart(pi: ExtensionAPI, state: PipelineState): () => 
       finish(undefined);
       return;
     }
-    return adapter.load().then(finish);
+    return Promise.resolve(adapter.load(ctx)).then(finish);
   }));
 }
 

@@ -19,13 +19,13 @@ export default function piutify(pi: ExtensionAPI): void {
 
 export function installPiutify(runtime: SessionRuntime): void {
   const { pi, facts, scope } = runtime;
-  const config = new PiutifyConfigStore();
+  const wiring: { session?: SessionService } = {};
+  const config = new PiutifyConfigStore((error) => { wiring.session?.reportError(error); });
   registerToolReceipts(pi, () => config.get().toolPreviews);
 
   const terminal = new TerminalService();
   const projects = new SidebarProjects();
   const actions = new PiutifyActions({ pi, projects, session: facts });
-  const wiring: { session?: SessionService } = {};
   const sidebar = new SidebarService({
     projects,
     config: () => config.get(),

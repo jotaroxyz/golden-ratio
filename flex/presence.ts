@@ -126,6 +126,7 @@ export class DiscordPresence {
 	private retryTimer?: NodeJS.Timeout;
 	private attempts = 0;
 	private stopped = true;
+	private epoch = 0;
 
 	private readonly onChange: () => void;
 
@@ -139,12 +140,14 @@ export class DiscordPresence {
 		this.stop();
 		this.clientId = clientId;
 		this.stopped = false;
+		this.epoch++;
 		this.setState("connecting");
-		void this.connect();
+		void this.connect(this.epoch);
 	}
 
 	stop(): void {
 		this.stopped = true;
+		this.epoch++;
 		this.attempts = 0;
 		clearTimeout(this.retryTimer);
 		clearTimeout(this.sendTimer);
@@ -169,15 +172,15 @@ export class DiscordPresence {
 		this.onChange();
 	}
 
-	private async connect(): Promise<void> {
-		const stopped = (): boolean => this.stopped;
+	private async connect(epoch: number): Promise<void> {
+		const stale = (): boolean => this.stopped || epoch !== this.epoch;
 		const paths = pipePaths();
 		let lastError = "Discord is not running";
 		for (const path of paths) {
-			if (stopped()) return;
+			if (stale()) return;
 			try {
 				const { socket, rest } = await this.handshake(path);
-				if (stopped()) {
+				if (stale()) {
 					socket.destroy();
 					return;
 				}
@@ -188,14 +191,15 @@ export class DiscordPresence {
 				this.flush();
 				return;
 			} catch (error) {
-				if (stopped()) return;
+				if (stale()) return;
 				lastError = error instanceof Error ? error.message : String(error);
 				if (error instanceof IpcError) break;
 			}
 		}
+		if (stale()) return;
 		if (lastError.includes("ENOENT")) lastError = "Discord is not running";
 		this.setState("error", lastError);
-		this.scheduleRetry();
+		this.scheduleRetry(epoch);
 	}
 
 	private handshake(path: string): Promise<HandshakeResult> {
@@ -261,17 +265,17 @@ export class DiscordPresence {
 			this.socket = undefined;
 			if (this.stopped) return;
 			this.setState("connecting");
-			this.scheduleRetry();
+			this.scheduleRetry(this.epoch);
 		});
 		this.sentPayload = "";
 		if (initial.length > 0) this.consumeFrames(socket);
 	}
 
-	private scheduleRetry(): void {
-		if (this.stopped) return;
+	private scheduleRetry(epoch: number): void {
+		if (this.stopped || epoch !== this.epoch) return;
 		clearTimeout(this.retryTimer);
 		const delay = RETRY_MS[Math.min(this.attempts++, RETRY_MS.length - 1)];
-		this.retryTimer = setTimeout(() => void this.connect(), delay);
+		this.retryTimer = setTimeout(() => { void this.connect(epoch); }, delay);
 		this.retryTimer.unref();
 	}
 

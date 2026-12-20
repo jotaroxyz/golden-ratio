@@ -238,6 +238,7 @@ export const METRICS_ENTRY = "piutify.session-metrics";
 export const PERSONA_STATE = "golden-ratio:persona";
 export const CHILD_STATE = "golden-ratio:subagent";
 export const WAKE = "golden-ratio:wake";
+export const AUTO_RESUME = "golden-ratio:auto-resume";
 
 export type SessionMetrics = { elapsed: number; turns: number };
 

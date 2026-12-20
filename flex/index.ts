@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionRuntime, type SessionRuntime } from "../session-facts.ts";
 import type { Subsystem } from "../subsystems.ts";
+import { ErrorReporter } from "../util.ts";
 import { FlexCoordinator } from "./activity-service.ts";
 import { registerFlexSettings } from "./commands.ts";
 import { PanelController } from "./panel-controller.ts";
@@ -13,9 +14,11 @@ export default function flex(pi: ExtensionAPI): void {
 
 export function installFlex(runtime: SessionRuntime): void {
   const { pi, facts, scope } = runtime;
-  const reportError = (error: unknown): void => {
-    facts.context()?.ui.notify(`flex: ${error instanceof Error ? error.message : String(error)}`, "warning");
-  };
+  const errors = new ErrorReporter((message) => {
+    facts.context()?.ui.notify(`flex: ${message}`, "warning");
+  });
+  const reportError = (error: unknown): void => { errors.report(error); };
+  scope.onDispose(facts.on("session_start", () => { errors.reset(); }));
 
   const wiring: { coordinator?: FlexCoordinator; panel?: PanelController } = {};
   const presence = new PresenceService({
@@ -29,6 +32,7 @@ export function installFlex(runtime: SessionRuntime): void {
     presence,
     widget,
     reportError,
+    clearError: () => { errors.reset(); },
     onSessionEnd: () => { wiring.panel?.close(); },
   });
   wiring.coordinator = coordinator;

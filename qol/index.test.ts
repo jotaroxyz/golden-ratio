@@ -35,6 +35,7 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
   const historyPath = join(dataPath, "qol", "history.jsonl");
   const original = prototypeState();
   const notifications: { message: string; type: string }[] = [];
+  const sent: { message: Record<string, unknown>; options: Record<string, unknown> | undefined }[] = [];
   const tools = new Map<string, ToolDefinition>();
   const cleanups: (() => void | Promise<void>)[] = [];
   t.after(async () => {
@@ -49,7 +50,7 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
     writeFileSync(configPath, JSON.stringify(config));
   }
   return {
-    dataPath, configPath, historyPath, original, notifications,
+    dataPath, configPath, historyPath, original, notifications, sent,
     runtime(mode: ExtensionContext["mode"] = "tui") {
       const handlers = new Map<string, Handler[]>();
       const listeners = new Map<string, (value: unknown) => void>();
@@ -58,7 +59,9 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
       const ctx = {
         mode,
         cwd: process.cwd(),
-        sessionManager: { getSessionId: () => "qol-test", getSessionFile: () => undefined },
+        sessionManager: {
+          getSessionId: () => "qol-test", getSessionFile: () => undefined, getEntries: () => [],
+        },
         ui: { notify: (message: string, type: string) => { notifications.push({ message, type }); } },
         reload: async () => { reloads++; },
       } as unknown as ExtensionCommandContext;
@@ -77,7 +80,9 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
           commands.set(name, command);
         },
         registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
+        sendMessage: (message: Record<string, unknown>, options?: Record<string, unknown>) => { sent.push({ message, options }); },
         getSettings: () => ({}),
+        getThinkingLevel: () => "off",
       } as unknown as ExtensionAPI;
       qol(pi);
       const emit = async (event: string, payload: unknown) => {
@@ -469,4 +474,46 @@ test("agent_settled kills tracked background jobs", { skip: !linux }, async (t) 
   await waitFor(() => processGone(pid));
   assert.equal(processGone(pid), true);
   await runtime.shutdown();
+});
+
+test("auto-resume is off by default, persisted, and resumes every failed run while enabled", async (t) => {
+  const initial = { qol: { history: false, other: "retained" } };
+  const f = fixture(t, initial);
+  const runtime = f.runtime();
+  await runtime.start();
+  const fail = async () => {
+    await runtime.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "error" } });
+    await runtime.emit("agent_settled", { type: "agent_settled", aborted: false });
+  };
+  await fail();
+  assert.equal(f.sent.length, 0, "auto-resume is disabled by default");
+  const toggle = runtime.settings().find((entry) => entry.id === "qol.autoResume");
+  assert.ok(toggle);
+  assert.match(toggle.label, /off$/);
+  await toggle.open(runtime.ctx);
+  assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
+    ...initial, qol: { ...initial.qol, autoResume: true },
+  });
+  assert.match(runtime.settings().find((entry) => entry.id === "qol.autoResume")!.label, /on$/);
+  await fail();
+  await fail();
+  assert.equal(f.sent.length, 2, "consecutive failures keep resuming");
+  assert.deepEqual(f.sent.at(-1), {
+    message: { customType: "golden-ratio:auto-resume", content: "", display: false },
+    options: { triggerTurn: true },
+  });
+  await runtime.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "error" } });
+  await runtime.emit("agent_settled", { type: "agent_settled", aborted: true });
+  assert.equal(f.sent.length, 2, "a user abort stops the retry loop");
+  await runtime.shutdown("new");
+
+  const restarted = f.runtime();
+  await restarted.start("new");
+  assert.match(restarted.settings().find((entry) => entry.id === "qol.autoResume")!.label, /on$/);
+  await restarted.settings().find((entry) => entry.id === "qol.autoResume")!.open(restarted.ctx);
+  assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
+    ...initial, qol: { ...initial.qol, autoResume: false },
+  });
+  await restarted.shutdown();
+  assert.deepEqual(f.notifications, []);
 });

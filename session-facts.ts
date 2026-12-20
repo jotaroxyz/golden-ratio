@@ -44,6 +44,22 @@ export interface SessionFactEvents {
 
 type FactListener<K extends keyof SessionFactEvents> = (event: SessionFactEvents[K]) => void | Promise<void>;
 
+export interface ContextMessage {
+  role: string;
+  stopReason?: string;
+  customType?: string;
+}
+
+/**
+ * The one model-context filter shared by the main auto-resume and child composition: failed
+ * assistant responses and the listed synthetic custom messages never reach the provider.
+ */
+export function modelContextFilter(syntheticTypes: readonly string[] = []): (message: ContextMessage) => boolean {
+  const synthetic = new Set(syntheticTypes);
+  return (message) => !(message.role === "assistant" && message.stopReason === "error")
+    && !(message.role === "custom" && typeof message.customType === "string" && synthetic.has(message.customType));
+}
+
 /**
  * Stable identity for a session lifetime. `key` derives from the session manager/session id,
  * never from a request context wrapper; `generation` advances whenever a session activates,
@@ -296,7 +312,9 @@ export class SessionFacts implements SessionGuard {
   private handleAgentSettled(aborted: boolean, ctx: ExtensionContext): void | Promise<void> {
     this.syncContext(ctx);
     const checkpoint = this.checkpointRun();
-    const outcome = this.failed || aborted ? "failed" : "done";
+    // A user abort is a stop, not a failure; only an error or failed compaction marks the run failed.
+    const outcome = this.failed ? "failed" : "done";
+    this.failed = false;
     return this.emit("agent_settled", { ctx, aborted, outcome, checkpoint });
   }
 
