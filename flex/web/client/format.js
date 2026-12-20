@@ -96,50 +96,19 @@ export const heatmapLevel = (value, max) => {
 };
 
 /**
- * @typedef {object} InterpolateOptions
- * @property {boolean} [allowFallback]
- * @property {boolean} [keepUnknown]
- * @property {boolean} [lowercaseKeys]
- * @property {boolean} [trimFallback]
- * @property {boolean} [collapseWhitespace]
- * @property {number} [maxLength]
- * @property {RegExp} [keyPattern]
- * @property {(key: string) => void} [onUnknown]
- * @property {boolean} [truthyValue]
- */
-
-/**
  * @param {unknown} template
  * @param {Record<string, string | number | null | undefined> | null} [vars]
- * @param {InterpolateOptions} [options]
+ * @param {{ trimFallback?: boolean; collapseWhitespace?: boolean; maxLength?: number; truthyValue?: boolean }} [options]
  */
 export const interpolateTemplate = (template, vars = {}, options = {}) => {
-	const {
-		allowFallback = true,
-		keepUnknown = false,
-		lowercaseKeys = true,
-		trimFallback = false,
-		collapseWhitespace = false,
-		maxLength = Infinity,
-		keyPattern,
-		onUnknown,
-		truthyValue = false,
-	} = options;
+	const { trimFallback = false, collapseWhitespace = false, maxLength = Infinity, truthyValue = false } = options;
 	const source = vars ?? {};
 	let result = String(template ?? "").replace(
 		/\{\{\s*([^{}|]+?)(?:\|([^{}]*))?\s*\}\}/g,
 		(/** @type {string} */ match, /** @type {string} */ rawName, /** @type {string | undefined} */ fallback) => {
-			const key = rawName.trim();
-			if (!allowFallback && fallback !== undefined) return match;
-			if (keyPattern && !keyPattern.test(key)) return match;
-			const lookup = lowercaseKeys ? key.toLowerCase() : key;
-			const own = Object.hasOwn(source, lookup);
-			const value = own ? source[lookup] : undefined;
+			const lookup = rawName.trim().toLowerCase();
+			const value = Object.hasOwn(source, lookup) ? source[lookup] : undefined;
 			if (value != null && value !== "" && (!truthyValue || value)) return String(value);
-			if (!own && keepUnknown) {
-				onUnknown?.(lookup);
-				return match;
-			}
 			if (fallback !== undefined) return trimFallback ? fallback.trim() : fallback;
 			return "";
 		},
