@@ -208,12 +208,6 @@ export function withLoopbackAuth(
 	return (req, res) => { void serve(req, res); };
 }
 
-export interface LoopbackPanel {
-	readonly url: string;
-	close(): void;
-	closed(): boolean;
-}
-
 export type PanelRoute = (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void> | void;
 
 export interface LoopbackPanelOptions {
@@ -227,7 +221,7 @@ export interface LoopbackPanelOptions {
 }
 
 /** Serve one authenticated loopback page with a method/path route table. */
-export async function listenPanel(options: LoopbackPanelOptions): Promise<LoopbackPanel> {
+export async function listenPanel(options: LoopbackPanelOptions): Promise<{ readonly url: string; close(): void; closed(): boolean }> {
 	const token = randomUUID();
 	let closed = false;
 	const server = createServer(withLoopbackAuth(
