@@ -5,13 +5,8 @@ import type { ModelUsage } from "./usage-parser.ts";
 
 export type SessionToolUsage = { calls: number; errors: number; durationMs: number };
 
-export type SessionSummary = {
-	id: string;
-	project: string;
-	label: string;
-	startedAt: number;
-	endedAt: number;
-	totals: UsageTotals;
+/** Per-session metrics shared by parsed sessions and their cached summary. */
+export type SessionMetrics = {
 	models: Record<string, ModelUsage>;
 	tools: Record<string, SessionToolUsage>;
 	userMessages: number;
@@ -21,6 +16,15 @@ export type SessionSummary = {
 	compactions: number;
 	assistantOutput: boolean;
 	stops: Record<string, number>;
+};
+
+export type SessionSummary = SessionMetrics & {
+	id: string;
+	project: string;
+	label: string;
+	startedAt: number;
+	endedAt: number;
+	totals: UsageTotals;
 	activeDays: number;
 };
 

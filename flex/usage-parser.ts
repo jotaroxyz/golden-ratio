@@ -8,7 +8,7 @@ import {
 } from "../session.ts";
 import { dateKey } from "../format.ts";
 import { isRecord, isRecordOf } from "../util.ts";
-import { isSessionSummary, type SessionSummary, type SessionToolUsage } from "./session-stats.ts";
+import { isSessionSummary, type SessionMetrics, type SessionSummary, type SessionToolUsage } from "./session-stats.ts";
 
 export type ModelUsage = UsageCount;
 export type HourBucket = UsageCount;
@@ -40,7 +40,7 @@ export function isFileRecord(value: unknown): value is FileRecord {
 		&& isSessionSummary(value.session);
 }
 
-export type ParsedSession = {
+export type ParsedSession = SessionMetrics & {
 	id: string;
 	project: string;
 	projectLabel: string;
@@ -49,15 +49,6 @@ export type ParsedSession = {
 	days: Record<string, UsageTotals>;
 	dayHours: Record<string, Record<number, HourBucket>>;
 	dayModels: Record<string, Record<string, ModelUsage>>;
-	models: Record<string, ModelUsage>;
-	tools: Record<string, SessionToolUsage>;
-	userMessages: number;
-	assistantMs: number;
-	longestRun: number;
-	peakContext: number;
-	compactions: number;
-	assistantOutput: boolean;
-	stops: Record<string, number>;
 };
 
 const USAGE_NEEDLE = Buffer.from('"usage":');
