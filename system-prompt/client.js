@@ -1,5 +1,5 @@
 // @ts-check
-/** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Failure, Task, DocumentTask, Dialog, RevisionSummary } from './client.js' */
+/** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Task, DocumentTask, Dialog } from './client.js' */
 import { compose, diffLines, DocumentOperations, estimateTokens, highlight, parseConfig, parseProfile, PromptDocumentModel, RequestError, resolveBlocks } from "./engine.js";
 
 /** @typedef {{ task: DocumentTask; generation: number; id: string }} DocumentOperation */

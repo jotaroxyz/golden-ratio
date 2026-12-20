@@ -15,7 +15,7 @@ import {
 } from "./processes.ts";
 import { buildActivity } from "./presence.ts";
 import { gitBranch } from "./runtime.ts";
-import { transcriptTotals, type UsageTotals } from "./totals.ts";
+import { transcriptTotals, type UsageTotals } from "../session.ts";
 import { createUsageStore, type UsageStore } from "./usage.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 import { buildVariables, type VariableContext } from "./variables.ts";

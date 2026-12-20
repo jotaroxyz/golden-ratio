@@ -12,7 +12,7 @@ import { createPresenceLock, listProcesses, publish, selectProcess, type Process
 import { gitBranch } from "./runtime.ts";
 import { isRecord } from "../util.ts";
 import { listSessionFiles, projectKey, sameSessionRevision } from "./sessions.ts";
-import { transcriptTotals, usageTotal } from "./totals.ts";
+import { transcriptTotals, usageTotal } from "../session.ts";
 import { createUsageStore } from "./usage.ts";
 import { parseSessionBuffer } from "./usage-parser.ts";
 import { buildSessionReview, type SessionSummary } from "./session-stats.ts";

@@ -127,6 +127,5 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
 
 export const subsystem: Subsystem = {
   id: "system-prompt",
-  dependencies: [],
   init: (runtime) => installSystemPrompt(runtime.pi, runtime.prompt, runtime.facts),
 };

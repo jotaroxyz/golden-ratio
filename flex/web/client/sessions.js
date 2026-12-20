@@ -270,7 +270,6 @@ const renderSessionTools = () => {
 		row.append(cell);
 		body.append(row);
 		$("session-tools-toggle").hidden = true;
-		$("session-tools-more").textContent = "";
 		return;
 	}
 	const visible = list.slice(0, store.showAllSessionTools ? list.length : 10);
@@ -298,7 +297,6 @@ const renderSessionTools = () => {
 	}
 	$("session-tools-toggle").hidden = list.length <= 10;
 	$("session-tools-toggle").textContent = store.showAllSessionTools ? "show top 10" : `show all ${list.length} tools`;
-	$("session-tools-more").textContent = "";
 };
 
 const renderSessionBreakdown = () => {

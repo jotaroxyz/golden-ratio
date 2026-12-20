@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { json } from "../web.ts";
-import type { UsageTotals } from "./totals.ts";
+import type { UsageTotals } from "../session.ts";
 import { buildVariables, cacheHitRate, type VariableContext } from "./variables.ts";
 
 /** Path the widget site fetches. The host is whatever tunnel fronts the loopback port. */

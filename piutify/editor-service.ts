@@ -7,7 +7,7 @@ export class EditorService {
   private previousEditor: { factory: EditorFactory | undefined } | undefined;
   private readonly editorFactory: EditorFactory;
 
-  constructor(private readonly getRenderTheme: () => Theme) {
+  constructor(getRenderTheme: () => Theme) {
     this.editorFactory = (tui, theme, keys) => new PiutifyEditor(tui, theme, keys, getRenderTheme);
   }
 

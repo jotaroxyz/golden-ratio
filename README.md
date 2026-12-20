@@ -24,7 +24,7 @@ On Windows, run `install.bat` from this repository. It registers this checkout a
 
 ## subsystems
 
-Each subsystem entry module exports a `subsystem` descriptor (`id`, `dependencies`, `init`) alongside its default `init(pi)` function. `subsystems.ts` resolves the manifest in declaration order, initializing declared dependencies first and failing clearly on duplicate ids, unknown dependencies, or cycles. Only order-dependent subsystems should declare dependencies.
+Each subsystem entry module exports a `subsystem` descriptor (`id`, `init`) alongside its default `init(pi)` function. `subsystems.ts` initializes the manifest in declaration order.
 
 To add a subsystem, export its descriptor from its entry module and add it to `SUBSYSTEMS` in `subsystems.ts`. `npm run check` discovers `*.test.ts` files under the repository automatically.
 

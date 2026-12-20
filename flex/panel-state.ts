@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import type { PresenceState, ProcessInfo } from "./processes.ts";
-import { emptyTotals } from "./totals.ts";
+import { emptyTotals } from "../session.ts";
 import type { FlexConfig } from "./config.ts";
 import type { ModelUsage } from "./usage-parser.ts";
 import type { ByPeriod, ProjectUsage, UsageStats } from "./usage-aggregate.ts";

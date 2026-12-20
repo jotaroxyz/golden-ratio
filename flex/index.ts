@@ -38,4 +38,4 @@ export function installFlex(runtime: SessionRuntime): void {
   scope.onDispose(() => { coordinator.dispose(); });
 }
 
-export const subsystem: Subsystem = { id: "flex", dependencies: [], init: (runtime) => installFlex(runtime) };
+export const subsystem: Subsystem = { id: "flex", init: (runtime) => installFlex(runtime) };

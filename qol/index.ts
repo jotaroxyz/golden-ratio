@@ -134,4 +134,4 @@ export default function qol(pi: ExtensionAPI): void {
   });
 }
 
-export const subsystem: Subsystem = { id: "qol", dependencies: [], init: (runtime) => qol(runtime.pi) };
+export const subsystem: Subsystem = { id: "qol", init: (runtime) => qol(runtime.pi) };

@@ -4,7 +4,7 @@ import { DEFAULT_CONFIG, DEFAULT_WIDGET, generateWidgetKey, sanitizeConfig, sani
 import { buildPanelState } from "./panel-state.ts";
 import { buildWidgetPayload, startWidgetServer, widgetLocalUrl, WIDGET_PATH } from "./widget.ts";
 import { startPanel } from "./web/server.ts";
-import type { UsageTotals } from "./totals.ts";
+import type { UsageTotals } from "../session.ts";
 import type { VariableContext } from "./variables.ts";
 
 const totals = (overrides: Partial<UsageTotals> = {}): UsageTotals => ({

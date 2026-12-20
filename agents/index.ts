@@ -255,4 +255,4 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   pi.on("session_shutdown", async () => { await subagents.close(); });
 }
 
-export const subsystem: Subsystem = { id: "agents", dependencies: [], init: (runtime) => installAgents(runtime.pi, runtime.prompt) };
+export const subsystem: Subsystem = { id: "agents", init: (runtime) => installAgents(runtime.pi, runtime.prompt) };

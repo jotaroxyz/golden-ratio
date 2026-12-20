@@ -1,4 +1,4 @@
-import { addCount, addTotals, emptyCount, emptyTotals, type UsageCount, type UsageTotals } from "./totals.ts";
+import { addCount, addTotals, emptyCount, emptyTotals, type UsageCount, type UsageTotals } from "../session.ts";
 import { dateKey, recentDateKeys } from "../format.ts";
 import { addModelMap, type FileRecord, type HourBucket, type ModelUsage } from "./usage-parser.ts";
 import { buildSessionReview, type SessionReview } from "./session-stats.ts";

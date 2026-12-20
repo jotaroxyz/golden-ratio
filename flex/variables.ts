@@ -1,5 +1,5 @@
 import { compactTokens, formatCost, formatDuration, fullTokens, clockTime } from "../format.ts";
-import type { UsageTotals } from "./totals.ts";
+import type { UsageTotals } from "../session.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 
 export type VariableContext = {

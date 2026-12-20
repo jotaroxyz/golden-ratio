@@ -4,7 +4,7 @@ import {
   type SelectItem,
 } from "@earendil-works/pi-tui";
 import type { Persona } from "./personas.ts";
-import { borderText, frameRow } from "./border.ts";
+import { borderText, frameRow } from "../tui/chrome.ts";
 
 export async function pickPersona(
   ctx: ExtensionCommandContext, personas: Persona[], current?: string, title = "persona",

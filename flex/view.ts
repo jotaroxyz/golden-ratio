@@ -3,7 +3,7 @@ import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import type { FlexConfig } from "./config.ts";
 import { clockTime, compactTokens, formatCost } from "../format.ts";
 import type { PresenceState } from "./processes.ts";
-import type { UsageTotals } from "./totals.ts";
+import type { UsageTotals } from "../session.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 import { WIDGET_PATH } from "./widget.ts";
 

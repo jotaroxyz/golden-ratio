@@ -40,4 +40,4 @@ export function installPiutify(runtime: SessionRuntime): void {
   scope.onDispose(() => session.dispose());
 }
 
-export const subsystem: Subsystem = { id: "piutify", dependencies: [], init: (runtime) => installPiutify(runtime) };
+export const subsystem: Subsystem = { id: "piutify", init: (runtime) => installPiutify(runtime) };

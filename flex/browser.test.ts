@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { start } from "./web/client/main.js";
 import { DEFAULT_CONFIG } from "./config.ts";
 import { buildPanelState, type PanelState } from "./panel-state.ts";
-import { emptyTotals } from "./totals.ts";
+import { emptyTotals } from "../session.ts";
 import { buildSessionReview, type SessionSummary, type SessionToolUsage } from "./session-stats.ts";
 
 const asset = (name: string) => fileURLToPath(new URL(`./web/${name}`, import.meta.url));

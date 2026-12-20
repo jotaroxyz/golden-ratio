@@ -6,7 +6,7 @@ import {
   type Component, type TUI, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { type Child, elapsedTime, Subagents } from "./subagents.ts";
-import { borderText, frameRow } from "./border.ts";
+import { borderText, frameRow } from "../tui/chrome.ts";
 import { formatDuration } from "../format.ts";
 import { branchMessages, TranscriptRenderer } from "../tui/transcript.ts";
 

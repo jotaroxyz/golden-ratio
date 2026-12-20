@@ -2,7 +2,7 @@
 /** @import { BreakdownRow, FlexEnv } from './client.js' */
 /** @import { createStore } from './state.js' */
 /** @typedef {ReturnType<typeof import("./ui.js").createUi>} Ui */
-import { compact, cost, duration, full, grouped, num } from "./format.js";
+import { compact, cost, duration, full, grouped } from "./format.js";
 import { rangeMeta, sharePercent } from "./metrics.js";
 
 /** @typedef {{ label: string; className: string; text: (item: BreakdownRow, total: number) => string }} BreakdownColumn */
@@ -102,7 +102,6 @@ export function createModels(ctx) {
 		}
 		$("models-toggle").hidden = list.length <= 10;
 		$("models-toggle").textContent = store.showAllModels ? "show top 10" : `show all ${list.length} ${store.breakdownView}`;
-		$("models-more").textContent = "";
 	};
 
 	const renderSource = () => {
