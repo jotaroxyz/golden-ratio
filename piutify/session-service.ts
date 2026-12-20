@@ -1,18 +1,20 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { SessionFactEvents, SessionFacts } from "../session-facts.ts";
+import type { PiutifyActions, ActionOptions } from "./actions.ts";
 import { installCollapsedToolImages } from "./tools.ts";
 import { installThinkingPanels } from "./thinking.ts";
 import { installUserPrompts } from "./user.ts";
 import { installCompactDock } from "./dock.ts";
 import { installConversationColumn } from "./conversation.ts";
 import type { PiutifyConfigStore } from "./config.ts";
-import { createFooter } from "./footer.ts";
+import { contextLabel, sidebarContext } from "./context.ts";
+import { createFooter, type FooterView, type FooterData } from "./footer.ts";
 import { EditorService } from "./editor-service.ts";
-import type { SidebarProjects } from "./projects.ts";
-import { wireSessionEvents } from "./session-events.ts";
+import type { SidebarProjects, SidebarSession } from "./projects.ts";
+import { directoryLabel, sidebarCost, type SidebarAction, type SidebarData } from "./sidebar.ts";
 import type { SidebarService } from "./sidebar-service.ts";
 import type { TerminalService } from "./terminal-service.ts";
 import { SessionTracker } from "./tracker.ts";
-import type { SessionFacts } from "../session-facts.ts";
 
 export interface SessionServiceDeps {
   pi: ExtensionAPI;
@@ -21,18 +23,28 @@ export interface SessionServiceDeps {
   projects: SidebarProjects;
   terminal: TerminalService;
   sidebar: SidebarService;
+  actions: PiutifyActions;
 }
 
-/** Owns one TUI session's context, installers, footer, and cleanup. */
+/** The single Piutify session controller: owns session state changes, view data, timing, and interaction dispatch. */
 export class SessionService {
   private currentContext?: ExtensionContext;
   private renderTheme!: Theme;
   private reportedError = false;
   private readonly disposers: (() => void)[] = [];
-  private readonly tracker: SessionTracker;
+  private tracker?: SessionTracker;
   private readonly editor: EditorService;
   private footer?: ReturnType<typeof createFooter>;
-  private stopEvents: (() => void) | undefined;
+  private footerData?: FooterData;
+  private cadenceTimer?: NodeJS.Timeout;
+  private cadenceTicks = 0;
+  private animationTimer?: NodeJS.Timeout;
+  private usageKey?: string;
+  private usageLabel = "";
+  private sidebarUsageKey?: string;
+  private sidebarUsage = "";
+  private sidebarSignature = "";
+  private readonly offs: (() => void)[] = [];
 
   readonly reportError = (error: unknown): void => {
     if (!this.reportedError && this.currentContext) this.currentContext.ui.notify(`piutify: ${String(error)}`, "warning");
@@ -40,17 +52,39 @@ export class SessionService {
   };
 
   constructor(private readonly deps: SessionServiceDeps) {
-    this.tracker = new SessionTracker(deps.pi, this.reportError, deps.facts);
     this.editor = new EditorService(() => this.getRenderTheme());
-    this.stopEvents = wireSessionEvents({
-      facts: deps.facts,
-      projects: deps.projects,
-      sidebar: deps.sidebar,
-      terminal: deps.terminal,
-      start: (ctx) => this.start(ctx),
-      cleanup: () => this.cleanup(),
-      reportError: this.reportError,
-    });
+    const { facts } = deps;
+    const refresh = (): void => {
+      this.refreshSidebarView();
+      deps.terminal.requestRender();
+    };
+    this.offs.push(
+      facts.on("session_start", ({ ctx }) => this.start(ctx)),
+      facts.on("agent_start", ({ ctx }) => {
+        if (!facts.snapshot().tracking) return;
+        void deps.projects.update("running", ctx).catch(this.reportError);
+        refresh();
+      }),
+      facts.on("turn_start", () => {
+        if (!facts.snapshot().tracking) return;
+        refresh();
+      }),
+      facts.on("turn_end", () => { refresh(); }),
+      facts.on("model_select", () => { refresh(); }),
+      facts.on("thinking_level_select", () => { refresh(); }),
+      facts.on("session_info_changed", ({ ctx }) => {
+        if (!facts.snapshot().tracking || !ctx) return;
+        void deps.projects.enter(ctx).catch(this.reportError);
+      }),
+      facts.on("agent_settled", async ({ outcome, ctx }: SessionFactEvents["agent_settled"]) => {
+        if (!facts.snapshot().tracking) return;
+        await deps.projects.update(outcome, ctx).catch(this.reportError);
+        refresh();
+        await this.pollProjects().catch(this.reportError);
+        deps.terminal.requestRender();
+      }),
+      facts.on("session_shutdown", () => this.cleanup()),
+    );
   }
 
   context(): ExtensionContext | undefined {
@@ -64,14 +98,20 @@ export class SessionService {
 
   async start(ctx: ExtensionContext): Promise<void> {
     if (ctx.mode !== "tui") {
+      this.deps.projects.reopen();
       await this.deps.projects.enter(ctx).catch(this.reportError);
       return;
     }
+    if (this.currentContext || this.tracker || this.footer || this.disposers.length) await this.cleanup();
+    this.reportedError = false;
     this.currentContext = ctx;
     this.renderTheme = ctx.ui.theme;
+    this.resetViewCaches();
     try {
       await this.deps.config.load();
+      this.deps.projects.reopen();
       await this.deps.projects.enter(ctx).catch(this.reportError);
+      this.tracker = new SessionTracker(this.deps.pi, this.reportError, this.deps.facts);
       this.disposers.push(installCollapsedToolImages(() => this.deps.config.get().toolPreviews));
       this.disposers.push(installThinkingPanels(() => this.getRenderTheme()));
       this.disposers.push(installUserPrompts(() => this.getRenderTheme(), () => this.currentContext?.sessionManager.getBranch() ?? []));
@@ -82,18 +122,15 @@ export class SessionService {
       const sidebarComponent = this.deps.sidebar.createComponent();
       ctx.ui.setFooter((tui, theme, footerData) => {
         this.deps.terminal.setTui(tui);
+        this.footerData = footerData;
         const footer = createFooter({
-          ctx,
           tui,
           theme,
           footerData,
-          facts: this.deps.facts,
-          isCurrent: () => this.currentContext === ctx,
-          sidebar: this.deps.sidebar,
           terminal: this.deps.terminal,
+          view: () => this.footerView(),
         });
         this.footer = footer;
-        this.deps.sidebar.setRefresh(footer.refresh);
         return footer;
       });
       await this.deps.terminal.install(ctx.ui.theme);
@@ -111,7 +148,8 @@ export class SessionService {
           }));
         }
       }
-      this.deps.sidebar.sync();
+      this.syncSidebar();
+      this.startAnimation();
       ctx.ui.setWorkingVisible(false);
       ctx.ui.setHiddenThinkingLabel("Thought");
     } catch (error) {
@@ -124,19 +162,164 @@ export class SessionService {
     if (this.currentContext) this.editor.apply(this.currentContext, this.deps.config.get().minimalPrompt);
   }
 
+  /** Start or stop the sidebar refresh cadence using the current configuration. */
+  syncSidebar(): void {
+    clearInterval(this.cadenceTimer);
+    this.cadenceTimer = undefined;
+    this.cadenceTicks = 0;
+    if (!this.deps.config.get().sidebar || !this.currentContext) {
+      this.deps.sidebar.unfocus();
+    } else {
+      this.refreshSidebarView();
+      void this.pollProjects().catch(this.reportError);
+      this.cadenceTimer = setInterval(() => {
+        if (!this.deps.sidebar.visible()) return;
+        if (this.deps.facts.snapshot().working) {
+          this.refreshSidebarView();
+          this.deps.terminal.requestRender();
+        }
+        if (++this.cadenceTicks % 2 === 0) void this.pollProjects().catch(this.reportError);
+      }, 1000);
+      this.cadenceTimer.unref();
+    }
+    this.deps.terminal.invalidate();
+    this.deps.terminal.requestRender();
+  }
+
+  dispatch(action: SidebarAction): void {
+    const ctx = this.currentContext;
+    if (!ctx) return;
+    void this.performAction(action, ctx).catch(this.reportError);
+  }
+
+  async performAction(action: SidebarAction, ctx: ExtensionContext): Promise<void> {
+    await this.deps.actions.perform(action, ctx, this.actionOptions());
+  }
+
+  async showProjects(ctx: ExtensionContext): Promise<void> {
+    await this.deps.actions.showProjects(ctx, this.actionOptions());
+  }
+
   async cleanup(): Promise<void> {
-    const stop = this.stopEvents;
-    this.stopEvents = undefined;
-    stop?.();
-    this.tracker.dispose();
+    clearInterval(this.cadenceTimer);
+    clearInterval(this.animationTimer);
+    this.cadenceTimer = undefined;
+    this.animationTimer = undefined;
+    this.tracker?.dispose();
+    this.tracker = undefined;
     this.deps.sidebar.cleanup();
     if (this.currentContext) this.renderTheme = this.currentContext.ui.theme;
     this.currentContext = undefined;
     this.footer?.dispose();
     this.footer = undefined;
+    this.footerData = undefined;
     for (const dispose of this.disposers.splice(0)) dispose();
     this.deps.terminal.cleanup();
     this.editor.reset();
+    this.resetViewCaches();
     await this.deps.projects.close();
+  }
+
+  async dispose(): Promise<void> {
+    for (const off of this.offs.splice(0).reverse()) off();
+    await this.cleanup();
+  }
+
+  private actionOptions(): ActionOptions {
+    return {
+      onViewed: (session: SidebarSession) => {
+        void this.markViewed(session).catch(this.reportError);
+      },
+    };
+  }
+
+  private async markViewed(session: SidebarSession): Promise<void> {
+    await this.deps.projects.viewed(session);
+    await this.pollProjects();
+  }
+
+  private async pollProjects(): Promise<void> {
+    const changed = await this.deps.sidebar.pollProjects();
+    if (!changed) return;
+    this.refreshSidebarView();
+    this.deps.terminal.requestRender();
+  }
+
+  private resetViewCaches(): void {
+    this.usageKey = undefined;
+    this.usageLabel = "";
+    this.sidebarUsageKey = undefined;
+    this.sidebarUsage = "";
+    this.sidebarSignature = "";
+  }
+
+  private statusText(): string {
+    const statuses = this.footerData?.getExtensionStatuses();
+    return statuses ? [...statuses.values()].filter(Boolean).join(" · ") : "";
+  }
+
+  private refreshSidebarView(): void {
+    const ctx = this.currentContext;
+    if (!ctx || !this.deps.sidebar.visible()) return;
+    const snapshot = this.deps.facts.snapshot();
+    const model = snapshot.model;
+    const key = `${ctx.sessionManager.getLeafId()}:${model?.provider}/${model?.id}`;
+    if (key !== this.sidebarUsageKey) {
+      this.sidebarUsageKey = key;
+      this.sidebarUsage = sidebarContext(ctx, sidebarCost(ctx.sessionManager.getEntries()));
+    }
+    const data: SidebarData = {
+      cwd: ctx.cwd,
+      elapsed: snapshot.elapsedMs,
+      working: snapshot.working,
+      turns: snapshot.turns,
+      model: model?.name ?? model?.id ?? "no model",
+      thinking: snapshot.thinking,
+      context: this.sidebarUsage,
+      statuses: this.statusText(),
+      projects: this.deps.sidebar.rows,
+    };
+    const signature = JSON.stringify([
+      data.working, Math.floor(data.elapsed / 1000), data.turns, data.model, data.thinking,
+      data.context, data.statuses, this.deps.sidebar.signature,
+    ]);
+    if (signature === this.sidebarSignature) return;
+    this.sidebarSignature = signature;
+    this.deps.sidebar.update(data);
+  }
+
+  private footerView(): FooterView {
+    const ctx = this.currentContext;
+    if (!ctx) return { active: false, sidebarVisible: false, idle: true, left: "", right: "" };
+    if (this.deps.sidebar.visible()) return { active: true, sidebarVisible: true, idle: ctx.isIdle(), left: "", right: "" };
+    this.deps.sidebar.unfocus();
+    const statuses = this.statusText();
+    const snapshot = this.deps.facts.snapshot();
+    const model = snapshot.model;
+    const key = `${ctx.sessionManager.getSessionId()}:${ctx.sessionManager.getLeafId()}:${model?.provider}/${model?.id}`;
+    if (key !== this.usageKey) {
+      this.usageKey = key;
+      this.usageLabel = contextLabel(ctx);
+    }
+    const modelLabel = model?.name ?? model?.id ?? "no model";
+    const level = snapshot.thinking;
+    const directory = directoryLabel(ctx.cwd);
+    const left = [directory, this.footerData?.getGitBranch(), statuses].filter(Boolean).join(" · ");
+    const right = [modelLabel, level === "off" ? "" : level, this.usageLabel].filter(Boolean).join(" · ");
+    return { active: true, sidebarVisible: false, idle: ctx.isIdle(), left, right };
+  }
+
+  private startAnimation(): void {
+    clearInterval(this.animationTimer);
+    this.animationTimer = setInterval(() => {
+      const ctx = this.currentContext;
+      if (!ctx || ctx.isIdle()) return;
+      if (this.deps.sidebar.visible()) {
+        this.deps.sidebar.animate();
+        return;
+      }
+      this.footer?.tick();
+    }, 80);
+    this.animationTimer.unref();
   }
 }

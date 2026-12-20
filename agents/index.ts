@@ -8,7 +8,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { defineConfigSection, readSection, updateSection, type ConfigSection } from "../config.ts";
 import type { Subsystem } from "../subsystems.ts";
-import { usePromptPipeline, type PersonaPromptInput } from "../prompt.ts";
+import { usePromptPipeline, type PersonaPromptInput, type PromptPipeline } from "../prompt.ts";
 import { contributeSettings } from "../settings.ts";
 import { isRecord } from "../util.ts";
 import { PERSONA_STATE, isPersonaState, lastCustomEntryData, type PersonaState } from "../session.ts";
@@ -43,13 +43,16 @@ export const agentsConfigSchema: ConfigSection<AgentsConfig> = {
 defineConfigSection("agents", agentsConfigSchema);
 
 export default function agents(pi: ExtensionAPI): void {
+  installAgents(pi, usePromptPipeline(pi));
+}
+
+export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void {
   let context: ExtensionContext;
   let personas: Persona[] = [];
   let state: PersonaState = {};
   let unavailableNotified = "";
   let config: AgentsConfig = {};
   const subagents = new Subagents(pi, () => context);
-  const pipeline = usePromptPipeline(pi);
 
   const directory = () => {
     const value = config.directory;
@@ -252,4 +255,4 @@ export default function agents(pi: ExtensionAPI): void {
   pi.on("session_shutdown", async () => { await subagents.close(); });
 }
 
-export const subsystem: Subsystem = { id: "agents", dependencies: [], init: agents };
+export const subsystem: Subsystem = { id: "agents", dependencies: [], init: (runtime) => installAgents(runtime.pi, runtime.prompt) };

@@ -206,7 +206,7 @@
 		.tbtn.accent:hover { color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
 	}
 
-	/* Three-page horizontal slide stage */
+	/* Horizontal slide stage sized by the registered page collection */
 	.stage {
 		position: relative;
 		flex: 1 1 auto;
@@ -215,22 +215,16 @@
 	}
 	.pages {
 		display: flex;
-		width: 300%;
+		width: 100%;
 		height: 100%;
 		transform: translateX(0%);
 	}
 	.pages.ready {
 		transition: transform var(--t-page) var(--e-page);
 	}
-	.pages[data-page="1"] {
-		transform: translateX(-33.3333%);
-	}
-	.pages[data-page="2"] {
-		transform: translateX(-66.6667%);
-	}
 	.page-view {
-		width: 33.3333%;
-		flex: 0 0 33.3333%;
+		width: 100%;
+		flex: 0 0 100%;
 		height: 100%;
 		overflow-y: auto;
 		overflow-x: hidden;

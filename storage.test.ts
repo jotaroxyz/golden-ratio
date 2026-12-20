@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createPresenceLock, withFileLock } from "./storage.ts";
+import { readCachedJsonFile, readJsonFile, withFileLock } from "./storage.ts";
 
 const tempDirs: string[] = [];
 after(async () => {
@@ -22,27 +22,6 @@ const ageFile = async (path: string, ageMs: number): Promise<void> => {
   const time = new Date(Date.now() - ageMs);
   await utimes(path, time, time);
 };
-
-test("presence lock self-heals corrupt, empty, and dead-owner lock files", async () => {
-  const lockPath = join(await tmp(), "presence.pid");
-  for (const content of ["", "  \n", "not-a-pid", "999999", "0"]) {
-    await writeFile(lockPath, content);
-    const lock = createPresenceLock(() => lockPath, process.pid);
-    assert.equal(lock.claim(), true, `claim should recover from ${JSON.stringify(content)}`);
-    assert.equal((await readFile(lockPath, "utf8")).trim(), String(process.pid));
-    lock.release();
-    await assert.rejects(stat(lockPath), { code: "ENOENT" });
-  }
-});
-
-test("presence lock releases only when it still owns the file", async () => {
-  const lockPath = join(await tmp(), "presence.pid");
-  const lock = createPresenceLock(() => lockPath, process.pid);
-  assert.equal(lock.claim(), true);
-  await writeFile(lockPath, "999999");
-  lock.release();
-  assert.equal((await readFile(lockPath, "utf8")).trim(), "999999");
-});
 
 test("withFileLock recovers a stale lock and removes it after the critical section", async () => {
   const root = await tmp();
@@ -128,4 +107,24 @@ test("release after a stale takeover leaves the new holder's lock intact", async
   releaseB();
   await b;
   await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+const stringRecord = (value: unknown): value is { value: string } =>
+  typeof value === "object" && value !== null && typeof (value as { value?: unknown }).value === "string";
+
+test("authoritative JSON reads reject malformed files while cache reads treat them as misses", async () => {
+  const root = await tmp();
+  const missing = join(root, "missing.json");
+  const malformed = join(root, "malformed.json");
+  await writeFile(malformed, "{");
+
+  assert.equal(await readJsonFile(missing, stringRecord), undefined);
+  assert.equal(await readCachedJsonFile(missing, stringRecord), undefined);
+  await assert.rejects(readJsonFile(malformed, stringRecord), SyntaxError);
+  assert.equal(await readCachedJsonFile(malformed, stringRecord), undefined);
+
+  const wrongShape = join(root, "wrong.json");
+  await writeFile(wrongShape, JSON.stringify({ value: 1 }));
+  assert.equal(await readJsonFile(wrongShape, stringRecord), undefined);
+  assert.equal(await readCachedJsonFile(wrongShape, stringRecord), undefined);
 });

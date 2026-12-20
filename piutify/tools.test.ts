@@ -26,6 +26,7 @@ import {
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { getThemeByName, theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
+import { contributeShellReceipts, type ShellReceiptProvider } from "../qol/shell-receipts.ts";
 import { contributeToolLabels, type ToolLabelProvider } from "../tool-labels.ts";
 import { installCollapsedToolImages, registerToolReceipts } from "./tools.ts";
 
@@ -40,7 +41,7 @@ const widths = [0, 1, 8, 80, 160];
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aH2QAAAAASUVORK5CYII=";
 const previewHints = /more lines|earlier lines|more output available|to expand/;
 
-function resolver(enabled = () => true, labelFor?: ToolLabelProvider): ToolRendererResolver {
+function resolver(enabled = () => true, labelFor?: ToolLabelProvider, receiptFor?: ShellReceiptProvider): ToolRendererResolver {
   let registered: ToolRendererResolver | undefined;
   const starts: (() => void)[] = [];
   const api = new Proxy({
@@ -61,6 +62,7 @@ function resolver(enabled = () => true, labelFor?: ToolLabelProvider): ToolRende
   }) as unknown as ExtensionAPI;
   registerToolReceipts(api, enabled);
   if (labelFor) contributeToolLabels(api, labelFor);
+  if (receiptFor) contributeShellReceipts(api, receiptFor);
   for (const start of starts) start();
   assert.ok(registered);
   return registered;
@@ -132,8 +134,16 @@ test("registers only a renderer, chains once, and frames every name unless disab
   }
   enabled = false;
   for (const name of [...builtins, ...customNames]) {
-    assert.equal(resolve(name, next), downstream);
-    assert.equal(resolve(name, () => undefined), undefined);
+    const wrapped = resolve(name, next);
+    if (name === "bash" || name === "powershell") {
+      assert.notEqual(wrapped, downstream);
+      assert.equal(wrapped?.renderShell, downstream.renderShell);
+      assert.equal(wrapped?.renderResult, downstream.renderResult);
+      assert.ok(resolve(name, () => undefined)?.renderCall);
+    } else {
+      assert.equal(wrapped, downstream);
+      assert.equal(resolve(name, () => undefined), undefined);
+    }
   }
   enabled = true;
   assert.notEqual(resolve("delegate", next), downstream);
@@ -220,6 +230,25 @@ test("contributed completed-call labels override shell and custom summaries with
       assert.ok(frame.call.render(100)[0]!.includes(theme.fg("error", "-1")));
       assert.equal(plain(frame.call).some((line) => line.trimEnd() === "   │ native call"), expanded);
     }
+  }
+});
+
+test("structured shell receipts own presentation without parsing label text", () => {
+  const args = Object.freeze({ command: "fixture" });
+  const resolve = resolver(() => true, (_name, input) => {
+    assert.equal(input, args);
+    return { name: "edit", detail: "must not be parsed" };
+  }, (name, input) => {
+    assert.equal(input, args);
+    return name === "bash" ? { kind: "edit", tool: "bash", path: "src/a.ts", added: 4, removed: 2 } : undefined;
+  });
+  for (const expanded of [false, true, false]) {
+    const frame = row("bash", args, { renderCall: () => new Text("native call", 0, 0) }, resolve)
+      .update(output("done"), { argsComplete: true, isPartial: false, expanded });
+    assert.equal(plain(frame.call)[0], " ✓ edit src/a.ts ≈ +4 -2 · via bash");
+    assert.ok(frame.call.render(100)[0]!.includes(theme.fg("success", "+4")));
+    assert.ok(frame.call.render(100)[0]!.includes(theme.fg("error", "-2")));
+    assert.equal(plain(frame.call).some((line) => line.trimEnd() === "   │ native call"), expanded);
   }
 });
 

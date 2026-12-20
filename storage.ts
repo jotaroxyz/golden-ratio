@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { readFileSync, watch, type FSWatcher } from "node:fs";
 import { link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
@@ -8,137 +8,8 @@ import { atomicWriteFile, atomicWriteFileSync, isAlive } from "./fs.ts";
 const LOCK_STALE_MS = 5_000;
 // A waiter outlives the stale threshold so a crashed holder's lock is recoverable in one call.
 const LOCK_WAIT_MS = 10_000;
-const PRESENCE_LOCK_STALE_MS = 60_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const tempSibling = (path: string): string => `${path}.${process.pid}.${randomUUID()}.tmp`;
-
-export interface PresenceLock {
-  claim(): boolean;
-  release(): void;
-}
-
-const lockPid = (path: string): number | undefined => {
-  try {
-    const parsed = Number(readFileSync(path, "utf8").trim());
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
-const lockFresh = (path: string, staleMs: number): boolean => {
-  try {
-    return Date.now() - statSync(path).mtimeMs < staleMs;
-  } catch {
-    return false;
-  }
-};
-
-const lockExists = (path: string): boolean => {
-  try {
-    statSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-// Create the complete lock file first, then link it into place so a contender never sees a
-// half-written lock. link() fails with EEXIST when another file already holds the path.
-const createExclusiveSync = (path: string, content: string): boolean => {
-  const temp = tempSibling(path);
-  try {
-    writeFileSync(temp, content, { mode: 0o600 });
-    linkSync(temp, path);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
-  } finally {
-    try { unlinkSync(temp); } catch {}
-  }
-};
-
-// Move a stale/corrupt lock out of the way atomically, then verify it was still the stale file.
-// If another process replaced it first, restore the fresh lock without clobbering it.
-const reclaimSync = (path: string, isStale: (temp: string) => boolean): boolean => {
-  const temp = tempSibling(path);
-  try {
-    renameSync(path, temp);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
-  }
-  if (!isStale(temp)) {
-    try { linkSync(temp, path); } catch {}
-    try { unlinkSync(temp); } catch {}
-    return false;
-  }
-  try { unlinkSync(temp); } catch {}
-  return true;
-};
-
-export function createPresenceLock(lockPath: () => string, pid = process.pid): PresenceLock {
-  let ownsLock = false;
-  const presenceStale = (path: string): boolean => {
-    const owner = lockPid(path);
-    return owner === undefined || !isAlive(owner) || !lockFresh(path, PRESENCE_LOCK_STALE_MS);
-  };
-
-  return {
-    claim(): boolean {
-      const path = lockPath();
-      const settle = (owned: boolean): boolean => {
-        ownsLock = owned;
-        return owned;
-      };
-      try {
-        mkdirSync(dirname(path), { recursive: true });
-      } catch {
-        return settle(false);
-      }
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const owner = lockPid(path);
-        if (owner === pid) {
-          // Refreshing our own lock doubles as the liveness heartbeat other windows check.
-          try { writeFileSync(path, String(pid), { mode: 0o600 }); } catch {}
-          return settle(true);
-        }
-        if (owner !== undefined && isAlive(owner) && lockFresh(path, PRESENCE_LOCK_STALE_MS)) {
-          return settle(false);
-        }
-        if (lockExists(path)) {
-          // Empty, corrupt, dead-owner, and stale locks all self-heal here.
-          if (!reclaimSync(path, presenceStale)) return settle(false);
-          continue;
-        }
-        try {
-          if (createExclusiveSync(path, String(pid))) return settle(lockPid(path) === pid);
-        } catch {
-          return settle(false);
-        }
-      }
-      return settle(false);
-    },
-    release(): void {
-      if (!ownsLock) return;
-      ownsLock = false;
-      const path = lockPath();
-      if (lockPid(path) !== pid) return;
-      const temp = tempSibling(path);
-      try {
-        renameSync(path, temp);
-      } catch {
-        return;
-      }
-      if (lockPid(temp) !== pid) {
-        try { linkSync(temp, path); } catch {}
-        try { unlinkSync(temp); } catch {}
-        return;
-      }
-      try { unlinkSync(temp); } catch {}
-    },
-  };
-}
 
 interface LockSnapshot {
   dev: number;
@@ -244,7 +115,7 @@ export function withPathMutationQueue<T>(path: string, run: () => Promise<T>): P
   return withFileMutationQueue(path, run);
 }
 
-/** Read UTF-8 text, returning undefined only when the file does not exist. */
+/** Read UTF-8 text for an authoritative document: only a missing file reads as undefined. */
 export async function readTextFile(path: string): Promise<string | undefined> {
   try {
     return await readFile(path, "utf8");
@@ -263,8 +134,27 @@ export function readTextFileSync(path: string): string | undefined {
   }
 }
 
-/** Parse stored JSON and keep it only when it passes the caller's validator; missing or corrupt files read as undefined. */
+/**
+ * Read an authoritative JSON document. A missing file reads as undefined and a value that fails the
+ * caller's validator is treated as absent, but unreadable files and malformed JSON throw instead of
+ * masquerading as missing state.
+ */
 export async function readJsonFile<T>(path: string, validate: (value: unknown) => value is T): Promise<T | undefined> {
+  const text = await readTextFile(path);
+  if (text === undefined) return undefined;
+  const value: unknown = JSON.parse(text);
+  return validate(value) ? value : undefined;
+}
+
+export function readJsonFileSync<T>(path: string, validate: (value: unknown) => value is T): T | undefined {
+  const text = readTextFileSync(path);
+  if (text === undefined) return undefined;
+  const value: unknown = JSON.parse(text);
+  return validate(value) ? value : undefined;
+}
+
+/** Read a disposable cache/snapshot: any read, parse, or validation failure is a cache miss. */
+export async function readCachedJsonFile<T>(path: string, validate: (value: unknown) => value is T): Promise<T | undefined> {
   try {
     const value: unknown = JSON.parse(await readFile(path, "utf8"));
     return validate(value) ? value : undefined;
@@ -273,7 +163,7 @@ export async function readJsonFile<T>(path: string, validate: (value: unknown) =
   }
 }
 
-export function readJsonFileSync<T>(path: string, validate: (value: unknown) => value is T): T | undefined {
+export function readCachedJsonFileSync<T>(path: string, validate: (value: unknown) => value is T): T | undefined {
   try {
     const value: unknown = JSON.parse(readFileSync(path, "utf8"));
     return validate(value) ? value : undefined;

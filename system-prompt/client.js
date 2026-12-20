@@ -1,28 +1,29 @@
 // @ts-check
-/// <reference path="./client.d.ts" />
-/** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Failure, Task, DocumentTask, Dialog, RevisionSummary } from './client.d.ts' */
+/** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Failure, Task, DocumentTask, Dialog, RevisionSummary } from './client.js' */
+import { compose, diffLines, DocumentOperations, estimateTokens, highlight, parseConfig, parseProfile, PromptDocumentModel, RequestError, resolveBlocks } from "./engine.js";
 
 /** @typedef {{ task: DocumentTask; generation: number; id: string }} DocumentOperation */
+const win = window;
 
 /** @template {ElementId} Id
  * @param {Id} id
  * @returns {Elements[Id]} */
-const byId = (id) => /** @type {Elements[Id]} */ (document.getElementById(id));
+const byId = (id) => /** @type {Elements[Id]} */ (win.document.getElementById(id));
 /** @template {keyof HTMLElementEventMap} Event
  * @param {ElementId} id
  * @param {Event} event
  * @param {(event: HTMLElementEventMap[Event]) => unknown} handler */
 const listen = (id, event, handler) => byId(id).addEventListener(event, /** @type {EventListener} */ (handler));
 /** @template T @param {T} value */
-const copyValue = (value) => structuredClone(value);
+const copyValue = (value) => win.structuredClone(value);
 /** @param {unknown} value */
 const serialized = (value) => JSON.stringify(value);
-const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+const fragment = new win.URLSearchParams(win.location.hash.replace(/^#/, ""));
 const authToken = fragment.get("token") ?? "";
 if (authToken) {
 	fragment.delete("token");
 	const remaining = fragment.toString();
-	window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${remaining ? `#${remaining}` : ""}`);
+	win.history.replaceState(null, "", `${win.location.pathname}${win.location.search}${remaining ? `#${remaining}` : ""}`);
 }
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -30,8 +31,6 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 const array = (value) => Array.isArray(value);
 /** @param {unknown} value @returns {value is string[]} */
 const strings = (value) => array(value) && value.every((item) => typeof item === "string");
-/** @type {Partial<Record<DocumentTask, string>>} */
-const CHANGED_MESSAGES = { Reload: "draft changed during reload; try again", Recovery: "draft changed while loading revision; recover again" };
 /** @type {Record<import('./model.ts').DiffLine["type"], string>} */
 const DIFF_SIGN = { add: "+", remove: "−", same: " " };
 
@@ -65,7 +64,7 @@ function validState(value) {
 }
 
 /** @param {string} text @param {string} query @param {boolean} sensitive */
-function literalMatches(text, query, sensitive) {
+export function literalMatches(text, query, sensitive) {
 	if (!query) return [];
 	const haystack = sensitive ? text : text.toLowerCase();
 	const needle = sensitive ? query : query.toLowerCase();
@@ -75,7 +74,7 @@ function literalMatches(text, query, sensitive) {
 }
 
 /** @param {string} text @param {number} start @param {number} end @param {boolean} outdent */
-function indentationEdit(text, start, end, outdent) {
+export function indentationEdit(text, start, end, outdent) {
 	if (start === end && !outdent) return { start, end, text: "  ", anchor: start + 2, focus: start + 2 };
 	const first = start === 0 ? 0 : text.lastIndexOf("\n", start - 1) + 1;
 	const lastSelected = end > start && text[end - 1] === "\n" ? end - 1 : end;
@@ -95,8 +94,8 @@ function indentationEdit(text, start, end, outdent) {
 /** @param {string} name @param {PromptSnapshot} native @returns {PromptProfile} */
 function createProfile(name, native) {
 	return {
-		id: crypto.randomUUID(), name, mode: native.sources.length ? "blocks" : "raw", raw: native.defaultPrompt,
-		blocks: native.sources.map((source) => ({ id: crypto.randomUUID(), name: source.name, source: source.id, enabled: true, text: null })),
+		id: win.crypto.randomUUID(), name, mode: native.sources.length ? "blocks" : "raw", raw: native.defaultPrompt,
+		blocks: native.sources.map((source) => ({ id: win.crypto.randomUUID(), name: source.name, source: source.id, enabled: true, text: null })),
 		includeNew: true, interpolate: false, variables: {}, disabledTools: [],
 	};
 }
@@ -104,11 +103,11 @@ function createProfile(name, native) {
 /** @param {PromptProfile} profile @param {string} [name] @returns {PromptProfile} */
 function cloneProfile(profile, name = profile.name) {
 	const copy = copyValue(profile);
-	return { ...copy, id: crypto.randomUUID(), name, disabledTools: [...(copy.disabledTools ?? [])], blocks: copy.blocks.map((block) => ({ ...block, id: crypto.randomUUID() })) };
+	return { ...copy, id: win.crypto.randomUUID(), name, disabledTools: [...(copy.disabledTools ?? [])], blocks: copy.blocks.map((block) => ({ ...block, id: win.crypto.randomUUID() })) };
 }
 
 /** @param {string} text @param {string} filename @param {PromptSnapshot} native @returns {PromptProfile[]} */
-function importedProfiles(text, filename, native) {
+export function importedProfiles(text, filename, native) {
 	if (/\.(?:md|markdown|txt)$/i.test(filename)) return [{ ...createProfile(filename.replace(/\.[^.]+$/, ""), native), mode: "raw", raw: text }];
 	/** @type {unknown} */
 	const value = JSON.parse(text);
@@ -124,7 +123,7 @@ function importedProfiles(text, filename, native) {
  * @returns {HTMLElementTagNameMap[Tag]} */
 function node(tag, options = {}, ...children) {
 	const { attrs = {}, on = {}, dataset = {}, ...properties } = options;
-	const element = Object.assign(document.createElement(tag), properties);
+	const element = Object.assign(win.document.createElement(tag), properties);
 	Object.assign(element.dataset, dataset);
 	for (const [name, value] of Object.entries(attrs)) element.setAttribute(name, value);
 	for (const [event, handler] of Object.entries(on)) element.addEventListener(event, /** @type {EventListener} */ (handler));
@@ -150,35 +149,37 @@ function renderCached(id, value, update) {
 	rendered.set(element, signature);
 }
 
-/** @type {PromptConfig} */
-let draftConfig;
-/** @type {PromptConfig} */
-let savedConfig;
-/** @type {PromptSnapshot} */
-let nativeSnapshot;
-/** @type {EditorState['applied']} */
-let lastApplied = null;
-let revision = "";
-/** @type {RevisionSummary[]} */
-let revisions = [];
-let loaded = false;
-let conflict = false;
-/** @type {EditorState | null} */
-let remoteState = null;
-/** @type {Failure | null} */
-let failure = null;
-let notice = "";
-/** @type {string[]} */
-let knownTools = [];
-let draftGeneration = 0;
-/** @type {DocumentOperation | null} */
-let documentOperation = null;
-/** @type {PromptConfig[]} */
-let undoStack = [];
-/** @type {PromptConfig[]} */
-let redoStack = [];
-let editGroup = "";
-let editTime = 0;
+const transport = {
+	/** @returns {Promise<EditorState>} */
+	state: readState,
+	/**
+	 * @param {{ config: PromptConfig; revision: string }} submitted
+	 * @returns {Promise<import('./model.ts').PromptDocument>}
+	 */
+	save: async (submitted) => {
+		const result = await request("/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: serialized(submitted) });
+		if (!validDocument(result)) throw new Error("invalid save response");
+		return result;
+	},
+	/**
+	 * @param {string} id
+	 * @returns {Promise<PromptConfig>}
+	 */
+	history: async (id) => {
+		const result = await request(`/api/history?id=${encodeURIComponent(id)}`);
+		if (!isObject(result) || !validConfig(result.config)) throw new Error("invalid revision response");
+		return result.config;
+	},
+};
+
+export const model = new PromptDocumentModel();
+export const ops = new DocumentOperations({
+	model,
+	transport,
+	describeError: (error) => redact(error instanceof Error ? error.message : error),
+	onChange: () => render(),
+});
+
 /** @satisfies {[{ tab: ElementId; panel: ElementId; render: () => void }, ...{ tab: ElementId; panel: ElementId; render: () => void }[]]} */
 const inspectorViews = [
 	{ tab: "tab-preview", panel: "panel-preview", render: renderPreview },
@@ -189,94 +190,58 @@ const inspectorViews = [
 /** @type {(typeof inspectorViews)[number]} */
 let inspection = inspectorViews[0];
 /** @type {Composition} */
-let composition;
+export let composition;
 let editorKey = "";
 let draggedId = "";
 /** @type {((value: string) => unknown) | null} */
 let dialogAction = null;
 /** @type {number[]} */
 let matches = [];
+// Inspector and editor UI state (document state lives in model/ops above).
 /** @type {Map<string, string | undefined>} */
 const selections = new Map();
 
-const activeProfile = () => /** @type {PromptProfile} */ (draftConfig.profiles.find((profile) => profile.id === draftConfig.active));
-const pendingVariable = () => byId("variable-name").value !== "" || byId("variable-value").value !== "";
-const isDirty = () => loaded && (serialized(draftConfig) !== serialized(savedConfig) || pendingVariable());
-const currentBlock = () => composition?.blocks.find((block) => block.id === selections.get(draftConfig.active)) ?? composition?.blocks[0] ?? null;
-const showsComposition = () => draftConfig.enabled || serialized(draftConfig) !== serialized(savedConfig);
-const displayedPrompt = () => byId("prompt-view").value === "sent" ? lastApplied?.prompt ?? "" : showsComposition() ? composition.prompt : nativeSnapshot.defaultPrompt;
+const activeProfile = () => /** @type {PromptProfile} */ (model.draft.profiles.find((profile) => profile.id === model.draft.active));
+const pendingVariable = () => model.hasPendingVariable();
+export const isDirty = () => model.isDirty();
+const currentBlock = () => composition?.blocks.find((block) => block.id === selections.get(model.draft.active)) ?? composition?.blocks[0] ?? null;
+const showsComposition = () => model.draft.enabled || model.documentChanged();
+const displayedPrompt = () => byId("prompt-view").value === "sent" ? model.applied?.prompt ?? "" : showsComposition() ? composition.prompt : model.snapshot.defaultPrompt;
 /** @param {DocumentTask} task */
-const operationIs = (task) => documentOperation?.task === task;
+const operationIs = (task) => ops.operationIs(task);
 
-/** @template T
- * @param {DocumentTask} task
- * @param {() => Promise<T>} load
- * @param {(value: T, unchanged: boolean) => void} commit
- * @param {() => unknown} retry
- * @param {string} [id] */
-async function runDocumentOperation(task, load, commit, retry, id = "") {
-	if (operationIs("Save") || ((task === "Load" || task === "Refresh") && documentOperation)) return;
-	const owner = { task, generation: draftGeneration, id };
-	const changedMessage = CHANGED_MESSAGES[task] ?? "";
-	documentOperation = owner;
-	let hadConflict = false;
-	render();
-	try {
-		const value = await load();
-		if (documentOperation !== owner) return;
-		const unchanged = owner.generation === draftGeneration;
-		if (changedMessage && !unchanged) throw new Error(changedMessage);
-		commit(value, unchanged);
-	} catch (error) {
-		if (documentOperation !== owner) return;
-		const unchanged = owner.generation === draftGeneration;
-		if (task === "Refresh" && !unchanged) return;
-		if (task === "Save" && error instanceof RequestError && error.status === 409) {
-			conflict = true;
-			remoteState = null;
-			hadConflict = true;
-		}
-		reportFailure(task, changedMessage && !unchanged ? new Error(changedMessage) : error, retry);
-	} finally {
-		if (documentOperation === owner) {
-			documentOperation = null;
-			render();
-			if (hadConflict) void refreshState();
-		}
-	}
+function syncPendingInputs() {
+	const name = byId("variable-name");
+	const value = byId("variable-value");
+	if (name.value !== model.pendingVariable.name) name.value = model.pendingVariable.name;
+	if (value.value !== model.pendingVariable.value) value.value = model.pendingVariable.value;
 }
-function noteDraftChange() { draftGeneration++; }
+
 function clearPendingVariable() {
-	if (!pendingVariable()) return;
-	byId("variable-name").value = "";
-	byId("variable-value").value = "";
-	noteDraftChange();
+	if (!model.clearPendingVariable()) return;
+	syncPendingInputs();
 }
-const narrowScreen = () => window.matchMedia("(max-width: 620px)").matches;
+
+const narrowScreen = () => win.matchMedia("(max-width: 620px)").matches;
 
 /** @param {unknown} value */
 function redact(value) {
 	let message = String(value).replace(/([?&]token=)[^\s&#]+/gi, "$1[redacted]");
 	if (authToken) {
-		const encoded = new URLSearchParams({ token: authToken }).toString().slice(6);
+		const encoded = new win.URLSearchParams({ token: authToken }).toString().slice(6);
 		for (const secret of [authToken, encodeURIComponent(authToken), encoded]) message = message.split(secret).join("[redacted]");
 	}
 	return message;
 }
 
-class RequestError extends Error {
-	/** @param {number} status @param {string} message */
-	constructor(status, message) { super(message); this.status = status; }
-}
-
 /** @param {string} path @param {RequestInit} [options] @returns {Promise<unknown>} */
 async function request(path, options = {}) {
-	const url = new URL(path, window.location.origin);
-	if (url.origin !== window.location.origin) throw new Error("invalid API origin");
+	const url = new win.URL(path, win.location.origin);
+	if (url.origin !== win.location.origin) throw new Error("invalid API origin");
 	const headers = authToken ? { Authorization: `Bearer ${authToken}`, ...(options.headers ?? {}) } : options.headers;
 	let response;
 	try {
-		response = await fetch(url.href, { cache: "no-store", credentials: "same-origin", redirect: "error", referrerPolicy: "no-referrer", ...options, headers });
+		response = await win.fetch(url.href, { cache: "no-store", credentials: "same-origin", redirect: "error", referrerPolicy: "no-referrer", ...options, headers });
 	} catch {
 		throw new Error("could not reach the server");
 	}
@@ -296,84 +261,34 @@ async function readState() {
 
 /** @param {Task} task @param {unknown} error @param {(() => unknown) | null} retry */
 function reportFailure(task, error, retry) {
-	failure = { task, message: `${task} failed · ${redact(error instanceof Error ? error.message : error)}`, retry };
-	renderChrome();
-}
-
-/** @param {EditorState} state */
-function resetDraft(state) {
-	draftConfig = copyValue(state.config);
-	savedConfig = copyValue(state.config);
-	revision = state.revision;
-	revisions = state.history;
-	nativeSnapshot = state.snapshot;
-	lastApplied = state.applied;
-	undoStack = [];
-	redoStack = [];
-	editGroup = "";
-	knownTools = [...new Set([...state.snapshot.tools, ...state.config.profiles.flatMap((profile) => profile.disabledTools ?? [])])];
-	noteDraftChange();
-	conflict = false;
-	remoteState = null;
-	failure = null;
-	loaded = true;
+	ops.reportFailure(task, error, retry);
 }
 
 async function loadState() {
-	if (loaded) return;
-	await runDocumentOperation("Load", readState, resetDraft, loadState);
+	await ops.load();
 }
 
 async function refreshState() {
-	if (!loaded || document.visibilityState !== "visible") return;
-	await runDocumentOperation("Refresh", readState, (state) => {
-		nativeSnapshot = state.snapshot;
-		lastApplied = state.applied;
-		revisions = state.history;
-		if (state.revision !== revision) {
-			if (isDirty() || conflict) { conflict = true; remoteState = state; }
-			else resetDraft(state);
-		}
-		if (failure?.task === "Refresh") failure = null;
-	}, refreshState);
+	if (!model.loaded || win.document.visibilityState !== "visible") return;
+	await ops.refresh();
 }
 
 /** @param {(config: PromptConfig) => void} update @param {string} [group] */
 function changeConfig(update, group = "") {
-	if (!loaded) return;
-	const previous = copyValue(draftConfig);
-	update(draftConfig);
-	if (serialized(previous) === serialized(draftConfig)) return;
-	const now = Date.now();
-	if (!group || group !== editGroup || now - editTime > 800) {
-		undoStack.push(previous);
-		if (undoStack.length > 80) undoStack.shift();
-	}
-	editGroup = group;
-	editTime = now;
-	redoStack = [];
-	noteDraftChange();
-	notice = "";
+	if (!model.mutate(update, group)) return;
+	ops.notice = "";
 	render();
 }
 
 function undoModel(redo = false) {
-	if (!loaded) return;
-	const from = redo ? redoStack : undoStack;
-	const to = redo ? undoStack : redoStack;
-	const next = from.pop();
-	if (!next) return;
-	to.push(copyValue(draftConfig));
-	draftConfig = next;
-	noteDraftChange();
-	editGroup = "";
-	notice = "";
+	if (!model.undo(redo)) return;
+	ops.notice = "";
 	render();
 }
 
 /** @param {PromptProfile} profile */
 function materialize(profile) {
-	profile.blocks = resolveBlocks(profile, nativeSnapshot).map(({ id, name, source, enabled, text }) => ({ id, name, source, enabled, text }));
+	profile.blocks = resolveBlocks(profile, model.snapshot).map(({ id, name, source, enabled, text }) => ({ id, name, source, enabled, text }));
 	return profile.blocks;
 }
 
@@ -388,68 +303,39 @@ function changeBlock(update, group = "") {
 }
 
 function addVariable() {
-	if (!loaded || !pendingVariable()) return true;
-	const name = byId("variable-name").value.trim();
+	if (!model.loaded || !pendingVariable()) return true;
+	const name = model.pendingVariable.name.trim();
 	if (!/^[\w.:-]+$/.test(name)) {
 		reportFailure("Variable", new Error("use a name containing letters, numbers, _, ., : or -"), null);
 		openOptions();
 		byId("variable-name").focus();
 		return false;
 	}
-	const value = byId("variable-value").value;
+	const value = model.pendingVariable.value;
 	clearPendingVariable();
 	changeConfig(() => { activeProfile().variables = { ...activeProfile().variables, [name]: value }; });
 	return true;
 }
 
 async function saveConfig(commitPending = true) {
-	if (!loaded || operationIs("Save") || conflict || (commitPending && !addVariable())) return;
-	const submitted = copyValue(draftConfig);
-	const submittedRevision = revision;
-	editGroup = "";
-	failure = null;
-	notice = "";
-	await runDocumentOperation("Save", async () => {
-		const result = await request("/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: serialized({ config: submitted, revision: submittedRevision }) });
-		if (!validDocument(result)) throw new Error("invalid save response");
-		return result;
-	}, (result, unchanged) => {
-		savedConfig = copyValue(result.config);
-		if (unchanged) draftConfig = copyValue(result.config);
-		revision = result.revision;
-		revisions = result.history;
-		notice = submitted.enabled ? "Applied" : "Pi default restored";
-	}, saveConfig);
+	if (!model.loaded || ops.operationIs("Save") || model.conflict || (commitPending && !addVariable())) return;
+	ops.notice = "";
+	await ops.save();
 }
 
 async function applyDraft() {
-	if (!loaded || operationIs("Save") || conflict || !addVariable()) return;
-	changeConfig(() => { draftConfig.enabled = true; });
+	if (!model.loaded || ops.operationIs("Save") || model.conflict || !addVariable()) return;
+	changeConfig(() => { model.draft.enabled = true; });
 	if (byId("editor-options").open) closeOptions();
 	await saveConfig(false);
 }
 
 function keepDraft() {
-	if (!remoteState || operationIs("Save")) return;
-	documentOperation = null;
-	savedConfig = copyValue(remoteState.config);
-	revision = remoteState.revision;
-	revisions = remoteState.history;
-	remoteState = null;
-	conflict = false;
-	failure = null;
-	editGroup = "";
-	notice = "Draft retained · apply to replace saved configuration";
-	render();
+	ops.keepDraft();
 }
 
 async function reloadSaved() {
-	if (!loaded) return;
-	await runDocumentOperation("Reload", readState, (state) => {
-		clearPendingVariable();
-		resetDraft(state);
-		notice = "Reloaded saved configuration";
-	}, reloadSaved);
+	await ops.reload();
 }
 
 /** @param {Dialog} options @param {(value: string) => unknown} action */
@@ -474,7 +360,7 @@ function confirmDirty(options, action) { if (isDirty()) ask(options, action); el
 
 /** @param {string} id @param {boolean} [focus] */
 function selectBlock(id, focus = false) {
-	selections.set(draftConfig.active, id);
+	selections.set(model.draft.active, id);
 	if (activeProfile().mode === "raw") switchMode("blocks");
 	if (narrowScreen()) byId("app").classList.remove("nav-open");
 	syncPaneButtons();
@@ -511,11 +397,11 @@ function dropBlock(id, target, after) {
 
 /** @param {PromptProfile['mode']} mode */
 function switchMode(mode) {
-	if (!loaded || activeProfile().mode === mode) return;
+	if (!model.loaded || activeProfile().mode === mode) return;
 	changeConfig(() => {
 		const profile = activeProfile();
 		if (mode === "raw") {
-			profile.raw = compose(profile, nativeSnapshot).prompt;
+			profile.raw = compose(profile, model.snapshot).prompt;
 			profile.interpolate = false;
 		}
 		profile.mode = mode;
@@ -523,7 +409,7 @@ function switchMode(mode) {
 }
 
 function editText() {
-	if (!loaded || byId("editor").disabled) return;
+	if (!model.loaded || byId("editor").disabled) return;
 	const text = byId("editor").value;
 	const key = editorKey;
 	if (activeProfile().mode === "raw") changeConfig(() => { activeProfile().raw = text; }, `text:${key}`);
@@ -539,7 +425,7 @@ function replaceRange(start, end, text, selection) {
 	editor.focus();
 	editor.setSelectionRange(start, end);
 	// insertText keeps the browser's textarea undo history where supported.
-	const inserted = typeof document.execCommand === "function" && document.execCommand("insertText", false, text);
+	const inserted = typeof win.document.execCommand === "function" && win.document.execCommand("insertText", false, text);
 	if (!inserted) editor.setRangeText(text, start, end, "end");
 	if (selection) editor.setSelectionRange(selection.anchor, selection.focus);
 	editText();
@@ -547,7 +433,7 @@ function replaceRange(start, end, text, selection) {
 }
 
 function openOptions() {
-	if (!loaded) return;
+	if (!model.loaded) return;
 	byId("profile-menu").open = false;
 	if (!byId("editor-options").open) byId("editor-options").showModal();
 }
@@ -559,7 +445,7 @@ function closeOptions() {
 
 /** @param {string} name */
 function insertVariable(name) {
-	if (!loaded || byId("editor").disabled) return;
+	if (!model.loaded || byId("editor").disabled) return;
 	const editor = byId("editor");
 	const start = editor.selectionStart, end = editor.selectionEnd;
 	if (byId("editor-options").open) byId("editor-options").close();
@@ -603,7 +489,7 @@ function findNext(direction) {
 	editor.focus();
 	editor.setSelectionRange(position, position + find.value.length);
 	const line = editor.value.slice(0, position).split("\n").length - 1;
-	if (!byId("wrap").checked) editor.scrollTop = Math.max(0, line * parseFloat(window.getComputedStyle(editor).lineHeight) - editor.clientHeight / 2);
+	if (!byId("wrap").checked) editor.scrollTop = Math.max(0, line * parseFloat(win.getComputedStyle(editor).lineHeight) - editor.clientHeight / 2);
 	syncGutter();
 	updateFind();
 	renderCursor();
@@ -641,56 +527,56 @@ function renderCursor() {
 function renderChrome() {
 	const loading = operationIs("Load");
 	const saving = operationIs("Save");
-	const errorText = failure?.message ?? "";
+	const errorText = ops.failure?.message ?? "";
 	const status = byId("status");
 	const optionsError = byId("options-error");
 	const save = byId("save");
 	const piDefault = byId("pi-default");
-	byId("controls").disabled = !loaded;
-	byId("app").setAttribute("aria-busy", String(!loaded || saving));
-	byId("load-gate").hidden = loaded;
+	byId("controls").disabled = !model.loaded;
+	byId("app").setAttribute("aria-busy", String(!model.loaded || saving));
+	byId("load-gate").hidden = model.loaded;
 	byId("load-gate").classList.toggle("failed", Boolean(errorText));
 	byId("load-status").textContent = errorText || "Loading workspace…";
 	byId("load-retry").hidden = !errorText;
 	byId("load-retry").disabled = loading;
-	const locked = !loaded || saving || conflict;
+	const locked = !model.loaded || saving || model.conflict;
 	save.disabled = locked;
 	save.setAttribute("aria-busy", String(saving));
 	save.textContent = saving ? "Saving…" : "Apply";
 	piDefault.disabled = locked;
-	byId("undo").disabled = !loaded || !undoStack.length;
-	byId("redo").disabled = !loaded || !redoStack.length;
-	byId("profile-delete").disabled = !loaded || draftConfig.profiles.length <= 1;
-	byId("conflict").hidden = !conflict;
-	byId("keep-draft").disabled = !remoteState || saving;
+	byId("undo").disabled = !model.loaded || !model.undoStack.length;
+	byId("redo").disabled = !model.loaded || !model.redoStack.length;
+	byId("profile-delete").disabled = !model.loaded || model.draft.profiles.length <= 1;
+	byId("conflict").hidden = !model.conflict;
+	byId("keep-draft").disabled = !model.remote || saving;
 	byId("reload-remote").disabled = saving;
 	const dirty = isDirty();
-	const tone = errorText ? "error" : dirty || conflict ? "dirty" : "";
+	const tone = errorText ? "error" : dirty || model.conflict ? "dirty" : "";
 	/** @type {[boolean, string][]} */
-	const statuses = [[loading, "Loading…"], [saving, "Saving…"], [conflict, "Revision conflict"], [dirty, "Unsaved"]];
-	status.textContent = errorText || (statuses.find(([active]) => active)?.[1] ?? notice);
+	const statuses = [[loading, "Loading…"], [saving, "Saving…"], [model.conflict, "Revision conflict"], [dirty, "Unsaved"]];
+	status.textContent = errorText || (statuses.find(([active]) => active)?.[1] ?? ops.notice);
 	status.dataset.tone = tone;
-	byId("feedback-bar").hidden = !loaded || !status.textContent;
-	optionsError.textContent = failure?.task === "Variable" ? errorText : "";
+	byId("feedback-bar").hidden = !model.loaded || !status.textContent;
+	optionsError.textContent = ops.failure?.task === "Variable" ? errorText : "";
 	optionsError.hidden = !optionsError.textContent;
-	byId("retry").hidden = !loaded || !failure?.retry || conflict;
-	byId("retry").disabled = documentOperation !== null;
+	byId("retry").hidden = !model.loaded || !ops.failure?.retry || model.conflict;
+	byId("retry").disabled = ops.operation !== null;
 }
 
 function renderProfiles() {
 	const select = byId("profile");
-	renderCached("profile", draftConfig.profiles.map(({ id, name }) => [id, name]), () => {
-		select.replaceChildren(...draftConfig.profiles.map((profile) => node("option", { value: profile.id }, profile.name)));
+	renderCached("profile", model.draft.profiles.map(({ id, name }) => [id, name]), () => {
+		select.replaceChildren(...model.draft.profiles.map((profile) => node("option", { value: profile.id }, profile.name)));
 	});
-	select.value = draftConfig.active;
-	select.title = draftConfig.enabled ? "Custom prompt active" : "Pi default active";
+	select.value = model.draft.active;
+	select.title = model.draft.enabled ? "Custom prompt active" : "Pi default active";
 }
 
 function renderNavigator() {
 	const profile = activeProfile();
 	const selected = profile.mode === "blocks" ? currentBlock() : null;
 	const query = byId("block-search").value.toLowerCase();
-	const focused = /** @type {HTMLElement | null} */ (document.activeElement)?.dataset.focus;
+	const focused = /** @type {HTMLElement | null} */ (win.document.activeElement)?.dataset.focus;
 	const list = byId("block-list");
 	const scroll = list.scrollTop;
 	/** @type {HTMLLIElement[]} */
@@ -771,6 +657,7 @@ function renderEditor() {
 	syncGutter(); renderCursor(); updateFind();
 }
 
+// Editor interaction: DOM binding for the editor surface and section chrome.
 /** @type {Map<string, HTMLInputElement>} */
 const variableInputs = new Map();
 
@@ -793,10 +680,10 @@ function renderVariables() {
 		const input = variableInputs.get(key);
 		if (input && input.value !== value) input.value = value;
 	}
-	renderCached("variable-chips", [nativeSnapshot.sources.map(({ id, name }) => [id, name]), keys], () => {
+	renderCached("variable-chips", [model.snapshot.sources.map(({ id, name }) => [id, name]), keys], () => {
 		/** @type {[string, string][]} */
 		const variables = ["cwd", "model", "provider", "date", "time", "pi"].map((key) => [key, key]);
-		for (const source of nativeSnapshot.sources) variables.push([`section:${source.id}`, source.name]);
+		for (const source of model.snapshot.sources) variables.push([`section:${source.id}`, source.name]);
 		for (const key of keys) variables.push([key, key]);
 		byId("variable-chips").replaceChildren(...variables.map(([key, label]) => button(`{{${label}}}`, () => insertVariable(key), { title: `Insert {{${key}}}` })));
 	});
@@ -805,8 +692,8 @@ function renderVariables() {
 function renderTools() {
 	const profile = activeProfile();
 	const disabled = new Set(profile.disabledTools ?? []);
-	const names = [...new Set([...knownTools, ...nativeSnapshot.tools, ...disabled])];
-	knownTools = names;
+	const names = [...new Set([...model.knownTools, ...model.snapshot.tools, ...disabled])];
+	model.knownTools = names;
 	renderCached("disabled-tools", [profile.id, names, [...disabled]], () => {
 		byId("disabled-tools").replaceChildren(...(names.length ? names.map((name) => {
 			const input = node("input", { type: "checkbox", checked: disabled.has(name), dataset: { tool: name }, attrs: { "aria-label": `Disable ${name}` } });
@@ -824,7 +711,7 @@ function renderTools() {
 function renderStats() {
 	const prompt = displayedPrompt();
 	const stats = { tokens: estimateTokens(prompt), characters: prompt.length, lines: prompt ? prompt.split("\n").length : 0 };
-	const windowSize = nativeSnapshot.contextWindow;
+	const windowSize = model.snapshot.contextWindow;
 	const percent = windowSize > 0 ? stats.tokens / windowSize * 100 : 0;
 	byId("token-total").textContent = `~${stats.tokens.toLocaleString()} tokens`;
 	byId("context-label").textContent = windowSize > 0 ? `~${percent.toFixed(1)}% / ${windowSize.toLocaleString()}` : "context unknown";
@@ -840,9 +727,9 @@ function renderPreview() {
 	const profile = activeProfile();
 	const sent = byId("prompt-view").value === "sent";
 	const prompt = displayedPrompt();
-	byId("view-sent").disabled = !lastApplied;
-	byId("prompt-state").textContent = sent ? lastApplied ? "" : "Not sent" : serialized(draftConfig) !== serialized(savedConfig) ? "Draft" : draftConfig.enabled ? "Saved" : "Pi default";
-	byId("prompt-state").title = sent ? lastApplied?.at ?? "" : "";
+	byId("view-sent").disabled = !model.applied;
+	byId("prompt-state").textContent = sent ? model.applied ? "" : "Not sent" : model.documentChanged() ? "Draft" : model.draft.enabled ? "Saved" : "Pi default";
+	byId("prompt-state").title = sent ? model.applied?.at ?? "" : "";
 	renderCached("preview-output", prompt, () => {
 		byId("preview-output").replaceChildren(node("pre", {
 			className: "preview-raw", innerHTML: highlight(prompt),
@@ -860,18 +747,18 @@ function renderPreview() {
 
 function renderDiff() {
 	const base = byId("diff-base").value;
-	if (base === "applied" && !lastApplied) {
+	if (base === "applied" && !model.applied) {
 		byId("diff-summary").textContent = "";
 		byId("diff-output").replaceChildren(node("p", { className: "empty" }, "No prompt has been applied in this session"));
 		rendered.delete(byId("diff-output"));
 		return;
 	}
-	const before = base === "applied" && lastApplied ? lastApplied.prompt : nativeSnapshot.defaultPrompt;
+	const before = base === "applied" && model.applied ? model.applied.prompt : model.snapshot.defaultPrompt;
 	renderCached("diff-output", [base, before, composition.prompt], () => {
 		const lines = diffLines(before, composition.prompt);
 		const additions = lines.filter((line) => line.type === "add").length;
 		const removals = lines.filter((line) => line.type === "remove").length;
-		byId("diff-summary").replaceChildren(node("span", { className: "diff-added" }, `+${additions}`), document.createTextNode(" / "), node("span", { className: "diff-removed" }, `−${removals}`));
+		byId("diff-summary").replaceChildren(node("span", { className: "diff-added" }, `+${additions}`), win.document.createTextNode(" / "), node("span", { className: "diff-removed" }, `−${removals}`));
 		let oldLine = 0, newLine = 0;
 		const rows = lines.map((line) => node("div", { className: `diff-line ${line.type}` },
 			node("span", { className: "line-number" }, line.type === "add" ? "" : ++oldLine),
@@ -895,15 +782,15 @@ function sourceDetail(key, title, content, paths, openKeys) {
 }
 
 function renderSources() {
-	renderCached("source-list", nativeSnapshot, () => {
+	renderCached("source-list", model.snapshot, () => {
 		const opened = new Set([...byId("source-list").querySelectorAll("details")].filter((detail) => detail.open).map((detail) => detail.dataset.key));
-		byId("snapshot-meta").replaceChildren(node("strong", {}, nativeSnapshot.model || "No model"), node("div", {}, nativeSnapshot.provider), node("div", {}, nativeSnapshot.cwd), node("div", { className: "source-path" }, `Captured ${formatTime(nativeSnapshot.capturedAt)}`));
+		byId("snapshot-meta").replaceChildren(node("strong", {}, model.snapshot.model || "No model"), node("div", {}, model.snapshot.provider), node("div", {}, model.snapshot.cwd), node("div", { className: "source-path" }, `Captured ${formatTime(model.snapshot.capturedAt)}`));
 		/** @type {[string, number, HTMLElement[], string][]} */
 		const groups = [
-			["Native sections", nativeSnapshot.sources.length, nativeSnapshot.sources.map((source) => sourceDetail(`source:${source.id}`, `${source.name} · ${source.kind}`, source.text, source.paths.join("\n"), opened)), ""],
-			["Context files", nativeSnapshot.files.length, nativeSnapshot.files.map((file) => sourceDetail(`file:${file.path}`, file.path, file.content, "", opened)), "No context files"],
-			["Skills", nativeSnapshot.skills.length, nativeSnapshot.skills.map((skill) => sourceDetail(`skill:${skill.filePath}`, skill.name, skill.description, skill.filePath, opened)), "No skills"],
-			["Tools", nativeSnapshot.tools.length, [node("div", { className: "tool-list" }, ...nativeSnapshot.tools.map((tool) => node("code", {}, tool)))], ""],
+			["Native sections", model.snapshot.sources.length, model.snapshot.sources.map((source) => sourceDetail(`source:${source.id}`, `${source.name} · ${source.kind}`, source.text, source.paths.join("\n"), opened)), ""],
+			["Context files", model.snapshot.files.length, model.snapshot.files.map((file) => sourceDetail(`file:${file.path}`, file.path, file.content, "", opened)), "No context files"],
+			["Skills", model.snapshot.skills.length, model.snapshot.skills.map((skill) => sourceDetail(`skill:${skill.filePath}`, skill.name, skill.description, skill.filePath, opened)), "No skills"],
+			["Tools", model.snapshot.tools.length, [node("div", { className: "tool-list" }, ...model.snapshot.tools.map((tool) => node("code", {}, tool)))], ""],
 		];
 		byId("source-list").replaceChildren(...groups.map(([title, count, rows, empty]) => node("section", { className: "source-group" },
 			node("h3", {}, node("span", {}, title), node("span", { className: "muted" }, count)),
@@ -920,24 +807,14 @@ function formatTime(value) {
 
 /** @param {string} id */
 async function recoverRevision(id) {
-	if (!loaded) return;
-	await runDocumentOperation("Recovery", async () => {
-		const result = await request(`/api/history?id=${encodeURIComponent(id)}`);
-		if (!isObject(result) || !validConfig(result.config)) throw new Error("invalid revision response");
-		return result.config;
-	}, (recovered) => {
-		clearPendingVariable();
-		changeConfig(() => { draftConfig = copyValue(recovered); });
-		notice = "Revision recovered to draft";
-		failure = null;
-	}, () => recoverRevision(id), id);
+	await ops.recover(id);
 }
 
 function renderVersions() {
-	const recovering = documentOperation?.task === "Recovery" ? documentOperation.id : "";
+	const recovering = ops.operation?.task === "Recovery" ? ops.operation.id : "";
 	const saving = operationIs("Save");
-	renderCached("version-list", [revisions, recovering, saving], () => {
-		const rows = revisions.map((entry) => node("div", { className: "version-row" },
+	renderCached("version-list", [model.history, recovering, saving], () => {
+		const rows = model.history.map((entry) => node("div", { className: "version-row" },
 			node("div", {}, node("strong", {}, entry.name), node("time", { dateTime: entry.at }, formatTime(entry.at))),
 			button(recovering === entry.id ? "Loading…" : "Recover", () => confirmDirty({ title: "Recover saved revision?", message: "Replace this draft with the saved revision. You can undo this change.", confirm: "Recover" }, () => { void recoverRevision(entry.id); }), { disabled: Boolean(recovering) || saving }),
 		));
@@ -953,10 +830,11 @@ function renderInspector() {
 }
 
 function render() {
+	syncPendingInputs();
 	renderChrome();
-	if (!loaded) return;
-	composition = compose(activeProfile(), nativeSnapshot);
-	if (!composition.blocks.some((block) => block.id === selections.get(draftConfig.active))) selections.set(draftConfig.active, composition.blocks[0]?.id);
+	if (!model.loaded) return;
+	composition = compose(activeProfile(), model.snapshot);
+	if (!composition.blocks.some((block) => block.id === selections.get(model.draft.active))) selections.set(model.draft.active, composition.blocks[0]?.id);
 	renderProfiles(); renderNavigator(); renderEditor(); renderVariables(); renderTools(); renderStats(); renderInspector();
 }
 
@@ -968,11 +846,11 @@ function setTabs(ids, selected) {
 /** @param {ElementId[]} ids @param {(index: number) => unknown} activate */
 function wireTabs(ids, activate) {
 	ids.forEach((id, index) => {
-		listen(id, "click", () => { if (loaded) activate(index); });
+		listen(id, "click", () => { if (model.loaded) activate(index); });
 		listen(id, "keydown", (event) => {
 			const target = /** @type {Record<string, number>} */ ({ ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: ids.length - 1 })[event.key];
 			if (target === undefined) return;
-			event.preventDefault(); if (!loaded) return;
+			event.preventDefault(); if (!model.loaded) return;
 			const next = (target + ids.length) % ids.length;
 			activate(next); byId(/** @type {ElementId} */ (ids[next])).focus();
 		});
@@ -981,9 +859,9 @@ function wireTabs(ids, activate) {
 
 /** @param {string} filename @param {string} text @param {string} type */
 function download(filename, text, type) {
-	const url = URL.createObjectURL(new Blob([text], { type }));
-	const link = node("a", { href: url, download: filename }); document.body.append(link); link.click(); link.remove();
-	setTimeout(() => URL.revokeObjectURL(url), 1000);
+	const url = win.URL.createObjectURL(new win.Blob([text], { type }));
+	const link = node("a", { href: url, download: filename }); win.document.body.append(link); link.click(); link.remove();
+	win.setTimeout(() => win.URL.revokeObjectURL(url), 1000);
 }
 
 /** @param {string} name */
@@ -991,24 +869,24 @@ function filename(name) { return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").tri
 
 async function copyPrompt() {
 	try {
-		if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable; export the composed prompt instead");
-		await navigator.clipboard.writeText(displayedPrompt());
-		notice = "Prompt copied"; renderChrome();
+		if (!win.navigator.clipboard?.writeText) throw new Error("clipboard unavailable; export the composed prompt instead");
+		await win.navigator.clipboard.writeText(displayedPrompt());
+		ops.notice = "Prompt copied"; renderChrome();
 	} catch (error) { reportFailure("Copy", error, copyPrompt); }
 }
 
 function addBlock() {
-	if (!loaded) return;
+	if (!model.loaded) return;
 	ask({ title: "Add section", value: "Untitled section" }, (name) => {
-		const id = crypto.randomUUID();
-		changeConfig(() => { materialize(activeProfile()).push({ id, name, source: null, enabled: true, text: "" }); selections.set(draftConfig.active, id); });
+		const id = win.crypto.randomUUID();
+		changeConfig(() => { materialize(activeProfile()).push({ id, name, source: null, enabled: true, text: "" }); selections.set(model.draft.active, id); });
 		byId("editor").focus();
 	});
 }
 
 /** @param {ElementId} id @param {() => unknown} action */
 function profileAction(id, action) {
-	listen(id, "click", () => { if (!loaded) return; byId("profile-menu").open = false; action(); });
+	listen(id, "click", () => { if (!model.loaded) return; byId("profile-menu").open = false; action(); });
 }
 
 wireTabs(["mode-blocks", "mode-raw"], (index) => {
@@ -1028,8 +906,8 @@ listen("editor", "keydown", (event) => {
 	replaceRange(edit.start, edit.end, edit.text, edit);
 });
 listen("block-name", "input", () => changeBlock((block) => { block.name = byId("block-name").value; }, `name:${editorKey}`));
-listen("block-live", "click", () => { if (loaded && currentBlock()?.source !== null) changeBlock((block) => { block.text = null; block.enabled = true; }); });
-listen("block-edit", "click", () => { if (!loaded) return; const text = currentBlock()?.content ?? ""; changeBlock((block) => { block.text = text; block.enabled = true; }); closeOptions(); byId("editor").focus(); });
+listen("block-live", "click", () => { if (model.loaded && currentBlock()?.source !== null) changeBlock((block) => { block.text = null; block.enabled = true; }); });
+listen("block-edit", "click", () => { if (!model.loaded) return; const text = currentBlock()?.content ?? ""; changeBlock((block) => { block.text = text; block.enabled = true; }); closeOptions(); byId("editor").focus(); });
 listen("block-off", "click", () => changeBlock((block) => { block.enabled = !block.enabled; }));
 listen("move-up", "click", () => { const block = currentBlock(); if (block) moveBlock(block.id, -1); });
 listen("move-down", "click", () => { const block = currentBlock(); if (block) moveBlock(block.id, 1); });
@@ -1037,16 +915,16 @@ listen("editor-settings", "click", openOptions);
 listen("options-close", "click", closeOptions);
 listen("editor-options", "cancel", () => byId("editor-settings").focus());
 listen("duplicate-block", "click", () => {
-	if (!loaded) return;
+	if (!model.loaded) return;
 	const original = currentBlock();
 	if (!original) return;
-	const id = crypto.randomUUID();
-	changeConfig(() => { const blocks = materialize(activeProfile()); const index = blocks.findIndex((block) => block.id === original.id); blocks.splice(index + 1, 0, { id, name: `${original.name} copy`, source: null, enabled: original.enabled, text: original.content }); selections.set(draftConfig.active, id); });
+	const id = win.crypto.randomUUID();
+	changeConfig(() => { const blocks = materialize(activeProfile()); const index = blocks.findIndex((block) => block.id === original.id); blocks.splice(index + 1, 0, { id, name: `${original.name} copy`, source: null, enabled: original.enabled, text: original.content }); selections.set(model.draft.active, id); });
 	closeOptions();
 	byId("editor").focus();
 });
 listen("delete-block", "click", () => {
-	if (!loaded) return;
+	if (!model.loaded) return;
 	const block = currentBlock();
 	if (!block || block.source !== null) return;
 	const id = block.id;
@@ -1054,26 +932,29 @@ listen("delete-block", "click", () => {
 	closeOptions();
 });
 listen("add-block", "click", addBlock); listen("empty-add", "click", addBlock);
-listen("block-search", "input", () => { if (loaded) renderNavigator(); });
+listen("block-search", "input", () => { if (model.loaded) renderNavigator(); });
 listen("include-new", "change", () => changeConfig(() => {
 	// retain currently visible sources when changing how future sources are handled.
 	materialize(activeProfile()); activeProfile().includeNew = byId("include-new").checked;
 }));
 listen("interpolate", "change", () => changeConfig(() => { activeProfile().interpolate = byId("interpolate").checked; }));
 for (const [id, other] of /** @type {const} */ ([["wrap", "show-lines"], ["show-lines", "wrap"]])) listen(id, "change", () => {
-	if (!loaded) return;
+	if (!model.loaded) return;
 	if (byId(id).checked) byId(other).checked = false;
 	renderEditor();
 });
 listen("profile", "change", () => {
-	if (!loaded) return;
+	if (!model.loaded) return;
 	const next = byId("profile").value;
 	if (!addVariable()) { renderProfiles(); return; }
-	changeConfig(() => { draftConfig.active = next; });
+	changeConfig(() => { model.draft.active = next; });
 });
 listen("variable-add", "click", addVariable);
 for (const id of /** @type {const} */ (["variable-name", "variable-value"])) {
-	listen(id, "input", () => { noteDraftChange(); renderChrome(); });
+	listen(id, "input", () => {
+		model.setPendingVariable(byId("variable-name").value, byId("variable-value").value);
+		renderChrome();
+	});
 	listen(id, "keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); addVariable(); } });
 }
 listen("find-toggle", "click", () => openFind(byId("find-bar").hidden));
@@ -1085,11 +966,11 @@ listen("replace-one", "click", () => replaceMatch(false)); listen("replace-all",
 listen("diff-base", "change", renderDiff);
 listen("undo", "click", () => undoModel()); listen("redo", "click", () => undoModel(true));
 listen("save", "click", () => { void applyDraft(); });
-listen("pi-default", "click", () => { if (!loaded || operationIs("Save") || conflict) return; byId("profile-menu").open = false; changeConfig(() => { draftConfig.enabled = false; }); void saveConfig(false); });
+listen("pi-default", "click", () => { if (!model.loaded || operationIs("Save") || model.conflict) return; byId("profile-menu").open = false; changeConfig(() => { model.draft.enabled = false; }); void saveConfig(false); });
 listen("copy-prompt", "click", () => { void copyPrompt(); });
-listen("prompt-view", "change", () => { if (loaded) { renderStats(); renderPreview(); } });
+listen("prompt-view", "change", () => { if (model.loaded) { renderStats(); renderPreview(); } });
 listen("load-retry", "click", () => { void loadState(); });
-listen("retry", "click", () => { void failure?.retry?.(); });
+listen("retry", "click", () => { void ops.failure?.retry?.(); });
 listen("keep-draft", "click", keepDraft);
 listen("reload-remote", "click", () => confirmDirty({ title: "Reload saved configuration?", message: "Discard this draft and load the latest saved configuration.", confirm: "Reload" }, () => { void reloadSaved(); }));
 listen("dialog-cancel", "click", () => { byId("action-dialog").close(); dialogAction = null; });
@@ -1101,33 +982,33 @@ listen("dialog-form", "submit", (event) => {
 	const action = dialogAction; dialogAction = null; byId("action-dialog").close(); action?.(value);
 });
 profileAction("profile-rename", () => {
-	const id = draftConfig.active;
-	ask({ title: "Rename profile", value: activeProfile().name, confirm: "Rename" }, (name) => changeConfig(() => { const profile = draftConfig.profiles.find((item) => item.id === id); if (profile) profile.name = name; }));
+	const id = model.draft.active;
+	ask({ title: "Rename profile", value: activeProfile().name, confirm: "Rename" }, (name) => changeConfig(() => { const profile = model.draft.profiles.find((item) => item.id === id); if (profile) profile.name = name; }));
 });
-profileAction("profile-new", () => ask({ title: "New profile from Pi", value: "New profile" }, (name) => changeConfig(() => { const profile = createProfile(name, nativeSnapshot); draftConfig.profiles.push(profile); draftConfig.active = profile.id; })));
+profileAction("profile-new", () => ask({ title: "New profile from Pi", value: "New profile" }, (name) => changeConfig(() => { const profile = createProfile(name, model.snapshot); model.draft.profiles.push(profile); model.draft.active = profile.id; })));
 profileAction("profile-duplicate", () => {
 	const original = copyValue(activeProfile());
-	ask({ title: "Duplicate profile", value: `${original.name} copy`, confirm: "Duplicate" }, (name) => changeConfig(() => { const profile = cloneProfile(original, name); draftConfig.profiles.push(profile); draftConfig.active = profile.id; }));
+	ask({ title: "Duplicate profile", value: `${original.name} copy`, confirm: "Duplicate" }, (name) => changeConfig(() => { const profile = cloneProfile(original, name); model.draft.profiles.push(profile); model.draft.active = profile.id; }));
 });
 profileAction("profile-delete", () => {
-	const next = draftConfig.profiles.find((profile) => profile.id !== draftConfig.active);
+	const next = model.draft.profiles.find((profile) => profile.id !== model.draft.active);
 	if (!next) return;
-	changeConfig(() => { draftConfig.profiles = draftConfig.profiles.filter((profile) => profile.id !== draftConfig.active); draftConfig.active = next.id; });
+	changeConfig(() => { model.draft.profiles = model.draft.profiles.filter((profile) => profile.id !== model.draft.active); model.draft.active = next.id; });
 });
 profileAction("profile-export", () => download(`${filename(activeProfile().name)}.json`, `${JSON.stringify(activeProfile(), null, 2)}\n`, "application/json"));
 profileAction("prompt-export", () => download(`${filename(activeProfile().name)}.md`, composition.prompt, "text/markdown;charset=utf-8"));
 profileAction("profile-import", () => byId("import-file").click());
 listen("import-file", "change", async () => {
-	if (!loaded) return;
+	if (!model.loaded) return;
 	const file = byId("import-file").files?.[0];
 	if (!file) return;
 	try {
-		const profiles = importedProfiles(await file.text(), file.name, nativeSnapshot);
+		const profiles = importedProfiles(await file.text(), file.name, model.snapshot);
 		const first = profiles[0];
 		if (!first) throw new Error("at least one profile is required");
-		changeConfig(() => { draftConfig.profiles.push(...profiles); draftConfig.active = first.id; });
-		failure = null;
-		notice = `Imported ${profiles.length} ${profiles.length === 1 ? "profile" : "profiles"}`;
+		changeConfig(() => { model.draft.profiles.push(...profiles); model.draft.active = first.id; });
+		ops.failure = null;
+		ops.notice = `Imported ${profiles.length} ${profiles.length === 1 ? "profile" : "profiles"}`;
 	} catch (error) { reportFailure("Import", error, () => byId("import-file").click()); }
 	finally { byId("import-file").value = ""; renderChrome(); }
 });
@@ -1139,29 +1020,29 @@ listen("toggle-nav", "click", () => {
 function syncPaneButtons() {
 	const app = byId("app");
 	const navVisible = narrowScreen() ? app.classList.contains("nav-open") : !app.classList.contains("nav-collapsed");
-	if (!navVisible && byId("navigator").contains(document.activeElement)) byId("editor").focus();
+	if (!navVisible && byId("navigator").contains(win.document.activeElement)) byId("editor").focus();
 	byId("navigator").hidden = !navVisible;
 	byId("toggle-nav").setAttribute("aria-expanded", String(navVisible));
 }
-window.addEventListener("resize", syncPaneButtons);
-document.addEventListener("click", (event) => { if (!byId("profile-menu").contains(/** @type {Node | null} */ (event.target))) byId("profile-menu").open = false; });
-document.addEventListener("keydown", (event) => {
+win.addEventListener("resize", syncPaneButtons);
+win.document.addEventListener("click", (event) => { if (!byId("profile-menu").contains(/** @type {Node | null} */ (event.target))) byId("profile-menu").open = false; });
+win.document.addEventListener("keydown", (event) => {
 	const modifier = event.ctrlKey || event.metaKey;
 	if (modifier && event.key.toLowerCase() === "s") { event.preventDefault(); void applyDraft(); return; }
-	if (!loaded || byId("action-dialog").open || byId("editor-options").open) return;
-	if (modifier && event.key.toLowerCase() === "f" && byId("composer").contains(document.activeElement)) { event.preventDefault(); openFind(); return; }
-	const target = /** @type {HTMLElement | null} */ (event.target ?? document.activeElement);
+	if (!model.loaded || byId("action-dialog").open || byId("editor-options").open) return;
+	if (modifier && event.key.toLowerCase() === "f" && byId("composer").contains(win.document.activeElement)) { event.preventDefault(); openFind(); return; }
+	const target = /** @type {HTMLElement | null} */ (event.target ?? win.document.activeElement);
 	const typing = ["TEXTAREA", "INPUT"].includes(target?.tagName ?? "") || target?.isContentEditable;
 	if (modifier && !typing && (event.key.toLowerCase() === "z" || event.key.toLowerCase() === "y")) {
 		event.preventDefault(); undoModel(event.shiftKey || event.key.toLowerCase() === "y");
 	}
 	if (event.key === "Escape") {
-		if (!byId("find-bar").hidden && byId("composer").contains(document.activeElement)) openFind(false);
+		if (!byId("find-bar").hidden && byId("composer").contains(win.document.activeElement)) openFind(false);
 		byId("app").classList.remove("nav-open"); syncPaneButtons();
 	}
 });
-window.addEventListener("beforeunload", (event) => { if (operationIs("Save") || isDirty()) { event.preventDefault(); event.returnValue = ""; } });
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void refreshState(); });
-setInterval(() => { void refreshState(); }, 5000);
+win.addEventListener("beforeunload", (event) => { if (operationIs("Save") || isDirty()) { event.preventDefault(); event.returnValue = ""; } });
+win.document.addEventListener("visibilitychange", () => { if (win.document.visibilityState === "visible") void refreshState(); });
+win.setInterval(() => { void refreshState(); }, 5000);
 syncPaneButtons();
 void loadState();

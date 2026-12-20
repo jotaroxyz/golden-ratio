@@ -137,6 +137,10 @@ export interface PromptPipeline {
   setProfile(adapter: ProfileAdapter): void;
   setActiveTools(tools: readonly string[] | undefined): void;
   reset(): void;
+  /** Build an isolated preview/editor view from this pipeline's stages. */
+  preview(base: BuildSystemPromptOptions, options?: PromptPreviewOptions): PromptInputs;
+  /** Release request hooks owned by this pipeline. */
+  dispose(): void;
 }
 
 interface PipelineState {
@@ -178,8 +182,12 @@ function stateFor(pi: ExtensionAPI): PipelineState {
   return state;
 }
 
-function installBeforeAgentStart(pi: ExtensionAPI, state: PipelineState): void {
-  pi.on("before_agent_start", (event) => {
+function trackDisposer(off: unknown): () => void {
+  return typeof off === "function" ? off as () => void : () => {};
+}
+
+function installBeforeAgentStart(pi: ExtensionAPI, state: PipelineState): () => void {
+  return trackDisposer(pi.on("before_agent_start", (event) => {
     const options = ensureInputs(event.systemPromptOptions);
     const finish = (profile: ProfilePromptInput | undefined): void => {
       const persona = state.personaProvider?.();
@@ -199,11 +207,11 @@ function installBeforeAgentStart(pi: ExtensionAPI, state: PipelineState): void {
       return;
     }
     return adapter.load().then(finish);
-  });
+  }));
 }
 
-function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): void {
-  pi.on("context_with_system", async (event, ctx) => {
+function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): () => void {
+  return trackDisposer(pi.on("context_with_system", async (event, ctx) => {
     const run = state.run;
     const adapter = state.profileAdapter;
     if (!run || !adapter?.finalize) return;
@@ -221,36 +229,10 @@ function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): void 
     } else {
       run.ownPrompt = undefined;
     }
-  });
+  }));
 }
 
-/**
- * Join the prompt-assembly pipeline for this extension runtime. The first consumer installs
- * the request assembly hook; the profile owner installs the finalization hook once.
- */
-export function usePromptPipeline(pi: ExtensionAPI): PromptPipeline {
-  const state = stateFor(pi);
-  if (!state.beforeInstalled) {
-    state.beforeInstalled = true;
-    installBeforeAgentStart(pi, state);
-  }
-  return {
-    setPersona(provider) { state.personaProvider = provider; },
-    setProfile(adapter) {
-      state.profileAdapter = adapter;
-      if (adapter.finalize && !state.contextInstalled) {
-        state.contextInstalled = true;
-        installContextWithSystem(pi, state);
-      }
-    },
-    setActiveTools(tools) { applyActiveTools(pi, tools); },
-    reset() { state.run = undefined; },
-  };
-}
-
-/** Build an isolated preview/editor view from the same pipeline stages the request uses. */
-export function collectPromptInputs(pi: ExtensionAPI, base: BuildSystemPromptOptions, options: PromptPreviewOptions = {}): PromptInputs {
-  const state = stateFor(pi);
+function previewFromState(pi: ExtensionAPI, state: PipelineState, base: BuildSystemPromptOptions, options: PromptPreviewOptions): PromptInputs {
   const hostBase = structuredClone(base);
   let retained: BuildSystemPromptOptions = hostBase;
   const upstream = state.run?.upstream;
@@ -269,4 +251,72 @@ export function collectPromptInputs(pi: ExtensionAPI, base: BuildSystemPromptOpt
     result.forceSystemPrompt = hostBase.forceSystemPrompt;
   }
   return result;
+}
+
+function pipelineApi(
+  pi: ExtensionAPI,
+  state: PipelineState,
+  onInstallContext: (off: () => void) => void,
+): Omit<PromptPipeline, "dispose"> {
+  return {
+    setPersona(provider) { state.personaProvider = provider; },
+    setProfile(adapter) {
+      state.profileAdapter = adapter;
+      if (adapter.finalize && !state.contextInstalled) {
+        state.contextInstalled = true;
+        onInstallContext(installContextWithSystem(pi, state));
+      }
+    },
+    setActiveTools(tools) { applyActiveTools(pi, tools); },
+    reset() { state.run = undefined; },
+    preview(base, options = {}) { return previewFromState(pi, state, base, options); },
+  };
+}
+
+/** Create the pipeline owned by one composition root: fresh state, no event-bus discovery. */
+export function createPromptPipeline(pi: ExtensionAPI): PromptPipeline {
+  const state: PipelineState = { beforeInstalled: true, contextInstalled: false };
+  const disposers: (() => void)[] = [];
+  disposers.push(installBeforeAgentStart(pi, state));
+  const api = pipelineApi(pi, state, (off) => { disposers.push(off); });
+  return {
+    ...api,
+    dispose() {
+      for (const dispose of disposers.splice(0).reverse()) dispose();
+      state.beforeInstalled = false;
+      state.contextInstalled = false;
+      state.personaProvider = undefined;
+      state.profileAdapter = undefined;
+      state.run = undefined;
+    },
+  };
+}
+
+/**
+ * Join a pipeline discovered through the shared event bus. This remains for independently
+ * loaded extensions (such as child-agent composition) that share a runtime but not a
+ * composition root; the bundle itself passes its explicit pipeline into each subsystem.
+ * The first consumer installs the request assembly hook; the profile owner installs the
+ * finalization hook once.
+ */
+export function usePromptPipeline(pi: ExtensionAPI): PromptPipeline {
+  const state = stateFor(pi);
+  if (!state.beforeInstalled) {
+    state.beforeInstalled = true;
+    installBeforeAgentStart(pi, state);
+  }
+  const api = pipelineApi(pi, state, () => {});
+  return {
+    ...api,
+    dispose() {
+      state.personaProvider = undefined;
+      state.profileAdapter = undefined;
+      state.run = undefined;
+    },
+  };
+}
+
+/** Build an isolated preview/editor view from the discovered pipeline's stages. */
+export function collectPromptInputs(pi: ExtensionAPI, base: BuildSystemPromptOptions, options: PromptPreviewOptions = {}): PromptInputs {
+  return previewFromState(pi, stateFor(pi), base, options);
 }

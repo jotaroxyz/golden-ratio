@@ -1,16 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { Script } from "node:vm";
 import { subagentSessionsDir } from "../paths.ts";
 import { DEFAULT_CONFIG, DEFAULT_PRESENCE, sanitizeConfig, sanitizePresence } from "./config.ts";
 import { compactTokens, dateKey, formatCost, renderTemplate } from "../format.ts";
-import { createPresenceLock } from "../storage.ts";
 import { buildPanelState } from "./panel-state.ts";
 import { buildActivity, remainingFrames } from "./presence.ts";
-import { listProcesses, publish, selectProcess, type ProcessInfo } from "./processes.ts";
+import { createPresenceLock, listProcesses, publish, selectProcess, type ProcessInfo } from "./processes.ts";
 import { gitBranch } from "./runtime.ts";
 import { isRecord } from "../util.ts";
 import { listSessionFiles, projectKey, sameSessionRevision } from "./sessions.ts";
@@ -593,15 +591,27 @@ test("the panel rejects unauthenticated requests, a wrong token, and an oversize
 		const html = await page.text();
 		assert.doesNotMatch(html, /__PAGE_(?:STYLE|SCRIPT)__|__INLINE_(?:CSS|JS)__/);
 		assert.doesNotMatch(html, /<style[\s>]/);
-		const scriptSrc = /<script\s+src="([^"]+)"\s+defer><\/script>/.exec(html)?.[1];
+		const scriptSrc = /<script\s+type="module"\s+src="([^"]+)"\s*><\/script>/.exec(html)?.[1];
 		assert.ok(scriptSrc);
 		assert.ok(scriptSrc.startsWith("/assets/"));
-		const scriptResponse = await fetch(route(scriptSrc));
-		assert.equal(scriptResponse.status, 200);
-		assert.match(scriptResponse.headers.get("content-type") ?? "", /javascript/);
-		const scriptText = await scriptResponse.text();
-		new Script(scriptText, { filename: "flex-panel.js" });
-		assert.match(scriptText, /slide-ink/);
+		const pendingModules = [scriptSrc];
+		const fetchedModules = new Set<string>();
+		let moduleGraph = "";
+		while (pendingModules.length) {
+			const modulePath = pendingModules.pop() ?? "";
+			if (fetchedModules.has(modulePath)) continue;
+			fetchedModules.add(modulePath);
+			const scriptResponse = await fetch(route(modulePath));
+			assert.equal(scriptResponse.status, 200, modulePath);
+			assert.match(scriptResponse.headers.get("content-type") ?? "", /javascript/, modulePath);
+			const scriptText = await scriptResponse.text();
+			moduleGraph += `\n${scriptText}`;
+			for (const match of scriptText.matchAll(/(?:^|\n)\s*(?:import|export)\b[^\n]*?\bfrom\s+["'](\.\/[^"']+)["']/g)) {
+				pendingModules.push(new URL(match[1] ?? "", `http://127.0.0.1${modulePath}`).pathname);
+			}
+		}
+		assert.ok(fetchedModules.size > 1, "entry module graph must resolve more than the entry itself");
+		assert.match(moduleGraph, /slide-ink/);
 		const styleSrc = /<link\s+rel="stylesheet"\s+href="([^"]+)">/.exec(html)?.[1];
 		assert.ok(styleSrc);
 		assert.ok(styleSrc.startsWith("/assets/"));
@@ -991,6 +1001,27 @@ test("presence lock claims, respects live owners, takes over dead pids, and rele
 	assert.equal(lock.claim(), true);
 	assert.equal((await readFile(lockPath, "utf8")).trim(), String(process.pid));
 	lock.release();
+});
+
+test("presence lock self-heals corrupt, empty, and dead-owner lock files", async () => {
+	const lockPath = join(await tmp(), "presence.pid");
+	for (const content of ["", "  \n", "not-a-pid", "999999", "0"]) {
+		await writeFile(lockPath, content);
+		const lock = createPresenceLock(() => lockPath, process.pid);
+		assert.equal(lock.claim(), true, `claim should recover from ${JSON.stringify(content)}`);
+		assert.equal((await readFile(lockPath, "utf8")).trim(), String(process.pid));
+		lock.release();
+		await assert.rejects(stat(lockPath), { code: "ENOENT" });
+	}
+});
+
+test("presence lock releases only when it still owns the file", async () => {
+	const lockPath = join(await tmp(), "presence.pid");
+	const lock = createPresenceLock(() => lockPath, process.pid);
+	assert.equal(lock.claim(), true);
+	await writeFile(lockPath, "999999");
+	lock.release();
+	assert.equal((await readFile(lockPath, "utf8")).trim(), "999999");
 });
 
 test("buildPanelState returns typed summary and VARIABLE_INFO documents every built variable", () => {

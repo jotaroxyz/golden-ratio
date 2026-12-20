@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createPromptPipeline, type PromptPipeline } from "./prompt.ts";
 import { sessionMetrics } from "./session.ts";
 
 type SessionMode = ExtensionContext["mode"];
@@ -43,8 +44,45 @@ export interface SessionFactEvents {
 
 type FactListener<K extends keyof SessionFactEvents> = (event: SessionFactEvents[K]) => void | Promise<void>;
 
-/** Shared session state and event fan-out, installed once per ExtensionAPI. */
-export class SessionFacts {
+/**
+ * Stable identity for a session lifetime. `key` derives from the session manager/session id,
+ * never from a request context wrapper; `generation` advances whenever a session activates,
+ * restarts, or switches. Async work captures this token and checks `isCurrent` afterwards.
+ */
+export interface SessionIdentity {
+  readonly key: string;
+  readonly generation: number;
+}
+
+/** Narrow read interface used by features that need to validate async work against the session. */
+export interface SessionGuard {
+  identity(): SessionIdentity;
+  isCurrent(identity: SessionIdentity | undefined): boolean;
+}
+
+const managerTokens = new WeakMap<object, number>();
+let nextManagerToken = 1;
+
+/** Derive a stable session key from the session manager (or its session id), never the wrapper. */
+export function sessionKey(ctx: ExtensionContext): string {
+  const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
+  if (manager && typeof manager === "object") {
+    if (typeof manager.getSessionId === "function") {
+      const id = manager.getSessionId();
+      if (typeof id === "string" && id) return `id:${id}`;
+    }
+    let token = managerTokens.get(manager);
+    if (token === undefined) {
+      token = nextManagerToken++;
+      managerTokens.set(manager, token);
+    }
+    return `manager:${token}`;
+  }
+  return "";
+}
+
+/** Shared session state and event fan-out, installed once per runtime by the composition root. */
+export class SessionFacts implements SessionGuard {
   private readonly listeners: { [K in keyof SessionFactEvents]: Set<FactListener<K>> } = {
     session_start: new Set(),
     session_shutdown: new Set(),
@@ -61,6 +99,7 @@ export class SessionFacts {
     session_info_changed: new Set(),
   };
   private active = false;
+  private disposed = false;
   private runStarted?: number;
   private elapsed = 0;
   private turns = 0;
@@ -68,6 +107,8 @@ export class SessionFacts {
   private currentContext?: ExtensionContext;
   private sessionId = "";
   private sessionName = "";
+  private sessionKeyValue = "";
+  private sessionGeneration = 0;
   private sessionFile?: string;
   private sessionDir = "";
   private cwd = "";
@@ -77,53 +118,55 @@ export class SessionFacts {
   private thinking = "";
   private startedAt = 0;
   private lastActivity = 0;
+  private readonly offs: (() => void)[] = [];
 
   constructor(private readonly pi: ExtensionAPI) {
-    pi.on("session_start", (_event, ctx) => this.handleSessionStart(ctx));
-    pi.on("session_shutdown", (_event, ctx) => this.handleSessionShutdown(ctx));
-    pi.on("input", (event) => {
+    const track = (off: unknown): void => { if (typeof off === "function") this.offs.push(off as () => void); };
+    track(pi.on("session_start", (_event, ctx) => this.handleSessionStart(ctx)));
+    track(pi.on("session_shutdown", (_event, ctx) => this.handleSessionShutdown(ctx)));
+    track(pi.on("input", (event) => {
       if (this.active && event.source !== "extension") this.lastActivity = Date.now();
       void this.emit("input", { source: event.source });
-    });
-    pi.on("before_agent_start", (event, ctx) => {
+    }));
+    track(pi.on("before_agent_start", (event, ctx) => {
       this.syncContext(ctx);
       void this.emit("before_agent_start", { messageType: event.messageType, ctx });
-    });
-    pi.on("agent_start", (_event, ctx) => {
+    }));
+    track(pi.on("agent_start", (_event, ctx) => {
       this.syncContext(ctx);
       if (this.active && this.runStarted === undefined) {
         this.runStarted = Date.now();
         this.failed = false;
       }
       return this.emit("agent_start", { ctx });
-    });
-    pi.on("turn_start", (_event, ctx) => {
+    }));
+    track(pi.on("turn_start", (_event, ctx) => {
       this.syncContext(ctx);
       if (!this.active) return;
       this.turns++;
       return this.emit("turn_start", { ctx });
-    });
-    pi.on("turn_end", (_event, ctx) => {
+    }));
+    track(pi.on("turn_end", (_event, ctx) => {
       this.syncContext(ctx);
       void this.emit("turn_end", { ctx });
-    });
-    pi.on("message_end", (event) => {
+    }));
+    track(pi.on("message_end", (event) => {
       if (event.message.role !== "assistant") return;
       this.failed = event.message.stopReason === "error";
       void this.emit("message_end", { role: event.message.role, stopReason: event.message.stopReason });
-    });
-    pi.on("session_compact_failed", (event) => {
+    }));
+    track(pi.on("session_compact_failed", (event) => {
       if (!event.willRetry && !event.aborted) this.failed = true;
       return this.emit("session_compact_failed", { willRetry: event.willRetry, aborted: event.aborted });
-    });
-    pi.on("model_select", (event, ctx?: ExtensionContext) => this.handleModelSelect(event.model, ctx));
-    pi.on("thinking_level_select", (event, ctx?: ExtensionContext) => this.handleThinkingSelect(event.level, ctx));
-    pi.on("session_info_changed", (event, ctx?: ExtensionContext) => {
+    }));
+    track(pi.on("model_select", (event, ctx?: ExtensionContext) => this.handleModelSelect(event.model, ctx)));
+    track(pi.on("thinking_level_select", (event, ctx?: ExtensionContext) => this.handleThinkingSelect(event.level, ctx)));
+    track(pi.on("session_info_changed", (event, ctx?: ExtensionContext) => {
       if (ctx !== undefined) this.syncContext(ctx);
       if (event.name !== undefined) this.sessionName = event.name;
       return this.emit("session_info_changed", { name: event.name, ctx });
-    });
-    pi.on("agent_settled", (event, ctx) => this.handleAgentSettled(event.aborted, ctx));
+    }));
+    track(pi.on("agent_settled", (event, ctx) => this.handleAgentSettled(event.aborted, ctx)));
   }
 
   context(): ExtensionContext | undefined {
@@ -132,6 +175,18 @@ export class SessionFacts {
 
   setContext(ctx: ExtensionContext): void {
     this.syncContext(ctx);
+  }
+
+  /** Identity of the currently tracked session; tokens become stale on shutdown or restart. */
+  identity(): SessionIdentity {
+    return { key: this.sessionKeyValue, generation: this.sessionGeneration };
+  }
+
+  isCurrent(identity: SessionIdentity | undefined): boolean {
+    return identity !== undefined
+      && this.active
+      && identity.generation === this.sessionGeneration
+      && identity.key === this.sessionKeyValue;
   }
 
   snapshot(): SessionSnapshot {
@@ -160,12 +215,30 @@ export class SessionFacts {
   }
 
   on<K extends keyof SessionFactEvents>(type: K, listener: FactListener<K>): () => void {
+    if (this.disposed) return () => {};
     const listeners = this.listeners[type];
     listeners.add(listener);
     return () => { listeners.delete(listener); };
   }
 
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const off of this.offs.splice(0).reverse()) off();
+    for (const listeners of Object.values(this.listeners)) listeners.clear();
+    this.active = false;
+    this.interactive = false;
+    this.currentContext = undefined;
+  }
+
   private syncContext(ctx: ExtensionContext): void {
+    if (this.active) {
+      const key = sessionKey(ctx);
+      if (key !== this.sessionKeyValue) {
+        this.sessionKeyValue = key;
+        this.sessionGeneration++;
+      }
+    }
     this.currentContext = ctx;
     this.cwd = ctx.cwd;
     this.mode = ctx.mode;
@@ -183,6 +256,8 @@ export class SessionFacts {
     this.runStarted = undefined;
     this.startedAt = Date.now();
     this.lastActivity = 0;
+    this.sessionGeneration++;
+    this.sessionKeyValue = sessionKey(ctx);
     this.syncContext(ctx);
     this.model = ctx.model;
     this.thinking = ctx.thinkingLevel ?? this.pi.getThinkingLevel();
@@ -236,8 +311,75 @@ export class SessionFacts {
   }
 }
 
+/** Ownership for runtime-lifetime capabilities such as subscriptions, patches, and async teardown. */
+export class RuntimeScope {
+  private readonly disposers: (() => void | Promise<void>)[] = [];
+  private disposed = false;
+
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  onDispose(disposer: () => void | Promise<void>): () => void {
+    if (this.disposed) {
+      void Promise.resolve().then(disposer).catch(() => {});
+      return () => {};
+    }
+    this.disposers.push(disposer);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const index = this.disposers.indexOf(disposer);
+      if (index >= 0) this.disposers.splice(index, 1);
+    };
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    const pending = this.disposers.splice(0).reverse().map((disposer) => Promise.resolve().then(disposer));
+    await Promise.allSettled(pending);
+  }
+}
+
+/** Shared capabilities available to subsystems inside one extension runtime. */
+export interface SessionRuntime {
+  readonly pi: ExtensionAPI;
+  readonly facts: SessionFacts;
+  readonly scope: RuntimeScope;
+}
+
+export interface PluginRuntime extends SessionRuntime {
+  readonly prompt: PromptPipeline;
+}
+
+/** Construct the session-scoped capabilities for one runtime without shared discovery. */
+export function createSessionRuntime(pi: ExtensionAPI): SessionRuntime {
+  const scope = new RuntimeScope();
+  const facts = new SessionFacts(pi);
+  scope.onDispose(() => facts.dispose());
+  return { pi, facts, scope };
+}
+
+/**
+ * The bundle composition root's runtime builder: one explicit owner for the shared session facts,
+ * the prompt pipeline, and runtime-lifetime disposals. Each subsystem receives this object and
+ * declares its own session-scoped resources explicitly.
+ */
+export function createRuntime(pi: ExtensionAPI): PluginRuntime {
+  const session = createSessionRuntime(pi);
+  const prompt = createPromptPipeline(pi);
+  session.scope.onDispose(() => prompt.dispose());
+  return { ...session, prompt };
+}
+
 const shared = new WeakMap<ExtensionAPI, SessionFacts>();
 
+/**
+ * Compatibility accessor for independently loaded extension code that cannot receive the
+ * composition root's session facts. Bundle subsystems receive facts explicitly.
+ */
 export function getSessionFacts(pi: ExtensionAPI): SessionFacts {
   let facts = shared.get(pi);
   if (!facts) {

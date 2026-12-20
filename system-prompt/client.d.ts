@@ -25,14 +25,3 @@ export interface Elements extends
   Record<"app" | "block-controls" | "block-heading" | "block-kind" | "block-list" | "block-origin" | "composer" | "composition-stats" | "composition-warnings" | "conflict" | "context-label" | "contribution" | "cursor" | "custom-variables" | "disabled-tools" | "dialog-form" | "dialog-message" | "dialog-title" | "diff-output" | "diff-summary" | "editor-empty" | "editor-size" | "editor-surface" | "feedback-bar" | "find-bar" | "find-count" | "gutter" | "line-numbers" | "load-gate" | "load-status" | "navigator" | "no-blocks" | "options-error" | "panel-changes" | "panel-preview" | "panel-sources" | "panel-versions" | "preview-output" | "prompt-state" | "prompt-toolbar" | "raw-heading" | "selection-count" | "snapshot-meta" | "source-list" | "status" | "token-total" | "variable-chips" | "version-list", HTMLElement> {}
 export type ElementId = keyof Elements;
 export type { EditorState, PromptConfig, PromptProfile, PromptSnapshot, RevisionSummary };
-
-// the page assembler places the shared engine before the browser client.
-declare global {
-  const parseProfile: Engine["parseProfile"];
-  const parseConfig: Engine["parseConfig"];
-  const compose: Engine["compose"];
-  const resolveBlocks: Engine["resolveBlocks"];
-  const estimateTokens: Engine["estimateTokens"];
-  const highlight: Engine["highlight"];
-  const diffLines: Engine["diffLines"];
-}

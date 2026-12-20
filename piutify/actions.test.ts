@@ -18,12 +18,11 @@ function setup(model: ExtensionContext["model"], selection?: string) {
       },
     },
   } as unknown as ExtensionContext;
+  const token = { key: `session-${String(ctx.model?.id)}`, generation: 1 };
   const actions = new PiutifyActions({
     pi: { setThinkingLevel: (level: string) => { set.push(level); } } as unknown as ExtensionAPI,
     projects: {} as never,
-    getContext: () => ctx,
-    getSidebar: () => ({} as never),
-    reportError: () => {},
+    session: { identity: () => token, isCurrent: () => true },
   });
   return {
     run: async () => {

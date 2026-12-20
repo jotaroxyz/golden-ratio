@@ -1,33 +1,79 @@
 // @ts-check
-/// <reference path="./client.d.ts" />
-/** @import { ChartPoint, ReadoutPoint } from './client.d.ts' */
+/** @import { ChartPoint, ReadoutPoint, FlexEnv } from './client.js' */
+/** @import { createStore } from './state.js' */
+/** @typedef {ReturnType<typeof import("./ui.js").createUi>} Ui */
+import { buildHeatmapSlots, compact, cost, full, heatmapLevel, num, parseLocalIso, percent } from "./format.js";
+import { mixBreakdown, PERIODS, periodDefinition, rangeMeta as rangeForPeriod } from "./metrics.js";
 
-/** @param {ParentNode} parent @param {string} selector */
+const BAR_ZERO_RATIO = 2 / 151;
+const RH_ZERO_RATIO = 2 / 111;
+
+/** @typedef {ReturnType<typeof createStore>} Store */
+
+
+/**
+ * @param {ParentNode} parent @param {string} selector */
 const chartNode = (parent, selector) => {
 	const node = parent.querySelector(selector);
-	if (!(node instanceof HTMLElement)) throw new Error(`missing chart element: ${selector}`);
-	return node;
+	if (!node) throw new Error(`missing chart element: ${selector}`);
+	return /** @type {HTMLElement} */ (node);
 };
 
-export const renderMix = (animate = false) => {
-		const stats = state?.stats;
+/** @param {number} n */
+const pad2 = (n) => String(n).padStart(2, "0");
+
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** @type {readonly (readonly [number, string])[]} */
+const WEEKDAY_ORDER = [
+	[1, "Mon"], [2, "Tue"], [3, "Wed"], [4, "Thu"], [5, "Fri"], [6, "Sat"], [0, "Sun"],
+];
+
+/**
+ * @param {{ env: FlexEnv; store: Store; ui: Ui; renderModels: (animate: boolean) => void }} ctx
+ */
+export function createCharts(ctx) {
+	const { env, store, ui } = ctx;
+	const { $, el, reducedMotion, syncInk, updateHero } = ui;
+
+	/** @type {{ node: HTMLDivElement; fill: HTMLElement; point: ChartPoint }[]} */
+	let barEntries = [];
+	/** @type {ChartPoint | undefined} */
+	let barDefaultPoint;
+	/** @type {WeakMap<HTMLElement, string>} */
+	const rhythmReadouts = new WeakMap();
+	let rhythmDefaultReadout = () => {};
+
+	const rangeMeta = () => rangeForPeriod(store.activePeriod);
+
+	/** @template {keyof SVGElementTagNameMap} Tag
+	 * @param {Tag} tag @param {Record<string, string | number>} [attrs] */
+	const svgEl = (tag, attrs) => {
+		const node = env.document.createElementNS("http://www.w3.org/2000/svg", tag);
+		for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+		return node;
+	};
+
+	const renderMix = (animate = false) => {
+		const stats = store.panel?.stats;
 		if (!stats) return;
-		const entry = PERIOD_META.find(([key]) => key === activePeriod) || PERIOD_META[3];
-		const totals = stats.periods[entry[0]] || stats.periods.allTime;
-		const periodSessions = stats.sessionsByPeriod?.[entry[0]] ?? stats.sessions;
-		$("mix-title").textContent = `token mix · ${entry[1]}`;
+		const entry = periodDefinition(store.activePeriod);
+		const totals = stats.periods[entry.key] || stats.periods.allTime;
+		const periodSessions = stats.sessionsByPeriod?.[entry.key] ?? stats.sessions;
+		$("mix-title").textContent = `token mix · ${entry.label}`;
 		$("mix-total").textContent = periodSessions > 0
 			? `${full(periodSessions)} ${periodSessions === 1 ? "session" : "sessions"}`
 			: "no sessions in period";
 
-		const values = MIX_BUCKETS.map(([key]) => num(totals[key]));
+		const mix = mixBreakdown(totals);
+		const values = mix.map((item) => item.value);
 		const sumParts = values.reduce((acc, v) => acc + v, 0);
 		const bar = $("mix-bar");
 		const grid = $("mix-grid");
 
-		if (bar.children.length !== MIX_BUCKETS.length) {
+		if (bar.children.length !== mix.length) {
 			bar.textContent = "";
-			for (const [, , color] of MIX_BUCKETS) {
+			for (const { color } of mix) {
 				const seg = el("span", "mix-seg");
 				seg.style.background = color;
 				bar.append(seg);
@@ -48,16 +94,17 @@ export const renderMix = (animate = false) => {
 
 		let cursor = 0;
 		let seenActive = 0;
-		MIX_BUCKETS.forEach(([, label], i) => {
+		mix.forEach(({ label }, i) => {
 			const val = values[i] ?? 0;
 			const pct = pcts[i] ?? 0;
 			const seg = bar.children.item(i);
-			if (!(seg instanceof HTMLElement)) return;
+			if (!seg) return;
+			const segment = /** @type {HTMLElement} */ (seg);
 			const w = val > 0 ? (rawWidths[i] ?? 0) * scale : 0;
 			const ratio = barW > 0 ? w / barW : 0;
-			seg.style.transform = `translate3d(${cursor.toFixed(2)}px, 0, 0) scaleX(${ratio.toFixed(5)})`;
-			seg.style.opacity = val > 0 ? "1" : "0";
-			seg.title = val > 0 ? `${label}: ${full(val)} tokens (${pct.toFixed(1)}%)` : "";
+			segment.style.transform = `translate3d(${cursor.toFixed(2)}px, 0, 0) scaleX(${ratio.toFixed(5)})`;
+			segment.style.opacity = val > 0 ? "1" : "0";
+			segment.title = val > 0 ? `${label}: ${full(val)} tokens (${pct.toFixed(1)}%)` : "";
 			if (val > 0) {
 				seenActive++;
 				cursor += w + (seenActive < activeCount ? gap : 0);
@@ -69,8 +116,7 @@ export const renderMix = (animate = false) => {
 		}
 
 		grid.textContent = "";
-		MIX_BUCKETS.forEach(([, label, color], i) => {
-			const val = values[i] ?? 0;
+		mix.forEach(({ label, color, value: val, pct }) => {
 			const item = el("div", "mix-item");
 			const head = el("div", "mix-item-head");
 			const swatch = el("span", "mix-swatch");
@@ -79,70 +125,17 @@ export const renderMix = (animate = false) => {
 			const row = el("div", "mix-item-val");
 			const valNode = el("span", "", compact(val));
 			valNode.title = `${full(val)} tokens`;
-			const pctNode = el("span", "mix-item-pct", percent(pcts[i] ?? 0));
+			const pctNode = el("span", "mix-item-pct", percent(pct));
 			row.append(valNode, pctNode);
 			item.append(head, row);
 			grid.append(item);
 		});
 	};
 
-	export const renderLedger = (animate = false) => {
-		const stats = state?.stats;
-		if (!stats) return;
-		updateHero(animate);
-
-		const box = $("periods");
-		const existing = box.querySelectorAll(":scope > .period");
-		if (existing.length !== PERIOD_META.length) {
-			box.textContent = "";
-			for (const [key, label] of PERIOD_META) {
-				const btn = el("button", "period");
-				btn.type = "button";
-				btn.dataset.period = key;
-				btn.append(el("span", "p-label", label));
-				const row = el("div", "p-row");
-				row.append(el("span", "p-value", "0"), el("span", "p-cost", ""));
-				btn.append(row, el("span", "p-meta", "0 turns"));
-				btn.addEventListener("click", () => {
-					if (activePeriod === key) return;
-					activePeriod = key;
-					showAllModels = false;
-					for (const node of box.querySelectorAll("button.period")) {
-						if (!(node instanceof HTMLElement)) continue;
-						node.dataset.active = String(node.dataset.period === activePeriod);
-					}
-					syncInk(box, btn, true);
-					updateHero(true);
-					renderMix(true);
-					renderChart(true);
-					renderModels(true);
-				});
-				box.append(btn);
-			}
-		}
-
-		for (const [key] of PERIOD_META) {
-			const btn = chartNode(box, `.period[data-period="${key}"]`);
-			const totals = stats.periods[key];
-			btn.dataset.active = String(key === activePeriod);
-			const value = chartNode(btn, ".p-value");
-			value.textContent = compact(totals.total);
-			value.title = `${full(totals.total)} tokens`;
-			const costNode = chartNode(btn, ".p-cost");
-			costNode.textContent = totals.cost > 0 ? cost(totals.cost) : "";
-			costNode.hidden = !(totals.cost > 0);
-			const msgs = num(totals.messages);
-			chartNode(btn, ".p-meta").textContent = `${full(msgs)} ${msgs === 1 ? "turn" : "turns"}`;
-		}
-		syncInk(box, box.querySelector('.period[data-active="true"]'), false);
-		renderMix(animate);
-		renderRecords();
-	};
-
-	export const renderRecords = () => {
+	const renderRecords = () => {
 		const box = $("records");
 		box.textContent = "";
-		const streaks = state?.stats?.streaks;
+		const streaks = store.panel?.stats?.streaks;
 		const items = [
 			{
 				label: "streak",
@@ -150,12 +143,7 @@ export const renderMix = (animate = false) => {
 				sub: streaks?.activeDays ? `${full(streaks.activeDays)} active ${streaks.activeDays === 1 ? "day" : "days"}` : "no active days",
 				accent: (streaks?.current ?? 0) > 0,
 			},
-			{
-				label: "longest",
-				val: `${streaks?.longest ?? 0}d`,
-				sub: "best run",
-				accent: false,
-			},
+			{ label: "longest", val: `${streaks?.longest ?? 0}d`, sub: "best run", accent: false },
 			{
 				label: "best day",
 				val: streaks?.bestDay ? compact(streaks.bestDay.total) : "—",
@@ -180,9 +168,6 @@ export const renderMix = (animate = false) => {
 		}
 	};
 
-	/** @param {number} n */
-	const pad2 = (n) => String(n).padStart(2, "0");
-
 	/** @param {ReadoutPoint | undefined} point */
 	const setReadout = (point) => {
 		if (!point) {
@@ -195,28 +180,63 @@ export const renderMix = (animate = false) => {
 		$("chart-readout").textContent = `${label} · ${compact(point.total)} tokens · ${cost(point.cost)}${turnText}`;
 	};
 
-	/** @template {keyof SVGElementTagNameMap} Tag
-	 * @param {Tag} tag @param {Record<string, string | number>} [attrs] */
-	const svgEl = (tag, attrs) => {
-		const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-		for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
-		return node;
-	};
+	const renderLedger = (animate = false) => {
+		const stats = store.panel?.stats;
+		if (!stats) return;
+		updateHero(animate);
 
-export const RANGE_META = {
-		today: { margin: "today", left: "00:00", right: "23:00", empty: "no activity today", unit: "hour" },
-		week: { margin: "last 7 days", left: "7d ago", right: "today", empty: "no activity in last 7 days", unit: "day" },
-		month: { margin: "last 30 days", left: "30d ago", right: "today", empty: "no activity in last 30 days", unit: "day" },
-		allTime: { margin: "all time", left: "start", right: "today", empty: "no activity recorded", unit: "day" },
-	};
+		const box = $("periods");
+		const existing = box.querySelectorAll(":scope > .period");
+		if (existing.length !== PERIODS.length) {
+			box.textContent = "";
+			for (const { key, label } of PERIODS) {
+				const btn = el("button", "period");
+				btn.type = "button";
+				btn.dataset.period = key;
+				btn.append(el("span", "p-label", label));
+				const row = el("div", "p-row");
+				row.append(el("span", "p-value", "0"), el("span", "p-cost", ""));
+				btn.append(row, el("span", "p-meta", "0 turns"));
+				btn.addEventListener("click", () => {
+					if (store.activePeriod === key) return;
+					store.activePeriod = key;
+					store.showAllModels = false;
+					for (const node of box.querySelectorAll("button.period")) {
+						/** @type {HTMLElement} */ (node).dataset.active = String(/** @type {HTMLElement} */ (node).dataset.period === store.activePeriod);
+					}
+					syncInk(box, btn, true);
+					updateHero(true);
+					renderMix(true);
+					renderChart(true);
+					ctx.renderModels(true);
+				});
+				box.append(btn);
+			}
+		}
 
-const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
+		for (const { key } of PERIODS) {
+			const btn = chartNode(box, `.period[data-period="${key}"]`);
+			const totals = stats.periods[key];
+			btn.dataset.active = String(key === store.activePeriod);
+			const value = chartNode(btn, ".p-value");
+			value.textContent = compact(totals.total);
+			value.title = `${full(totals.total)} tokens`;
+			const costNode = chartNode(btn, ".p-cost");
+			costNode.textContent = totals.cost > 0 ? cost(totals.cost) : "";
+			costNode.hidden = !(totals.cost > 0);
+			const msgs = num(totals.messages);
+			chartNode(btn, ".p-meta").textContent = `${full(msgs)} ${msgs === 1 ? "turn" : "turns"}`;
+		}
+		syncInk(box, box.querySelector('.period[data-active="true"]'), false);
+		renderMix(animate);
+		renderRecords();
+	};
 
 	/** @returns {ChartPoint[]} */
 	const getChartSeries = () => {
-		const stats = state?.stats;
+		const stats = store.panel?.stats;
 		if (!stats) return [];
-		if (activePeriod === "today") {
+		if (store.activePeriod === "today") {
 			const hrs = Array.isArray(stats.todayHours) && stats.todayHours.length === 24
 				? stats.todayHours
 				: Array.from({ length: 24 }, (_, hour) => ({ hour, total: 0, cost: 0, messages: 0 }));
@@ -231,18 +251,13 @@ const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
 			}));
 		}
 		const recent = stats.recentDays || [];
-		const days = activePeriod === "week"
+		const days = store.activePeriod === "week"
 			? recent.slice(-7)
-			: activePeriod === "allTime"
+			: store.activePeriod === "allTime"
 				? (stats.allDays?.length ? stats.allDays : (stats.yearDays?.length ? stats.yearDays : recent))
 				: recent;
 		return days.map((d, i) => ({ ...d, label: d.date, current: i === days.length - 1 }));
 	};
-
-	/** @type {{ node: HTMLDivElement; fill: HTMLElement; point: ChartPoint }[]} */
-	let barEntries = [];
-	/** @type {ChartPoint | undefined} */
-	let barDefaultPoint;
 
 	/** @param {HTMLElement} chart @param {ChartPoint[]} series @param {boolean} animate */
 	const renderBarsChart = (chart, series, animate) => {
@@ -294,12 +309,12 @@ const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
 		}
 
 		setReadout(barDefaultPoint);
-		const meta = RANGE_META[activePeriod];
+		const meta = rangeMeta();
 		const total = series.reduce((sum, point) => sum + num(point.total), 0);
 		const peak = series.reduce((best, point) => num(point.total) > num(best?.total) ? point : best, series[0]);
 		const activeCount = series.filter((point) => num(point.total) > 0).length;
 		const avg = activeCount > 0 ? total / activeCount : 0;
-		$("axis-left").textContent = activePeriod === "allTime" ? (series[0]?.label ?? meta.left) : meta.left;
+		$("axis-left").textContent = store.activePeriod === "allTime" ? (series[0]?.label ?? meta.left) : meta.left;
 		$("axis-right").textContent = meta.right;
 		$("chart-summary").textContent = peak && num(peak.total) > 0
 			? `peak ${compact(peak.total)} (${peak.label}) · avg ${compact(avg)}/active ${meta.unit}`
@@ -397,7 +412,7 @@ const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
 
 		focusIndex(defaultIdx);
 		const meta = rangeMeta();
-		$("axis-left").textContent = activePeriod === "allTime" ? (series[0]?.label ?? meta.left) : meta.left;
+		$("axis-left").textContent = store.activePeriod === "allTime" ? (series[0]?.label ?? meta.left) : meta.left;
 		$("axis-right").textContent = meta.right;
 		const activeCount = stepVals.filter((v) => v > 0).length;
 		const pluralUnit = meta.unit === "hour" ? "hours" : "days";
@@ -407,21 +422,19 @@ const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
 		chart.setAttribute("aria-label", `cumulative tokens for ${meta.margin}, ${full(running)} tokens total`);
 	};
 
-	const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
 	/** @param {boolean} animate */
 	const renderHeatmap = (animate) => {
 		const wrap = $("heatmap-wrap");
 		wrap.textContent = "";
 		wrap.classList.remove("panel-enter");
-		const recent = state?.stats?.recentDays || [];
+		const recent = store.panel?.stats?.recentDays || [];
 		/** @type {ReadoutPoint[]} */
 		let calDays = recent;
-		if (activePeriod === "today") calDays = recent.slice(-1);
-		else if (activePeriod === "week") calDays = recent.slice(-7);
-		else if (activePeriod === "allTime") {
-			const all = state?.stats?.allDays || [];
-			const yr = state?.stats?.yearDays || [];
+		if (store.activePeriod === "today") calDays = recent.slice(-1);
+		else if (store.activePeriod === "week") calDays = recent.slice(-7);
+		else if (store.activePeriod === "allTime") {
+			const all = store.panel?.stats?.allDays || [];
+			const yr = store.panel?.stats?.yearDays || [];
 			calDays = all.length >= yr.length ? all : yr;
 			if (!calDays.length) calDays = recent;
 		}
@@ -501,29 +514,14 @@ const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
 		const peakDay = calDays.reduce((best, day) => (num(day.total) > num(best?.total) ? day : best), calDays[0]);
 		$("chart-summary").textContent = peakDay && num(peakDay.total) > 0
 			? `${activeDays}/${calDays.length} active ${calDays.length === 1 ? "day" : "days"} · peak ${compact(peakDay.total)} (${peakDay.date})`
-			: (RANGE_META[activePeriod]?.empty || "no activity recorded");
+			: rangeMeta().empty;
 		$("axis-right").textContent = "today";
 	};
-
-	/** @type {readonly (readonly [number, string])[]} */
-	const WEEKDAY_ORDER = [
-		[1, "Mon"],
-		[2, "Tue"],
-		[3, "Wed"],
-		[4, "Thu"],
-		[5, "Fri"],
-		[6, "Sat"],
-		[0, "Sun"],
-	];
-
-	/** @type {WeakMap<HTMLElement, string>} */
-	const rhythmReadouts = new WeakMap();
-	let rhythmDefaultReadout = () => {};
 
 	/** @param {boolean} animate */
 	const renderRhythm = (animate) => {
 		const wrap = $("rhythm-wrap");
-		const rhythm = state?.stats?.rhythmByPeriod?.[activePeriod] || state?.stats?.rhythm;
+		const rhythm = store.panel?.stats?.rhythmByPeriod?.[store.activePeriod] || store.panel?.stats?.rhythm;
 		const hours = rhythm && Array.isArray(rhythm.hours) && rhythm.hours.length === 24 ? rhythm.hours : Array.from({ length: 24 }, () => 0);
 		const weekdays = rhythm && Array.isArray(rhythm.weekdays) && rhythm.weekdays.length === 7 ? rhythm.weekdays : Array.from({ length: 7 }, () => 0);
 		const totalHours = hours.reduce((s, v) => s + num(v), 0);
@@ -591,8 +589,8 @@ const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
 			wrap.append(grid);
 		}
 
-		const rhBars = [...wrap.querySelectorAll("div.rh-bar")].filter((node) => node instanceof HTMLElement);
-		const rdRows = [...wrap.querySelectorAll("div.rd-row")];
+		const rhBars = [...wrap.querySelectorAll("div.rh-bar")].map((node) => /** @type {HTMLElement} */ (node));
+		const rdRows = [...wrap.querySelectorAll("div.rd-row")].map((node) => /** @type {HTMLElement} */ (node));
 
 		/** @param {boolean} stagger */
 		const applyTargets = (stagger) => {
@@ -611,7 +609,7 @@ const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
 			WEEKDAY_ORDER.forEach(([idx, label], orderIndex) => {
 				const v = num(weekdays[idx]);
 				const row = rdRows[orderIndex];
-				if (!(row instanceof HTMLElement)) return;
+				if (!row) return;
 				const fill = chartNode(row, ".rd-fill");
 				row.classList.toggle("peak", v > 0 && idx === peakDayIdx);
 				chartNode(row, ".rd-val").textContent = v > 0 ? compact(v) : "0";
@@ -646,12 +644,12 @@ const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
 		$("axis-right").textContent = meta.margin;
 	};
 
-	export const renderChart = (animate = false) => {
-		const stats = state?.stats;
+	const renderChart = (animate = false) => {
+		const stats = store.panel?.stats;
 		if (!stats) return;
 		animate = animate && !reducedMotion.matches;
-		const isHeatmap = chartType === "heatmap";
-		const isRhythm = chartType === "rhythm";
+		const isHeatmap = store.chartType === "heatmap";
+		const isRhythm = store.chartType === "rhythm";
 		$("chart-wrap").hidden = isHeatmap || isRhythm;
 		$("heatmap-wrap").hidden = !isHeatmap;
 		$("rhythm-wrap").hidden = !isRhythm;
@@ -676,6 +674,9 @@ const rangeMeta = () => RANGE_META[activePeriod] || RANGE_META.allTime;
 		}
 		const series = getChartSeries();
 		const chart = $("chart");
-		if (chartType === "cumulative") renderCumulativeChart(chart, series, animate);
+		if (store.chartType === "cumulative") renderCumulativeChart(chart, series, animate);
 		else renderBarsChart(chart, series, animate);
 	};
+
+	return { renderMix, renderLedger, renderRecords, renderChart };
+}

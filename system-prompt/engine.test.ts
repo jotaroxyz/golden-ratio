@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compose, diffLines, escapeHtml, highlight, resolveBlocks } from "./engine.js";
-import type { PromptBlock, PromptProfile, PromptSnapshot, PromptSource } from "./model.ts";
+import { compose, diffLines, DocumentOperations, escapeHtml, highlight, PromptDocumentModel, RequestError, resolveBlocks } from "./engine.js";
+import type { EditorState, PromptBlock, PromptDocument, PromptProfile, PromptSnapshot, PromptSource } from "./model.ts";
 
 function source(id: string, text: string, overrides: Partial<PromptSource> = {}): PromptSource {
   return { id, name: id, kind: "pi", text, paths: [], ...overrides };
@@ -295,3 +295,264 @@ test("highlighting hostile HTML emits only safe syntax spans and escaped source 
   assert.equal(unwrapped, escapeHtml(hostile), "only engine-owned spans may become HTML; source characters stay escaped");
   assert.doesNotMatch(unwrapped, /[<>]/);
 });
+
+
+function editorState(overrides: Partial<EditorState> = {}): EditorState {
+  const saved = profile();
+  return {
+    config: { version: 2, enabled: true, active: saved.id, profiles: [saved] },
+    revision: "r1",
+    history: [{ id: "rev-1", at: "2026-01-01T00:00:00.000Z", name: "fixture" }],
+    snapshot: snapshot(),
+    applied: null,
+    ...overrides,
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((settle, fail) => { resolve = settle; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+test("document model owns dirty state, pending variables, undo grouping, and replacements without a DOM", () => {
+  let now = 1_000;
+  const model = new PromptDocumentModel(() => now);
+  const state = editorState();
+  state.config.profiles[0]!.disabledTools = ["bash"];
+  model.reset(state);
+  assert.equal(model.loaded, true);
+  assert.equal(model.isDirty(), false);
+  assert.deepEqual(model.knownTools, ["read", "bash"]);
+  const initialGeneration = model.draftGeneration;
+
+  assert.equal(model.mutate((draft) => { draft.profiles[0]!.name = "Renamed"; }, "name"), true);
+  assert.equal(model.isDirty(), true);
+  assert.ok(model.draftGeneration > initialGeneration);
+  assert.equal(model.mutate((draft) => { draft.profiles[0]!.name = "Renamed"; }, "name"), false, "identical mutations do not add history");
+
+  model.mutate((draft) => { draft.profiles[0]!.variables.cwd = "/first"; }, "group");
+  model.mutate((draft) => { draft.profiles[0]!.variables.model = "/second"; }, "group");
+  now = 2_000;
+  model.mutate((draft) => { draft.profiles[0]!.variables.provider = "/third"; }, "group");
+  assert.equal(model.undoStack.length, 3, "edits inside the grouping window share one undo entry");
+  assert.equal(model.undo(), true);
+  assert.equal(model.draft.profiles[0]!.variables.provider, undefined);
+  assert.equal(model.draft.profiles[0]!.variables.model, "/second");
+  assert.equal(model.undo(), true);
+  assert.equal(model.draft.profiles[0]!.variables.model, undefined);
+  assert.equal(model.undo(), true);
+  assert.equal(model.draft.profiles[0]!.name, "fixture");
+  assert.equal(model.isDirty(), false);
+  assert.equal(model.undo(), false);
+  assert.equal(model.undo(true), true);
+  assert.equal(model.draft.profiles[0]!.name, "Renamed");
+
+  model.setPendingVariable("scratch", "");
+  assert.equal(model.isDirty(), true);
+  const pendingGeneration = model.draftGeneration;
+  assert.equal(model.clearPendingVariable(), true);
+  assert.equal(model.hasPendingVariable(), false);
+  assert.equal(model.isDirty(), true, "clearing pending input does not discard an edited draft");
+  assert.ok(model.draftGeneration > pendingGeneration);
+  assert.equal(model.clearPendingVariable(), false);
+
+  const recovered = structuredClone(model.saved);
+  recovered.profiles[0]!.name = "Recovered";
+  assert.equal(model.replaceDraft(recovered), true);
+  assert.equal(model.draft.profiles[0]!.name, "Recovered");
+  assert.equal(model.undo(), true);
+  assert.equal(model.draft.profiles[0]!.name, "Renamed");
+  assert.equal(model.replaceDraft(structuredClone(model.draft)), false, "identical replacement is ignored");
+});
+
+test("document model applies refresh, save, and keep-draft conflict transitions", () => {
+  const model = new PromptDocumentModel();
+  const initial = editorState();
+  model.reset(initial);
+  model.mutate((draft) => { draft.profiles[0]!.name = "Local"; });
+
+  const clean = editorState();
+  clean.revision = "r2";
+  clean.config.profiles[0]!.name = "Remote";
+  clean.applied = { at: "now", profile: "fixture", prompt: "applied" };
+  model.applyRefresh(clean);
+  assert.equal(model.conflict, true, "dirty drafts conflict with a newer revision");
+  assert.equal(model.remote, clean);
+  assert.equal(model.draft.profiles[0]!.name, "Local");
+  assert.equal(model.applied?.prompt, "applied");
+  assert.equal(model.keepDraft(), true);
+  assert.equal(model.conflict, false);
+  assert.equal(model.remote, null);
+  assert.equal(model.revision, "r2");
+  assert.equal(model.saved.profiles[0]!.name, "Remote");
+  assert.equal(model.draft.profiles[0]!.name, "Local");
+  assert.equal(model.isDirty(), true);
+
+  const result: PromptDocument = { config: structuredClone(model.draft), revision: "r3", history: [] };
+  model.applySave(result, false);
+  assert.equal(model.revision, "r3");
+  assert.equal(model.saved.profiles[0]!.name, "Local");
+  assert.equal(model.draft.profiles[0]!.name, "Local");
+  assert.equal(model.isDirty(), false);
+
+  const cleanModel = new PromptDocumentModel();
+  cleanModel.reset(initial);
+  const remote = editorState({ revision: "r9" });
+  remote.config.profiles[0]!.name = "Remote clean";
+  cleanModel.applyRefresh(remote);
+  assert.equal(cleanModel.conflict, false);
+  assert.equal(cleanModel.draft.profiles[0]!.name, "Remote clean", "clean drafts follow the newer revision");
+  assert.equal(cleanModel.revision, "r9");
+});
+
+test("document operations reject overlapping saves, report failures, and preserve newer drafts", async () => {
+  const model = new PromptDocumentModel();
+  model.reset(editorState());
+  const saveRequest = deferred<PromptDocument>();
+  const stateRequest = deferred<EditorState>();
+  let stateCalls = 0;
+  const ops = new DocumentOperations({
+    model,
+    transport: {
+      state: () => { stateCalls++; return stateRequest.promise; },
+      save: () => saveRequest.promise,
+      history: async () => { throw new Error("unused"); },
+    },
+  });
+  ops.onChange = () => {};
+  model.mutate((draft) => { draft.profiles[0]!.name = "First"; });
+  const saving = ops.save();
+  assert.equal(ops.operationIs("Save"), true);
+  await ops.save();
+  assert.equal(stateCalls, 0, "a second save while one is active is ignored");
+  saveRequest.resolve({ config: structuredClone(model.draft), revision: "r2", history: [] });
+  await saving;
+  assert.equal(model.revision, "r2");
+  assert.equal(ops.notice, "Applied");
+  assert.equal(ops.failure, null);
+
+  const failure = deferred<EditorState>();
+  const failing = new DocumentOperations({
+    model,
+    transport: {
+      state: () => failure.promise,
+      save: async () => { throw new Error("nope"); },
+      history: async () => { throw new Error("unused"); },
+    },
+    describeError: (error) => error instanceof Error ? error.message : String(error),
+  });
+  const reload = failing.reload();
+  model.setPendingVariable("pending", "value");
+  failure.resolve(editorState({ revision: "r3" }));
+  await reload;
+  assert.match(failing.failure?.message ?? "", /Reload failed.*draft changed during reload/);
+  assert.equal(model.draft.profiles[0]!.name, "First", "reload never discards a draft changed in flight");
+  assert.equal(model.pendingVariable.name, "pending");
+  assert.equal(model.revision, "r2");
+});
+
+test("document operations retain revision-conflict handling and refresh remote state", async () => {
+  const model = new PromptDocumentModel();
+  model.reset(editorState());
+  model.mutate((draft) => { draft.profiles[0]!.name = "Local conflict"; });
+  const remote = editorState({ revision: "r2" });
+  remote.config.profiles[0]!.name = "Remote conflict";
+  const saveRequest = deferred<PromptDocument>();
+  const ops = new DocumentOperations({
+    model,
+    transport: {
+      state: async () => remote,
+      save: () => saveRequest.promise,
+      history: async () => { throw new Error("unused"); },
+    },
+    describeError: (error) => error instanceof Error ? error.message : String(error),
+  });
+  const saving = ops.save();
+  saveRequest.reject(new RequestError(409, "revision conflict"));
+  await saving;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.conflict, true);
+  const failure = ops.failure;
+  assert.ok(failure);
+  assert.equal(failure.task, "Save");
+  assert.match(failure.message, /revision conflict/);
+  assert.equal(model.draft.profiles[0]!.name, "Local conflict");
+  assert.equal(model.remote?.revision, "r2");
+  assert.equal(ops.keepDraft(), true);
+  assert.equal(model.conflict, false);
+  assert.equal(model.saved.profiles[0]!.name, "Remote conflict");
+  assert.equal(model.draft.profiles[0]!.name, "Local conflict");
+  assert.equal(model.revision, "r2");
+});
+
+test("document operations keep ownership across overlapping reload, recovery, save, and refresh", async () => {
+  const model = new PromptDocumentModel();
+  model.reset(editorState());
+  const historyRequest = deferred<PromptConfigLike>();
+  const reloadRequest = deferred<EditorState>();
+  const ops = new DocumentOperations({
+    model,
+    transport: {
+      state: () => reloadRequest.promise,
+      save: async () => ({ config: structuredClone(model.draft), revision: "r2", history: [] }),
+      history: () => historyRequest.promise,
+    },
+  });
+  const recovering = ops.recover("rev-1");
+  const reloading = ops.reload();
+  const stale = editorState();
+  stale.config.profiles[0]!.name = "Stale recovery";
+  historyRequest.resolve(stale.config);
+  await recovering;
+  assert.notEqual(model.draft.profiles[0]!.name, "Stale recovery", "a newer reload supersedes recovery");
+  const reloaded = editorState({ revision: "r3" });
+  reloaded.config.profiles[0]!.name = "Reloaded";
+  reloadRequest.resolve(reloaded);
+  await reloading;
+  assert.equal(model.draft.profiles[0]!.name, "Reloaded");
+
+  const overlapState = deferred<EditorState>();
+  const overlapSave = deferred<PromptDocument>();
+  const racing = new DocumentOperations({
+    model,
+    transport: {
+      state: () => overlapState.promise,
+      save: () => overlapSave.promise,
+      history: async () => stale.config,
+    },
+  });
+  const reloadRace = racing.reload();
+  model.mutate((draft) => { draft.profiles[0]!.name = "Save wins"; });
+  const saveRace = racing.save();
+  const written: PromptDocument = { config: structuredClone(model.draft), revision: "r4", history: [] };
+  overlapSave.resolve(written);
+  await saveRace;
+  overlapState.resolve(editorState({ revision: "r5" }));
+  await reloadRace;
+  assert.equal(model.revision, "r4");
+  assert.equal(model.draft.profiles[0]!.name, "Save wins");
+
+  const refreshFailure = deferred<EditorState>();
+  const refreshOps = new DocumentOperations({
+    model,
+    transport: {
+      state: () => refreshFailure.promise,
+      save: async () => ({ config: structuredClone(model.draft), revision: "r6", history: [] }),
+      history: async () => stale.config,
+    },
+    describeError: (error) => error instanceof Error ? error.message : String(error),
+  });
+  const refreshing = refreshOps.refresh();
+  model.mutate((draft) => { draft.profiles[0]!.name = "Saved draft"; });
+  const latestSave = refreshOps.save();
+  await latestSave;
+  refreshFailure.reject(new Error("late refresh failure"));
+  await refreshing;
+  assert.equal(model.revision, "r6");
+  assert.equal(model.draft.profiles[0]!.name, "Saved draft");
+  assert.equal(refreshOps.failure, null, "stale refresh failure cannot overwrite a successful save");
+});
+
+type PromptConfigLike = EditorState["config"];

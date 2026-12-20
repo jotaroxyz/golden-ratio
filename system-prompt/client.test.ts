@@ -2,15 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Script } from "node:vm";
 import type { EditorState, PromptConfig } from "./model.ts";
 
 const html = readFileSync(new URL("./page.html", import.meta.url), "utf8");
-const engine = readFileSync(new URL("./engine.js", import.meta.url), "utf8").replace(/^export /gm, "");
-const client = new Script(`${engine}\n${readFileSync(new URL("./client.js", import.meta.url), "utf8")}\nglobalThis.probe = {
- get draft() { return draftConfig; }, get revision() { return revision; }, get composition() { return composition; },
- isDirty, indentationEdit, literalMatches, importedProfiles,
-};`, { filename: "prompt-workbench.js" });
+let browserCount = 0;
 const origin = "http://127.0.0.1:43210";
 const token = "fixture+token/=";
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -144,7 +139,7 @@ function state(): EditorState {
 	};
 }
 
-function browser(width = 1400) {
+async function browser(width = 1400) {
 	const elements = new Map<string, Element>();
 	const doc = Object.assign(new Target(), { activeElement: null as Element | null, visibilityState: "visible" });
 	const root = new Element("ROOT", doc); root.parent = doc;
@@ -169,7 +164,13 @@ function browser(width = 1400) {
 	const document = Object.assign(doc, { getElementById: element, createElement: (tag: string) => new Element(tag.toUpperCase(), doc), createTextNode: (text: string) => { const item = new Element("#TEXT", doc); item.textContent = text; return item; }, body: root });
 	const location = { origin, pathname: "/", search: "?ignored=1", hash: `#token=${encodeURIComponent(token)}` };
 	const replaced: string[] = [];
-	const window = Object.assign(new Target(), { location, history: { replaceState(_state: unknown, _title: string, url: string) { replaced.push(url); location.hash = ""; } }, getComputedStyle: () => ({ lineHeight: width <= 620 ? "28px" : "26px" }), matchMedia: (query: string) => ({ matches: width <= Number(query.match(/\d+/)![0]) }) });
+	const window = Object.assign(new Target(), {
+		document,
+		location,
+		history: { replaceState(_state: unknown, _title: string, url: string) { replaced.push(url); location.hash = ""; } },
+		getComputedStyle: () => ({ lineHeight: width <= 620 ? "28px" : "26px" }),
+		matchMedia: (query: string) => ({ matches: width <= Number(query.match(/\d+/)![0]) }),
+	});
 	type Reply = { ok: boolean; status: number; json(): Promise<unknown> };
 	type FetchOptions = { method?: string; body?: string; cache?: string; credentials?: string; redirect?: string; referrerPolicy?: string; headers?: Record<string, string> };
 	const requests: { url: URL; method: string; body: { config: PromptConfig; revision: string }; options: FetchOptions }[] = [];
@@ -185,9 +186,38 @@ function browser(width = 1400) {
 		requests.push({ url: new URL(url), method: options.method ?? "GET", body: options.body ? JSON.parse(options.body) : undefined, options });
 		return new Promise<Reply>((resolve, reject) => pending.push({ resolve, reject }));
 	};
-	const context = { document, window, fetch, structuredClone, URL: BrowserURL, URLSearchParams, Blob, crypto: { randomUUID }, navigator: { clipboard: { writeText: async (value: string) => { clipboard.push(value); } } }, setInterval: (handler: () => void, ms: number) => { intervals.push({ handler, ms }); return 1; }, setTimeout: () => 1, probe: {} };
-	client.runInNewContext(context);
-	const probe = context.probe as { draft: PromptConfig; revision: string; composition: { prompt: string; blocks: { id: string; live: boolean }[] }; isDirty(): boolean; indentationEdit(text: string, start: number, end: number, outdent: boolean): { start: number; end: number; text: string; anchor: number; focus: number }; literalMatches(text: string, query: string, sensitive: boolean): number[] };
+	Object.assign(window, {
+		fetch,
+		structuredClone,
+		URL: BrowserURL,
+		URLSearchParams,
+		Blob,
+		crypto: { randomUUID },
+		navigator: { clipboard: { writeText: async (value: string) => { clipboard.push(value); } } },
+		setInterval: (handler: () => void, ms: number) => { intervals.push({ handler, ms }); return 1; },
+		setTimeout: () => 1,
+	});
+	type Loaded = {
+		model: { draft: PromptConfig; revision: string; isDirty(): boolean };
+		composition: { prompt: string; blocks: { id: string; live: boolean }[] };
+		isDirty(): boolean; indentationEdit(text: string, start: number, end: number, outdent: boolean): { start: number; end: number; text: string; anchor: number; focus: number };
+		literalMatches(text: string, query: string, sensitive: boolean): number[];
+	};
+	const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+	Object.defineProperty(globalThis, "window", { value: window, configurable: true, writable: true });
+	let loaded: Loaded;
+	try {
+		loaded = await import(new URL(`./client.js?browser=${++browserCount}`, import.meta.url).href) as Loaded;
+	} finally {
+		if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+		else delete (globalThis as { window?: unknown }).window;
+	}
+	const probe = {
+		get draft() { return loaded.model.draft; },
+		get revision() { return loaded.model.revision; },
+		get composition() { return loaded.composition; },
+		isDirty: loaded.isDirty, indentationEdit: loaded.indentationEdit, literalMatches: loaded.literalMatches,
+	};
 	return {
 		element, document, window, replaced, requests, intervals, downloads, clipboard, probe,
 		async reply(body: unknown, status = 200, index = 0) { const next = pending.splice(index, 1)[0]; assert.ok(next, "expected pending request"); next.resolve({ ok: status >= 200 && status < 300, status, json: async () => body }); await flush(); },
@@ -205,7 +235,7 @@ function browser(width = 1400) {
 }
 
 test("gates initial loading, retries failures, and authenticates only same-origin no-cache API calls", async () => {
-	const ui = browser();
+	const ui = await browser();
 	assert.equal(ui.element("controls").disabled, true);
 	assert.equal(ui.key("s", { ctrlKey: true }).defaultPrevented, true);
 	ui.element("save").click();
@@ -243,7 +273,7 @@ test("gates initial loading, retries failures, and authenticates only same-origi
 });
 
 test("full prompt stays visible, updates as edited, and separates drafts from Pi default and last sent text", async () => {
-	const ui = browser();
+	const ui = await browser();
 	const initial = state();
 	initial.config.enabled = false;
 	initial.config.profiles[0]!.mode = "raw";
@@ -296,7 +326,7 @@ test("full prompt stays visible, updates as edited, and separates drafts from Pi
 });
 
 test("native overrides, custom duplication, off/live controls, keyboard moves, and drag order compose real blocks", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.type("editor", "Edited <literal> {{cwd}}");
 	assert.equal(ui.probe.draft.profiles[0]!.blocks[0]!.text, "Edited <literal> {{cwd}}");
 	assert.equal(ui.probe.draft.profiles[0]!.blocks[0]!.source, "pi");
@@ -334,7 +364,7 @@ test("native overrides, custom duplication, off/live controls, keyboard moves, a
 });
 
 test("raw mode copies current composition, retains blocks, and interpolation is explicit and one-pass", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.element("mode-raw").click();
 	assert.equal(ui.element("editor").value, state().snapshot.defaultPrompt);
 	const blocks = plain(ui.probe.draft.profiles[0]!.blocks);
@@ -356,7 +386,7 @@ test("raw mode copies current composition, retains blocks, and interpolation is 
 });
 
 test("save completion preserves every newer model edit and pending variable; Pi default saves immediately", async () => {
-	const ui = browser();
+	const ui = await browser();
 	const initial = state(); initial.config.enabled = false;
 	await ui.reply(initial);
 	ui.type("editor", "first draft");
@@ -390,7 +420,7 @@ test("save completion preserves every newer model edit and pending variable; Pi 
 });
 
 test("visible polling refreshes native inputs but retains form edits and resolves remote conflicts explicitly", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.type("editor", "local draft"); ui.type("block-name", "Local name");
 	ui.type("block-search", "local");
 	ui.element("find-toggle").click(); ui.type("find", "draft"); ui.type("replace", "replacement");
@@ -423,7 +453,7 @@ test("visible polling refreshes native inputs but retains form edits and resolve
 });
 
 test("HTTP 409 retains the draft and explicit reload is the only discard; stale GET cannot undo a successful POST", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.type("editor", "do not discard"); ui.element("save").click();
 	await ui.reply({ error: "revision conflict" }, 409);
 	assert.equal(ui.element("editor").value, "do not discard");
@@ -447,7 +477,7 @@ test("HTTP 409 retains the draft and explicit reload is the only discard; stale 
 });
 
 test("a stale refresh failure cannot replace a successful save", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.tick();
 	ui.type("editor", "saved draft"); ui.element("save").click();
 	const written = plain(ui.post().config);
@@ -460,7 +490,7 @@ test("a stale refresh failure cannot replace a successful save", async () => {
 });
 
 test("pending variable edits invalidate an in-flight reload without being discarded", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.element("reload-remote").click();
 	ui.type("variable-name", "pending"); ui.type("variable-value", "draft value");
 	await ui.reply(state());
@@ -469,7 +499,7 @@ test("pending variable edits invalidate an in-flight reload without being discar
 	assert.match(ui.element("status").textContent, /Reload failed.*draft changed/);
 });
 test("a newer reload owns overlapping reads and cannot be replaced by recovery", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.element("tab-versions").click(); ui.element("version-list").querySelector("button")!.click(); ui.confirm();
 	const recovered = state().config; recovered.profiles[0]!.blocks[0]!.text = "stale recovery";
 	ui.element("reload-remote").click();
@@ -481,7 +511,7 @@ test("a newer reload owns overlapping reads and cannot be replaced by recovery",
 });
 
 test("a save supersedes in-flight reload and recovery without losing the saved draft", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.element("reload-remote").click();
 	ui.type("editor", "reload save wins"); ui.element("save").click();
 	const written = plain(ui.post().config);
@@ -490,7 +520,7 @@ test("a save supersedes in-flight reload and recovery without losing the saved d
 	assert.equal(ui.probe.revision, "r2");
 	assert.equal(ui.element("editor").value, "reload save wins");
 
-	const recovery = browser(); await recovery.reply(state());
+	const recovery = await browser(); await recovery.reply(state());
 	recovery.element("tab-versions").click(); recovery.element("version-list").querySelector("button")!.click(); recovery.confirm();
 	recovery.type("editor", "recovery save wins"); recovery.element("save").click();
 	const recoveryWritten = plain(recovery.post().config);
@@ -501,7 +531,7 @@ test("a save supersedes in-flight reload and recovery without losing the saved d
 	assert.doesNotMatch(recovery.element("status").textContent, /Recovery failed/);
 });
 test("changes, sources, and versions show actual data; recovery is local, undoable, and safe from in-flight edits", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.type("editor", "<script>draft & literal</script>"); ui.element("tab-changes").click();
 	assert.ok(ui.element("diff-output").querySelectorAll(".add").length);
 	assert.ok(ui.element("diff-output").querySelectorAll(".remove").length);
@@ -536,7 +566,7 @@ test("changes, sources, and versions show actual data; recovery is local, undoab
 });
 
 test("profile lifecycle, literal Markdown imports, JSON round-trip, and exports preserve the contract", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	assert.equal(ui.element("profile-delete").disabled, true);
 	ui.element("profile-new").click(); ui.confirm("Experiment");
 	assert.equal(ui.probe.draft.profiles.length, 2);
@@ -569,7 +599,7 @@ test("profile lifecycle, literal Markdown imports, JSON round-trip, and exports 
 });
 
 test("profile disabled tools toggle, survive profile switches and saves, and cannot disappear after disabling", async () => {
-	const ui = browser(); await ui.reply(state());
+	const ui = await browser(); await ui.reply(state());
 	ui.element("editor-settings").click();
 	const toolInput = (name: string) => ui.element("disabled-tools").querySelectorAll("input").find((input) => input.dataset.tool === name);
 	const bash = toolInput("bash");
@@ -595,7 +625,7 @@ test("profile disabled tools toggle, survive profile switches and saves, and can
 });
 
 test("local find/replace, indentation, variable chips, accessible tabs, and model undo leave native text undo alone", async () => {
-	const ui = browser(500); await ui.reply(state());
+	const ui = await browser(500); await ui.reply(state());
 	ui.element("editor").focus();
 	assert.equal(ui.key("f", { ctrlKey: true }).defaultPrevented, true);
 	ui.type("editor", "one TWO one\nlast"); ui.type("find", "one"); ui.type("replace", "$& literal");

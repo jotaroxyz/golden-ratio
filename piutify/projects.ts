@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { hostSessionsDir, piutifyRoot, projectKey, subagentSessionsDir } from "../paths.ts";
+import { dataDir, hostSessionsDir, projectKey, subagentSessionsDir } from "../paths.ts";
 import { withPathMutationQueue } from "../storage.ts";
 import { bootstrapHistory } from "./project-history.ts";
 import {
@@ -19,11 +19,13 @@ import { ProjectAckStore, ProjectRecordStore } from "./project-store.ts";
 
 export type { SidebarProject, SidebarSession } from "./project-model.ts";
 
+export const piutifyRoot = (): string => join(dataDir(), "piutify");
+
 export class SidebarProjects {
-  private readonly owner: string;
-  private readonly records: ProjectRecordStore;
-  private readonly acks: ProjectAckStore;
-  private readonly maintenance: ProjectMaintenance;
+  private owner = "";
+  private records!: ProjectRecordStore;
+  private acks!: ProjectAckStore;
+  private maintenance!: ProjectMaintenance;
   private readonly projects = new Map<string, ProjectMetadata>();
   private readonly directories = new Set<string>();
   private readonly historyRoot = hostSessionsDir();
@@ -34,10 +36,23 @@ export class SidebarProjects {
   private closing?: Promise<void>;
 
   constructor(private readonly root = piutifyRoot()) {
-    this.records = new ProjectRecordStore(root);
-    this.acks = new ProjectAckStore(root);
+    this.openStores();
+  }
+
+  private openStores(): void {
+    this.records = new ProjectRecordStore(this.root);
+    this.acks = new ProjectAckStore(this.root);
     this.owner = this.records.owner;
     this.maintenance = new ProjectMaintenance(this.records, this.acks);
+  }
+
+  /** Reopen a closed project store for a new session on the same extension runtime. */
+  reopen(): void {
+    if (!this.closed) return;
+    this.closed = false;
+    this.closing = undefined;
+    this.current = undefined;
+    this.openStores();
   }
 
   enter(ctx: ExtensionContext): Promise<void> {

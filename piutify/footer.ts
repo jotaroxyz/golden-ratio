@@ -1,9 +1,5 @@
-import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
-import type { SessionFacts } from "../session-facts.ts";
-import { contextLabel, sidebarContext } from "./context.ts";
-import { directoryLabel, sidebarCost } from "./sidebar.ts";
-import type { SidebarService } from "./sidebar-service.ts";
 import type { TerminalService } from "./terminal-service.ts";
 
 export function footerLine(left: string, right: string, width: number): string[] {
@@ -41,100 +37,55 @@ export interface FooterData {
   getGitBranch(): string | null;
 }
 
+/** Footer content prepared by the session controller; the footer only lays it out. */
+export interface FooterView {
+  active: boolean;
+  sidebarVisible: boolean;
+  idle: boolean;
+  left: string;
+  right: string;
+}
+
 export interface FooterDependencies {
-  ctx: ExtensionContext;
   tui: TUI;
   theme: Theme;
   footerData: FooterData;
-  facts: SessionFacts;
-  isCurrent: () => boolean;
-  sidebar: SidebarService;
   terminal: TerminalService;
+  view: () => FooterView;
 }
 
+/** Renders the controller-prepared footer view; scheduling and sidebar updates live outside it. */
 export function createFooter(deps: FooterDependencies) {
-  const { ctx, tui, theme, footerData, facts, sidebar, terminal } = deps;
+  const { tui, theme, footerData, terminal } = deps;
   const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
-  let usageKey: string | undefined;
-  let usageLabel = "";
-  let sidebarUsageKey: string | undefined;
-  let sidebarUsage = "";
-  let sidebarSignature = "";
-  const statusText = () => [...footerData.getExtensionStatuses().values()].filter(Boolean).join(" · ");
-  const modelText = (model: ReturnType<typeof facts.snapshot>["model"]) => model?.name ?? model?.id ?? "no model";
-
-  const refresh = () => {
-    if (!sidebar.visible()) return;
-    const snapshot = facts.snapshot();
-    const model = snapshot.model;
-    const key = `${ctx.sessionManager.getLeafId()}:${model?.provider}/${model?.id}`;
-    if (key !== sidebarUsageKey) {
-      sidebarUsageKey = key;
-      sidebarUsage = sidebarContext(ctx, sidebarCost(ctx.sessionManager.getEntries()));
-    }
-    const data = {
-      cwd: ctx.cwd,
-      elapsed: snapshot.elapsedMs,
-      working: snapshot.working,
-      turns: snapshot.turns,
-      model: modelText(model),
-      thinking: snapshot.thinking,
-      context: sidebarUsage,
-      statuses: statusText(),
-      projects: sidebar.rows,
-    };
-    const signature = JSON.stringify([
-      data.working, Math.floor(data.elapsed / 1000), data.turns, data.model, data.thinking,
-      data.context, data.statuses, sidebar.signature,
-    ]);
-    if (signature === sidebarSignature) return;
-    sidebarSignature = signature;
-    sidebar.update(data);
-  };
-
-  let shimmerFrame = 0;
-  const shimmer = setInterval(() => {
-    if (!deps.isCurrent() || ctx.isIdle()) return;
-    if (sidebar.visible()) { sidebar.animate(); return; }
-    shimmerFrame++;
-    tui.requestRender();
-  }, 80);
-  shimmer.unref();
+  let frame = 0;
   let disposed = false;
+
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    clearInterval(shimmer);
     unsubscribe();
   };
 
   return {
     dispose,
-    refresh,
+    /** Advance the shimmer frame while the footer is the visible work indicator. */
+    tick() {
+      if (disposed) return;
+      frame++;
+      tui.requestRender();
+    },
     invalidate() {
       terminal.canvas?.apply(theme);
     },
     render(width: number): string[] {
-      if (!deps.isCurrent()) return [];
+      const view = deps.view();
+      if (!view.active) return [];
       // pi reapplies its saved cursor setting after session_start during /reload.
       if (terminal.restoreTerminal && !tui.getShowHardwareCursor()) tui.setShowHardwareCursor(true);
-      if (sidebar.visible()) { refresh(); return []; }
-      sidebar.unfocus();
-      const statuses = statusText();
-      const snapshot = facts.snapshot();
-      const level = snapshot.thinking;
-      const model = snapshot.model;
-      const modelLabel = modelText(model);
-      const key = `${ctx.sessionManager.getSessionId()}:${ctx.sessionManager.getLeafId()}:${model?.provider}/${model?.id}`;
-      if (key !== usageKey) {
-        usageKey = key;
-        usageLabel = contextLabel(ctx);
-      }
-      const directory = directoryLabel(ctx.cwd);
-      const left = [directory, footerData.getGitBranch(), statuses].filter(Boolean).join(" · ");
-      const right = [modelLabel, level === "off" ? "" : level, usageLabel].filter(Boolean).join(" · ");
-      const lines = footerLine(left, right, width);
-      return lines.map((line) => ctx.isIdle() ? theme.fg("dim", line) : footerShimmer(line, theme, shimmerFrame));
+      if (view.sidebarVisible) return [];
+      const lines = footerLine(view.left, view.right, width);
+      return lines.map((line) => view.idle ? theme.fg("dim", line) : footerShimmer(line, theme, frame));
     },
   };
 }

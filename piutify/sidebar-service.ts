@@ -1,28 +1,24 @@
-import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Container, type TUI } from "@earendil-works/pi-tui";
-import type { SessionFacts } from "../session-facts.ts";
 import type { PiutifyConfig } from "./config.ts";
 import { sidebarWidth } from "./dock.ts";
 import { EDITOR_CHILD } from "./native.ts";
 import type { SidebarProject, SidebarProjects } from "./projects.ts";
-import { PiutifySidebar, type SidebarAction } from "./sidebar.ts";
+import { PiutifySidebar, type SidebarAction, type SidebarData } from "./sidebar.ts";
 
 export interface SidebarServiceDeps {
-  facts: SessionFacts;
   projects: SidebarProjects;
   config: () => PiutifyConfig;
-  getContext: () => ExtensionContext | undefined;
-  getRenderTheme: () => Theme;
+  /** True while a session controller has an active session context. */
+  active: () => boolean;
+  theme: () => Theme;
   getTui: () => TUI | undefined;
-  reportError: (error: unknown) => void;
-  act: (action: SidebarAction, ctx: ExtensionContext) => Promise<void>;
+  dispatch: (action: SidebarAction) => void;
 }
 
-/** Owns the sidebar component, project polling, and its visibility timer. */
+/** Owns the sidebar component, project polling, and its visibility/focus state. */
 export class SidebarService {
   private sidebar?: PiutifySidebar;
-  private timer?: NodeJS.Timeout;
-  private refresh?: () => void;
   private projectRows: SidebarProject[] = [];
   private projectSignature = "";
   private polling = false;
@@ -41,17 +37,8 @@ export class SidebarService {
     return this.sidebar;
   }
 
-  setRefresh(refresh: (() => void) | undefined): void {
-    this.refresh = refresh;
-  }
-
-  refreshView(): void {
-    this.refresh?.();
-  }
-
   visible(): boolean {
-    const ctx = this.deps.getContext();
-    return !!ctx && this.deps.config().sidebar && sidebarWidth(this.deps.getTui()?.terminal.columns ?? 0) > 0;
+    return this.deps.active() && this.deps.config().sidebar && sidebarWidth(this.deps.getTui()?.terminal.columns ?? 0) > 0;
   }
 
   tooNarrow(): boolean {
@@ -60,14 +47,12 @@ export class SidebarService {
 
   createComponent(): PiutifySidebar {
     const component = new PiutifySidebar(
-      this.deps.getRenderTheme,
+      this.deps.theme,
       () => this.deps.getTui()?.terminal.rows ?? 1,
       () => { this.deps.getTui()?.requestRender(); },
       (action) => {
-        const ctx = this.deps.getContext();
-        if (ctx && this.visible() && !this.deps.getTui()?.hasOverlay()) {
-          void this.deps.act(action, ctx).catch(this.deps.reportError);
-        }
+        const tui = this.deps.getTui();
+        if (this.deps.active() && this.visible() && !tui?.hasOverlay()) this.deps.dispatch(action);
       },
       () => { this.unfocus(); },
     );
@@ -83,7 +68,7 @@ export class SidebarService {
     if (editor instanceof Container) tui.setFocus(editor.children[0] ?? null);
   }
 
-  update(data: Parameters<PiutifySidebar["update"]>[0]): void {
+  update(data: SidebarData | undefined): void {
     this.sidebar?.update(data);
   }
 
@@ -91,50 +76,30 @@ export class SidebarService {
     this.sidebar?.animate();
   }
 
-  async pollProjects(): Promise<void> {
-    if (!this.visible() || this.polling) return;
+  /** Compatibility shim for legacy session-event wiring; the session controller owns refreshes. */
+  refreshView(): void {
+    this.sidebar?.invalidate();
+  }
+
+  /** Returns true when the polled project rows changed and the view should be refreshed. */
+  async pollProjects(): Promise<boolean> {
+    if (!this.visible() || this.polling) return false;
     this.polling = true;
     try {
       const rows = await this.deps.projects.read();
-      if (!this.visible()) return;
+      if (!this.visible()) return false;
       const signature = JSON.stringify(rows);
-      if (signature !== this.projectSignature) {
-        this.projectSignature = signature;
-        this.projectRows = rows;
-        this.refreshView();
-        this.deps.getTui()?.requestRender();
-      }
+      if (signature === this.projectSignature) return false;
+      this.projectSignature = signature;
+      this.projectRows = rows;
+      return true;
     } finally { this.polling = false; }
   }
 
-  sync(): void {
-    clearInterval(this.timer);
-    this.timer = undefined;
-    if (!this.deps.config().sidebar || !this.deps.getContext()) {
-      this.unfocus();
-    } else {
-      this.refreshView();
-      void this.pollProjects().catch(this.deps.reportError);
-      let ticks = 0;
-      this.timer = setInterval(() => {
-        if (!this.visible()) return;
-        if (this.deps.facts.snapshot().working) {
-          this.refreshView();
-          this.deps.getTui()?.requestRender();
-        }
-        if (++ticks % 2 === 0) void this.pollProjects().catch(this.deps.reportError);
-      }, 1000);
-      this.timer.unref();
-    }
-    this.deps.getTui()?.invalidate();
-    this.deps.getTui()?.requestRender();
-  }
-
   cleanup(): void {
-    clearInterval(this.timer);
-    this.timer = undefined;
+    this.polling = false;
     this.unfocus();
     this.sidebar?.update(undefined);
-    this.refresh = undefined;
+    this.sidebar = undefined;
   }
 }

@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getSessionFacts } from "../session-facts.ts";
+import { createSessionRuntime, type SessionRuntime } from "../session-facts.ts";
 import type { Subsystem } from "../subsystems.ts";
 import { PiutifyActions } from "./actions.ts";
 import { registerPiutifySettings } from "./commands.ts";
@@ -14,39 +14,31 @@ export type { PiutifyConfig } from "./config.ts";
 export { piutifyConfigSchema } from "./config.ts";
 export { footerLine, footerShimmer } from "./footer.ts";
 
-const toolReceiptGetters = new WeakMap<ExtensionAPI, () => boolean>();
-const toolReceiptsInstalled = new WeakSet<ExtensionAPI>();
-
 export default function piutify(pi: ExtensionAPI): void {
-  const config = new PiutifyConfigStore();
-  if (!toolReceiptsInstalled.has(pi)) {
-    toolReceiptsInstalled.add(pi);
-    registerToolReceipts(pi, () => toolReceiptGetters.get(pi)?.() ?? true);
-  }
-  toolReceiptGetters.set(pi, () => config.get().toolPreviews);
-
-  const facts = getSessionFacts(pi);
-  const terminal = new TerminalService();
-  const projects = new SidebarProjects();
-  const actions: PiutifyActions = new PiutifyActions({
-    pi,
-    projects,
-    getContext: () => session.context(),
-    getSidebar: () => sidebar,
-    reportError: (error) => { session.reportError(error); },
-  });
-  const sidebar: SidebarService = new SidebarService({
-    facts,
-    projects,
-    config: () => config.get(),
-    getContext: () => session.context(),
-    getRenderTheme: () => session.getRenderTheme(),
-    getTui: () => terminal.tui,
-    reportError: (error) => { session.reportError(error); },
-    act: (action, ctx) => actions.perform(action, ctx),
-  });
-  const session: SessionService = new SessionService({ pi, facts, config, projects, terminal, sidebar });
-  registerPiutifySettings({ pi, config, sidebar, actions, session, terminal });
+  installPiutify(createSessionRuntime(pi));
 }
 
-export const subsystem: Subsystem = { id: "piutify", dependencies: [], init: piutify };
+export function installPiutify(runtime: SessionRuntime): void {
+  const { pi, facts, scope } = runtime;
+  const config = new PiutifyConfigStore();
+  registerToolReceipts(pi, () => config.get().toolPreviews);
+
+  const terminal = new TerminalService();
+  const projects = new SidebarProjects();
+  const actions = new PiutifyActions({ pi, projects, session: facts });
+  const wiring: { session?: SessionService } = {};
+  const sidebar = new SidebarService({
+    projects,
+    config: () => config.get(),
+    active: () => wiring.session?.context() !== undefined,
+    theme: () => wiring.session!.getRenderTheme(),
+    getTui: () => terminal.tui,
+    dispatch: (action) => { wiring.session?.dispatch(action); },
+  });
+  const session = new SessionService({ pi, facts, config, projects, terminal, sidebar, actions });
+  wiring.session = session;
+  registerPiutifySettings({ pi, config, sidebar, session, terminal });
+  scope.onDispose(() => session.dispose());
+}
+
+export const subsystem: Subsystem = { id: "piutify", dependencies: [], init: (runtime) => installPiutify(runtime) };

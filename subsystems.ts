@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { subsystem as agentsSubsystem } from "./agents/index.ts";
+import { createRuntime, type PluginRuntime } from "./session-facts.ts";
 import { subsystem as flexSubsystem } from "./flex/index.ts";
 import { subsystem as piutifySubsystem } from "./piutify/index.ts";
 import { subsystem as qolSubsystem } from "./qol/index.ts";
@@ -11,7 +12,7 @@ export interface Subsystem {
   readonly id: string;
   /** Subsystem ids that must be initialized before this one. */
   readonly dependencies: readonly string[];
-  readonly init: (pi: ExtensionAPI) => void;
+  readonly init: (runtime: PluginRuntime) => void;
 }
 
 /**
@@ -57,7 +58,14 @@ export function resolveSubsystems(subsystems: readonly Subsystem[] = SUBSYSTEMS)
   return resolved;
 }
 
-/** Initialize every subsystem in resolved manifest order. */
-export function initSubsystems(pi: ExtensionAPI, subsystems: readonly Subsystem[] = SUBSYSTEMS): void {
-  for (const subsystem of resolveSubsystems(subsystems)) subsystem.init(pi);
+/**
+ * The bundle composition root. It constructs the shared runtime capabilities once and hands the
+ * same explicit runtime to each subsystem in resolved manifest order. Subsystems never discover
+ * shared capabilities through module state; session-scoped resources are owned and released by
+ * each subsystem from that runtime's session events.
+ */
+export function initSubsystems(pi: ExtensionAPI, subsystems: readonly Subsystem[] = SUBSYSTEMS): PluginRuntime {
+  const runtime = createRuntime(pi);
+  for (const subsystem of resolveSubsystems(subsystems)) subsystem.init(runtime);
+  return runtime;
 }

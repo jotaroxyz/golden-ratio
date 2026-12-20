@@ -1,30 +1,25 @@
 // @ts-check
-/// <reference path="./client.d.ts" />
+/** @import { FlexEnv } from './client.js' */
+/** @import { createStore } from './state.js' */
+/** @typedef {ReturnType<typeof import("./ui.js").createUi>} Ui */
+import { cents, clock, compact, cost, full, localDateKey, num, percent } from "./format.js";
+import { cacheHitRate, mixBreakdown, promptTokenCount, SESSION_COUNT_META, SESSION_SCOPE_META, SESSION_TIME_META, sharePercent } from "./metrics.js";
+
 /** @typedef {import('../../session-stats.ts').SessionScopeStats} SessionScopeStats */
 /** @typedef {import('../../session-stats.ts').PanelSessionRow} PanelSessionRow */
 /** @typedef {import('../../session-stats.ts').SessionScopeId} SessionScopeId */
 /** @typedef {import('../../session-stats.ts').SessionProjectRow} SessionProjectRow */
 /** @typedef {import('../../session-stats.ts').SessionModelRow} SessionModelRow */
+/** @typedef {ReturnType<typeof createStore>} Store */
 
-/** @type {readonly (readonly [SessionScopeId, string])[]} */
-const SESSION_TIME_META = [
-	["today", "today"],
-	["week", "7 days"],
-	["month", "30 days"],
-	["allTime", "all time"],
-];
+/**
+ * @param {{ env: FlexEnv; store: Store; ui: Ui }} ctx
+ */
+export function createSessions(ctx) {
+	const { store, ui } = ctx;
+	const { $, el, syncInk } = ui;
 
-/** @type {readonly (readonly [SessionScopeId, string])[]} */
-const SESSION_COUNT_META = [
-	["last7", "last 7 sessions"],
-	["last30", "last 30 sessions"],
-	["last90", "last 90 sessions"],
-];
-
-/** @type {Map<string, string>} */
-const SESSION_SCOPE_META = new Map(/** @type {readonly (readonly [string, string])[]} */ ([...SESSION_TIME_META, ...SESSION_COUNT_META]));
-
-const sessionScopeLabel = () => SESSION_SCOPE_META.get(activeSessionScope) || activeSessionScope;
+const sessionScopeLabel = () => SESSION_SCOPE_META.get(store.activeSessionScope) || store.activeSessionScope;
 
 /** @param {unknown} value */
 const fmtSpan = (value) => {
@@ -40,8 +35,8 @@ const fmtSpan = (value) => {
 
 /** @returns {SessionScopeStats | null} */
 const getSessionScope = () => {
-	const review = state?.sessions;
-	return review?.scopes?.[activeSessionScope] ?? null;
+	const review = store.panel?.sessions;
+	return review?.scopes?.[store.activeSessionScope] ?? null;
 };
 
 /** @param {number} total @param {number} count @param {(value: number) => string} format */
@@ -64,9 +59,9 @@ const ensureScopeCards = (box, metas) => {
 		row.append(el("span", "p-value", "0"), el("span", "p-cost", ""));
 		btn.append(row, el("span", "p-meta", "0 tokens"));
 		btn.addEventListener("click", () => {
-			if (activeSessionScope === key) return;
-			activeSessionScope = key;
-			showAllSessionTools = false;
+			if (store.activeSessionScope === key) return;
+			store.activeSessionScope = key;
+			store.showAllSessionTools = false;
 			updateScopeCards();
 			const periodsBox = $("session-periods");
 			const countsBox = $("session-counts");
@@ -84,24 +79,24 @@ const updateScopeCards = () => {
 	/** @param {HTMLElement} box @param {readonly (readonly [SessionScopeId, string])[]} metas */
 	const paint = (box, metas) => {
 		for (const [key] of metas) {
-			const btn = box.querySelector(`.period[data-scope="${key}"]`);
-			if (!(btn instanceof HTMLElement)) continue;
-			const scope = state?.sessions?.scopes?.[key];
-			btn.dataset.active = String(key === activeSessionScope);
-			const value = btn.querySelector(".p-value");
+			const btn = /** @type {HTMLElement | null} */ (box.querySelector(`.period[data-scope="${key}"]`));
+			if (!btn) continue;
+			const scope = store.panel?.sessions?.scopes?.[key];
+			btn.dataset.active = String(key === store.activeSessionScope);
+			const value = /** @type {HTMLElement | null} */ (btn.querySelector(".p-value"));
 			const valueOptions = full(scope?.sessions ?? 0);
-			if (value instanceof HTMLElement) {
+			if (value) {
 				value.textContent = valueOptions;
 				value.title = `${valueOptions} sessions`;
 			}
-			const costNode = btn.querySelector(".p-cost");
+			const costNode = /** @type {HTMLElement | null} */ (btn.querySelector(".p-cost"));
 			const totalCost = num(scope?.totals?.cost);
-			if (costNode instanceof HTMLElement) {
+			if (costNode) {
 				costNode.textContent = totalCost > 0 ? cost(totalCost) : "";
 				costNode.hidden = !(totalCost > 0);
 			}
-			const meta = btn.querySelector(".p-meta");
-			if (meta instanceof HTMLElement) {
+			const meta = /** @type {HTMLElement | null} */ (btn.querySelector(".p-meta"));
+			if (meta) {
 				const tokens = compact(scope?.totals?.total ?? 0);
 				meta.textContent = `${tokens} tokens · ${full(scope?.totals?.messages ?? 0)} turns`;
 			}
@@ -130,8 +125,8 @@ const renderSessionScope = () => {
 	records.textContent = "";
 	const errorRate = toolCalls > 0 ? (toolErrors / toolCalls) * 100 : 0;
 	const errorText = errorRate === 0 ? "0%" : errorRate < 0.1 ? `${errorRate.toFixed(2)}%` : `${errorRate.toFixed(1)}%`;
-	const promptTokens = num(totals?.input) + num(totals?.cacheRead) + num(totals?.cacheWrite);
-	const cacheRate = promptTokens > 0 ? (num(totals?.cacheRead) / promptTokens) * 100 : 0;
+	const promptTokens = promptTokenCount(totals);
+	const cacheRate = cacheHitRate(totals);
 	const prompts = num(scope?.userMessages);
 	const autonomy = prompts > 0 ? `${(num(totals?.messages) / prompts).toFixed(1)}×` : "—";
 	const peaks = scope?.records;
@@ -278,7 +273,7 @@ const renderSessionTools = () => {
 		$("session-tools-more").textContent = "";
 		return;
 	}
-	const visible = list.slice(0, showAllSessionTools ? list.length : 10);
+	const visible = list.slice(0, store.showAllSessionTools ? list.length : 10);
 	for (const item of visible) {
 		const row = el("tr");
 		row.dataset.tool = item.tool;
@@ -288,7 +283,7 @@ const renderSessionTools = () => {
 		fill.style.transform = `scaleX(${Math.max(0.02, num(item.calls) / maxCalls).toFixed(5)})`;
 		meter.append(fill);
 		nameCell.append(el("div", "model-name", item.tool), meter);
-		const share = totalCalls > 0 ? `${Math.round((num(item.calls) / totalCalls) * 100)}%` : "0%";
+		const share = `${sharePercent(item.calls, totalCalls)}%`;
 		const average = num(item.calls) > 0 ? fmtSpan(num(item.durationMs) / num(item.calls)) : "—";
 		const errorsCell = el("td", `n pct${num(item.errors) > 0 ? " err" : ""}`, full(item.errors));
 		row.append(
@@ -302,20 +297,20 @@ const renderSessionTools = () => {
 		body.append(row);
 	}
 	$("session-tools-toggle").hidden = list.length <= 10;
-	$("session-tools-toggle").textContent = showAllSessionTools ? "show top 10" : `show all ${list.length} tools`;
+	$("session-tools-toggle").textContent = store.showAllSessionTools ? "show top 10" : `show all ${list.length} tools`;
 	$("session-tools-more").textContent = "";
 };
 
 const renderSessionBreakdown = () => {
 	const scope = getSessionScope();
-	const isProjects = sessionBreakdownView === "projects";
+	const isProjects = store.sessionBreakdownView === "projects";
 	/** @type {(SessionProjectRow | SessionModelRow)[]} */
 	const list = isProjects ? (scope?.projects || []) : (scope?.models || []);
 	const scopeLabel = sessionScopeLabel();
 	const singular = isProjects ? "project" : "model";
-	$("session-breakdown-note").textContent = sessionBreakdownView;
+	$("session-breakdown-note").textContent = store.sessionBreakdownView;
 	$("session-breakdown-count").textContent = list.length
-		? `${full(list.length)} ${list.length === 1 ? singular : sessionBreakdownView} · ${scopeLabel}`
+		? `${full(list.length)} ${list.length === 1 ? singular : store.sessionBreakdownView} · ${scopeLabel}`
 		: scopeLabel;
 
 	/** @type {readonly (readonly [string, string])[]} */
@@ -346,7 +341,7 @@ const renderSessionBreakdown = () => {
 	if (!list.length) {
 		const row = el("tr");
 		row.dataset.empty = "1";
-		const cell = el("td", "more", `no ${sessionBreakdownView} in ${scopeLabel}`);
+		const cell = el("td", "more", `no ${store.sessionBreakdownView} in ${scopeLabel}`);
 		cell.colSpan = columns.length;
 		row.append(cell);
 		body.append(row);
@@ -363,7 +358,7 @@ const renderSessionBreakdown = () => {
 		meter.append(fill);
 		const name = "project" in item ? (item.label || item.project) : item.model;
 		nameCell.append(el("div", "model-name", name), meter);
-		const share = `${Math.round((num(item.total) / totalTokens) * 100)}%`;
+		const share = `${sharePercent(item.total, totalTokens)}%`;
 		const cells = [
 			nameCell,
 			el("td", "n pct", share),
@@ -406,8 +401,8 @@ const buildSessionDetail = (session, container) => {
 	addPair("unattended run", `${full(session.longestRun)} turns`);
 	addPair("peak context", num(session.peakContext) > 0 ? `${compact(session.peakContext)} tokens` : "—");
 	addPair("context events", full(session.compactions));
-	const promptTokens = num(session.totals.input) + num(session.totals.cacheRead) + num(session.totals.cacheWrite);
-	if (promptTokens > 0) addPair("cache hit", `${Math.round((num(session.totals.cacheRead) / promptTokens) * 100)}%`);
+	const promptTokens = promptTokenCount(session.totals);
+	if (promptTokens > 0) addPair("cache hit", `${Math.round(cacheHitRate(session.totals))}%`);
 	if (num(session.assistantMs) > 0) {
 		const rate = num(session.totals.total) / (num(session.assistantMs) / 60_000);
 		addPair("model rate", `${compact(rate)} tok/min`);
@@ -426,18 +421,7 @@ const buildSessionDetail = (session, container) => {
 	ledger.append(head);
 	const mix = el("div", "detail-mix");
 	const legend = el("div", "detail-mix-legend");
-	/** @type {readonly (readonly [string, "cacheRead" | "input" | "output" | "cacheWrite" | "reasoning", string])[]} */
-	const buckets = [
-		["cache read", "cacheRead", "var(--mix-cache)"],
-		["input", "input", "var(--mix-input)"],
-		["output", "output", "var(--mix-output)"],
-		["cache write", "cacheWrite", "var(--mix-write)"],
-		["reasoning", "reasoning", "var(--mix-reason)"],
-	];
-	const totalMix = buckets.reduce((sum, [, key]) => sum + num(session.totals[key]), 0);
-	for (const [label, key, color] of buckets) {
-		const value = num(session.totals[key]);
-		const pct = totalMix > 0 ? (value / totalMix) * 100 : 0;
+	for (const { label, color, value, pct } of mixBreakdown(session.totals)) {
 		const pctText = percent(pct);
 		const seg = el("span", "detail-mix-seg");
 		seg.style.width = `${pct.toFixed(2)}%`;
@@ -509,10 +493,10 @@ const buildSessionDetail = (session, container) => {
 };
 
 const renderSessionList = () => {
-	const list = state?.sessions?.recent || [];
+	const list = store.panel?.sessions?.recent || [];
 	const box = $("session-list");
 	box.replaceChildren();
-	const totalSessions = num(state?.sessions?.scopes?.allTime?.sessions);
+	const totalSessions = num(store.panel?.sessions?.scopes?.allTime?.sessions);
 	$("session-list-count").textContent = list.length
 		? `${full(list.length)} of ${full(totalSessions)} sessions`
 		: "no sessions yet";
@@ -543,7 +527,7 @@ const renderSessionList = () => {
 		const entry = el("div", "session-entry");
 		const row = el("button", "session-row");
 		row.type = "button";
-		row.setAttribute("aria-expanded", String(expandedSessionId === session.id));
+		row.setAttribute("aria-expanded", String(store.expandedSessionId === session.id));
 		row.append(
 			el("span", "sr-idx", String(index + 1).padStart(2, "0")),
 			el("span", "sr-date", `${localDateKey(new Date(session.endedAt))} ${clock(session.endedAt)}`),
@@ -559,8 +543,8 @@ const renderSessionList = () => {
 		detail.hidden = true;
 		const record = { id: session.id, row, detail, session, built: false };
 		row.addEventListener("click", () => {
-			const opening = expandedSessionId !== session.id;
-			expandedSessionId = opening ? session.id : "";
+			const opening = store.expandedSessionId !== session.id;
+			store.expandedSessionId = opening ? session.id : "";
 			for (const other of entries) {
 				const active = opening && other === record;
 				other.row.setAttribute("aria-expanded", String(active));
@@ -574,7 +558,7 @@ const renderSessionList = () => {
 		entry.append(row, detail);
 		box.append(entry);
 		entries.push(record);
-		if (expandedSessionId === session.id) {
+		if (store.expandedSessionId === session.id) {
 			foundExpanded = true;
 			row.setAttribute("aria-expanded", "true");
 			detail.hidden = false;
@@ -582,11 +566,11 @@ const renderSessionList = () => {
 			record.built = true;
 		}
 	}
-	if (!foundExpanded && expandedSessionId) expandedSessionId = "";
+	if (!foundExpanded && store.expandedSessionId) store.expandedSessionId = "";
 };
 
-export const renderSessions = () => {
-	const review = state?.sessions;
+const renderSessions = () => {
+	const review = store.panel?.sessions;
 	if (!review) return;
 	ensureScopeCards($("session-periods"), SESSION_TIME_META);
 	ensureScopeCards($("session-counts"), SESSION_COUNT_META);
@@ -597,5 +581,8 @@ export const renderSessions = () => {
 	renderSessionList();
 	const total = num(review.scopes?.allTime?.sessions);
 	$("session-cf").textContent = `${full(total)} sessions scanned`;
-	$("session-cf-meta").textContent = `updated ${clock(state?.stats?.updatedAt || Date.now())}`;
+	$("session-cf-meta").textContent = `updated ${clock(store.panel?.stats?.updatedAt || Date.now())}`;
 };
+
+	return { renderSessions, renderSessionTools, renderSessionBreakdown };
+}

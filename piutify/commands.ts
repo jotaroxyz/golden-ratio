@@ -1,6 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { contributeSettings } from "../settings.ts";
-import type { PiutifyActions } from "./actions.ts";
 import { parseConversationWidth, type PiutifyConfig, type PiutifyConfigStore } from "./config.ts";
 import type { SessionService } from "./session-service.ts";
 import type { SidebarService } from "./sidebar-service.ts";
@@ -10,17 +9,16 @@ export interface PiutifyCommandDeps {
   pi: ExtensionAPI;
   config: PiutifyConfigStore;
   sidebar: SidebarService;
-  actions: PiutifyActions;
   session: SessionService;
   terminal: TerminalService;
 }
 
 export function registerPiutifySettings(deps: PiutifyCommandDeps): void {
-  const { pi, config: configStore, sidebar, actions, session, terminal } = deps;
+  const { pi, config: configStore, sidebar, session, terminal } = deps;
 
   const setSidebar = async (enabled: boolean): Promise<void> => {
     await configStore.setSidebar(enabled);
-    if (session.context()) sidebar.sync();
+    if (session.context()) session.syncSidebar();
     if (enabled && sidebar.tooNarrow()) session.context()?.ui.notify("piutify: sidebar needs at least 100 columns", "warning");
   };
 
@@ -65,8 +63,8 @@ export function registerPiutifySettings(deps: PiutifyCommandDeps): void {
       {
         id: "piutify.projects",
         label: "projects",
-        open: (ctx) => actions.showProjects(ctx),
-        run: (_args, ctx) => actions.showProjects(ctx),
+        open: (ctx) => session.showProjects(ctx),
+        run: (_args, ctx) => session.showProjects(ctx),
       },
       {
         id: "piutify.prompt",

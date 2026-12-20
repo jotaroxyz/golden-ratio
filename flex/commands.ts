@@ -2,14 +2,11 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { clockTime, compactTokens, formatCost } from "../format.ts";
 import { contributeSettings } from "../settings.ts";
-import type { SessionFacts } from "../session-facts.ts";
-import type { FlexActivity } from "./activity-service.ts";
-import { isValidClientId, sanitizeConfig, withGeneratedWidgetKey } from "./config.ts";
+import type { FlexCoordinator } from "./activity-service.ts";
+import { isValidClientId } from "./config.ts";
 import type { PanelController } from "./panel-controller.ts";
-import { selectProcess, type PresenceState } from "./processes.ts";
-import type { PresenceService } from "./presence-service.ts";
+import type { PresenceState } from "./processes.ts";
 import { showUsage } from "./view.ts";
-import type { WidgetService } from "./widget-service.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 
 const SUBCOMMANDS = ["open", "panel", "web", "usage", "stats", "on", "off", "status", "reconnect", "refresh", "widget", "help"] as const;
@@ -21,25 +18,21 @@ const WIDGET_ACTION: Record<string, "on" | "off" | "key"> = {
 };
 
 export interface FlexCommandDeps {
-  facts: SessionFacts;
-  activity: FlexActivity;
-  presence: PresenceService;
-  widget: WidgetService;
+  coordinator: FlexCoordinator;
   panel: PanelController;
 }
 
 export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): void {
-  const { facts, activity, presence, widget, panel } = deps;
+  const { coordinator, panel } = deps;
 
   const describeStatus = (stats: UsageStats): string => {
-    const config = activity.config();
-    const processes = presence.activeProcesses();
-    const chosen = selectProcess(processes, config.source);
+    const config = coordinator.config();
+    const { processes, chosen } = coordinator.selection();
     const local = chosen?.pid === process.pid;
-    const state: PresenceState = local ? presence.publicState() : chosen?.presence ?? "off";
+    const state: PresenceState = local ? coordinator.presencePublicState() : chosen?.presence ?? "off";
     const client = config.presence.clientId ? `app ${config.presence.clientId}` : "no app id";
     const windows = `${processes.length} pi ${processes.length === 1 ? "process" : "processes"}`;
-    return `presence ${state} (${client}, every ${config.presence.updateIntervalSec}s) · source ${config.source} (${windows}) · usage ${compactTokens(stats.allTime.total)} tokens / ${formatCost(stats.allTime.cost)} · ${stats.sessions} sessions · scanned ${clockTime(new Date(stats.updatedAt))} · ${widget.statusText()}`;
+    return `presence ${state} (${client}, every ${config.presence.updateIntervalSec}s) · source ${config.source} (${windows}) · usage ${compactTokens(stats.allTime.total)} tokens / ${formatCost(stats.allTime.cost)} · ${stats.sessions} sessions · scanned ${clockTime(new Date(stats.updatedAt))} · ${coordinator.widgetStatusText()}`;
   };
 
   const command = {
@@ -62,8 +55,7 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): v
       return items.length ? items.map((value) => ({ value, label: value })) : null;
     },
     handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-      facts.setContext(ctx);
-      activity.reloadConfig();
+      coordinator.adoptContext(ctx);
       const parts = args.trim().split(/\s+/).filter(Boolean);
       const sub = parts[0] || "open";
       const arg = parts[1]?.toLowerCase();
@@ -75,52 +67,50 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): v
             await panel.open(ctx);
             return;
           }
-          await showUsage(ctx, await activity.store.get(), activity.config(), presence.publicState());
+          await showUsage(ctx, await coordinator.usageStats(), coordinator.config(), coordinator.presencePublicState());
           return;
         case "usage":
         case "stats":
-          await showUsage(ctx, await activity.store.get(), activity.config(), presence.publicState());
+          await showUsage(ctx, await coordinator.usageStats(), coordinator.config(), coordinator.presencePublicState());
           return;
         case "on":
         case "off": {
           const enabled = sub.toLowerCase() === "on";
-          const current = activity.config();
-          await activity.applyConfig(sanitizeConfig({ ...current, presence: { ...current.presence, enabled } }, current));
-          if (enabled && !isValidClientId(activity.config().presence.clientId)) {
+          await coordinator.setPresenceEnabled(enabled);
+          if (enabled && !isValidClientId(coordinator.config().presence.clientId)) {
             ctx.ui.notify("flex: set a Discord application id first", "warning");
             if (isInteractive(ctx)) await panel.open(ctx);
             return;
           }
-          const state = presence.clientState() ?? (enabled ? "starting" : "off");
+          const state = coordinator.presenceClientState() ?? (enabled ? "starting" : "off");
           ctx.ui.notify(`flex: presence ${state}`, "info");
           return;
         }
         case "reconnect":
-          presence.stopPresence();
-          await presence.syncPresence(true);
-          ctx.ui.notify(`flex: presence ${presence.publicState()}`, "info");
+          await coordinator.reconnectPresence();
+          ctx.ui.notify(`flex: presence ${coordinator.presencePublicState()}`, "info");
           return;
         case "refresh":
-          activity.store.invalidate();
-          await presence.syncPresence(true);
-          ctx.ui.notify(`flex: rescanning sessions · ${describeStatus(await activity.store.get())}`, "info");
+          coordinator.invalidateUsage();
+          await coordinator.syncPresence(true);
+          ctx.ui.notify(`flex: rescanning sessions · ${describeStatus(await coordinator.usageStats())}`, "info");
           return;
         case "status":
-          ctx.ui.notify(describeStatus(await activity.store.get()), "info");
+          ctx.ui.notify(describeStatus(await coordinator.usageStats()), "info");
           return;
         case "widget": {
           const action = arg ? WIDGET_ACTION[arg] : undefined;
           if (action === "on") {
-            await widget.setEnabled(true);
-            ctx.ui.notify(`flex: ${widget.statusText()} · tunnel port ${activity.config().widget.port} and paste the https URL into the widget site`, "info");
+            await coordinator.setWidgetEnabled(true);
+            ctx.ui.notify(`flex: ${coordinator.widgetStatusText()} · tunnel port ${coordinator.config().widget.port} and paste the https URL into the widget site`, "info");
           } else if (action === "off") {
-            await widget.setEnabled(false);
+            await coordinator.setWidgetEnabled(false);
             ctx.ui.notify("flex: widget off", "info");
           } else if (action === "key") {
-            await activity.applyConfig(withGeneratedWidgetKey(activity.config()));
-            ctx.ui.notify(`flex: widget key rotated · ${widget.statusText()}`, "info");
+            await coordinator.rotateWidgetKey();
+            ctx.ui.notify(`flex: widget key rotated · ${coordinator.widgetStatusText()}`, "info");
           } else {
-            ctx.ui.notify(`flex: ${widget.statusText()} · tunnel port ${activity.config().widget.port} (cloudflared/ngrok) and use the same path with ?key=`, "info");
+            ctx.ui.notify(`flex: ${coordinator.widgetStatusText()} · tunnel port ${coordinator.config().widget.port} (cloudflared/ngrok) and use the same path with ?key=`, "info");
           }
           return;
         }

@@ -43,8 +43,14 @@ export class ProjectRecordStore {
   }
 
   async owned(id: string): Promise<SessionRecord | undefined> {
-    const value = await readJsonFile(this.path(id), isSessionRecord);
     const local = this.sessions.get(id);
+    let value: SessionRecord | undefined;
+    try {
+      value = await readJsonFile(this.path(id), isSessionRecord);
+    } catch {
+      // An unreadable record cannot beat the state this process still holds in memory.
+      return local;
+    }
     if (!value) return local;
     return local && value.owner === this.owner && local.updatedAt > value.updatedAt ? local : value;
   }

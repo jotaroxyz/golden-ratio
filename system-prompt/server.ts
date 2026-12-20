@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import { assembleHtmlPage, htmlHeaders, json, listenLoopback, readBody, withLoopbackAuth } from "../web.ts";
+import { buildPage, htmlHeaders, json, listenLoopback, readBody, withLoopbackAuth } from "../web.ts";
 import { ConfigError } from "./config.ts";
 import type { EditorState, PromptConfig, PromptDocument } from "./model.ts";
 
@@ -16,10 +16,18 @@ export async function startEditor(deps: {
   history(id: string): Promise<{ config: PromptConfig }>;
 }): Promise<Editor> {
   const asset = (name: string) => fileURLToPath(new URL(name, import.meta.url));
-  const page = assembleHtmlPage({
+  const page = buildPage({
     html: asset("./page.html"),
-    styles: [asset("./styles.css")],
-    scripts: [{ path: asset("./engine.js") }, { path: asset("./client.js"), dependsOn: ["engine.js"] }],
+    assets: [
+      { url: "/assets/system-prompt/styles.css", file: asset("./styles.css") },
+      { url: "/assets/system-prompt/bootstrap.js", body: 'import("/assets/system-prompt/client.js");\n', type: "text/javascript; charset=utf-8" },
+      { url: "/assets/system-prompt/client.js", file: asset("./client.js") },
+      { url: "/assets/system-prompt/engine.js", file: asset("./engine.js") },
+    ],
+    replace: {
+      __PAGE_STYLE__: "/assets/system-prompt/styles.css",
+      __PAGE_SCRIPT__: "/assets/system-prompt/bootstrap.js",
+    },
   });
   const token = randomUUID();
   let closed = false;
@@ -27,7 +35,7 @@ export async function startEditor(deps: {
   const routes: Record<string, Route> = {
     "GET /": (_req, res) => {
       res.writeHead(200, htmlHeaders());
-      res.end(page());
+      res.end(page.html);
     },
     "GET /api/state": async (_req, res) => {
       json(res, 200, await deps.state());
@@ -48,7 +56,7 @@ export async function startEditor(deps: {
       if (!(error instanceof ConfigError)) throw error;
       json(res, error.status, { error: error.message });
     }
-  }, { publicPaths: ["/"] }));
+  }, { publicPaths: ["/"], assets: page.assets }));
   const port = await listenLoopback(server);
   return {
     url: `http://127.0.0.1:${port}/#token=${encodeURIComponent(token)}`,

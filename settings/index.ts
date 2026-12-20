@@ -55,4 +55,4 @@ export default function settings(pi: ExtensionAPI): void {
   pi.registerCommand("gr", { description: "golden-ratio settings", handler, getArgumentCompletions });
 }
 
-export const subsystem: Subsystem = { id: "settings", dependencies: [], init: settings };
+export const subsystem: Subsystem = { id: "settings", dependencies: [], init: (runtime) => settings(runtime.pi) };

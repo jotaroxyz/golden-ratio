@@ -1,0 +1,219 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from "@earendil-works/pi-ai";
+import {
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+  type ExtensionContext,
+  type ProviderConfig,
+} from "@earendil-works/pi-coding-agent";
+import { parsePersona } from "../agents/personas.ts";
+import { blockedToolReason, personaPromptSection, personaToolSelection, PERSONA_SECTION, SUBAGENT_NOTE, SUBAGENTS_SECTION } from "../agents/policy.ts";
+import { Subagents } from "../agents/subagents.ts";
+import { assemblePromptInputs, usePromptPipeline, type PromptInputs } from "../prompt.ts";
+import { WAKE } from "../session.ts";
+
+type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
+type BeforeStartHook = (event: { systemPromptOptions: PromptInputs }, context: ExtensionContext) => unknown;
+
+interface PromptHost {
+  pi: ExtensionAPI;
+  events: EventEmitter;
+  commands: Map<string, Command>;
+  pushed: string[][];
+  entries: { customType: string; data: unknown }[];
+  notifications: string[];
+  active: () => string[];
+  context: ExtensionContext & ExtensionCommandContext;
+}
+
+function promptHost(root: string, activeTools: string[] = ["read", "write"]): PromptHost {
+  const events = new EventEmitter();
+  const commands = new Map<string, Command>();
+  const pushed: string[][] = [];
+  const entries: { customType: string; data: unknown }[] = [];
+  const notifications: string[] = [];
+  let active = [...activeTools];
+  const pi = {
+    events,
+    on: events.on.bind(events),
+    registerCommand: (name: string, command: Command) => { commands.set(name, command); },
+    registerTool: () => {},
+    appendEntry: (customType: string, data: unknown) => { entries.push({ customType, data }); },
+    getSettings: () => ({}),
+    getActiveTools: () => [...active],
+    setActiveTools: (tools: string[]) => {
+      active = [...tools];
+      pushed.push([...tools]);
+    },
+  } as unknown as ExtensionAPI;
+  const context = {
+    cwd: root,
+    mode: "rpc",
+    hasUI: true,
+    ui: {
+      notify: (message: string) => { notifications.push(message); },
+      setStatus: () => {},
+      select: async () => undefined,
+      input: async () => undefined,
+    },
+    sessionManager: { getBranch: () => [] },
+  } as unknown as ExtensionContext & ExtensionCommandContext;
+  return { pi, events, commands, pushed, entries, notifications, active: () => [...active], context };
+}
+
+async function beforeAgentStart(events: EventEmitter, options: PromptInputs, context: ExtensionContext): Promise<void> {
+  for (const listener of events.listeners("before_agent_start")) {
+    const result = (listener as BeforeStartHook)({ systemPromptOptions: options }, context);
+    if (result instanceof Promise) await result;
+  }
+}
+
+test("child and main persona composition share pipeline selection, section text, and subagent policy", async () => {
+  const child = parsePersona("worker", "---\ndescription: WORKER_DESC\nmode: all\ntools: read bash(echo) delegate\n---\nCHILD_PERSONA");
+  const main = parsePersona("lead", "---\ndescription: LEAD_DESC\n---\nMAIN_PERSONA");
+  assert.equal(personaToolSelection(main, false), undefined);
+  const childTools = personaToolSelection(child, true);
+  assert.deepEqual(childTools, ["read", "bash"]);
+  assert.deepEqual(personaToolSelection(child, false), ["read", "bash", "delegate"]);
+
+  const childHost = promptHost("/unused", ["read", "write", "delegate"]);
+  usePromptPipeline(childHost.pi).setPersona(() => ({ persona: child, subagent: true }));
+  const childOptions = { cwd: "/unused", sections: {}, selectedTools: ["read", "write", "delegate"] } as unknown as PromptInputs;
+  await beforeAgentStart(childHost.events, childOptions, childHost.context);
+  assert.equal(childOptions.sections[PERSONA_SECTION], personaPromptSection(child, SUBAGENT_NOTE));
+  assert.equal(childOptions.sections[SUBAGENTS_SECTION], undefined);
+  assert.deepEqual(childOptions.selectedTools, childTools);
+  assert.deepEqual(childHost.active(), childTools);
+
+  const directHost = promptHost("/unused", ["read", "write", "delegate"]);
+  const directOptions = { cwd: "/unused", sections: {}, selectedTools: ["read", "write", "delegate"] } as unknown as PromptInputs;
+  const direct = assemblePromptInputs(directHost.pi, directOptions, { persona: { persona: child, subagent: true } });
+  assert.deepEqual(direct.options.sections, childOptions.sections);
+  assert.deepEqual(direct.selectedTools, childOptions.selectedTools);
+  assert.deepEqual(direct.activeTools, childHost.active());
+
+  const mainHost = promptHost("/unused", ["read", "write", "delegate"]);
+  usePromptPipeline(mainHost.pi).setPersona(() => ({ persona: main, available: [child] }));
+  const mainOptions = { cwd: "/unused", sections: {}, selectedTools: ["read", "write", "delegate"] } as unknown as PromptInputs;
+  await beforeAgentStart(mainHost.events, mainOptions, mainHost.context);
+  assert.equal(mainOptions.sections[PERSONA_SECTION], personaPromptSection(main));
+  assert.equal(mainOptions.sections[SUBAGENTS_SECTION], "worker: WORKER_DESC");
+  assert.deepEqual(mainOptions.selectedTools, ["read", "write", "delegate"]);
+  assert.deepEqual(mainHost.active(), ["read", "write", "delegate"]);
+
+  assert.equal(blockedToolReason(child, "delegate", {}, true), "subagents cannot delegate");
+  assert.equal(blockedToolReason(child, "subagent", {}, true), "subagents cannot delegate");
+  assert.equal(blockedToolReason(child, "delegate", {}, false), undefined);
+  assert.equal(blockedToolReason(child, "bash", { command: "echo ok" }, true), undefined);
+  assert.match(blockedToolReason(child, "bash", { command: "ls" }, true) ?? "", /bash command is not allowed/);
+  assert.match(blockedToolReason(child, "write", {}, true) ?? "", /not allowed by this persona/);
+});
+
+test("real child sessions keep shared persona/tool selection and filter WAKE custom messages", { timeout: 30000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "golden-ratio-seams-child-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  let agents: Subagents | undefined;
+  try {
+    const requests: { prompt: string; tools: string[]; wake: boolean; roles: string[] }[] = [];
+    const fixtureUsage = () => ({
+      input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    });
+    const provider: ProviderConfig = {
+      api: "openai-completions", apiKey: "fixture", baseUrl: "http://unused.invalid",
+      models: [{
+        id: "mock", name: "mock", reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 2048,
+      }],
+      streamSimple(model, context) {
+        const messages = context.messages as unknown as readonly { role: string; customType?: string }[];
+        requests.push({
+          prompt: getCurrentSystemPrompt(context.messages),
+          tools: getCurrentTools(context.messages).map((tool) => tool.name),
+          wake: messages.some((message) => message.role === "custom" && message.customType === WAKE),
+          roles: messages.map((message) => message.role),
+        });
+        const stream = createAssistantMessageEventStream();
+        const message: AssistantMessage = {
+          role: "assistant", content: [{ type: "text", text: "ok" }],
+          api: model.api, provider: model.provider, model: model.id,
+          stopReason: "stop", usage: fixtureUsage(), timestamp: Date.now(),
+        };
+        queueMicrotask(() => {
+          stream.push({ type: "done", reason: "stop", message });
+          stream.end(message);
+        });
+        return stream;
+      },
+    };
+    const runtime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, refreshOnCreate: false });
+    runtime.registerProvider("fixture", provider);
+    const model = runtime.getModel("fixture", "mock");
+    assert.ok(model);
+    const settingsManager = SettingsManager.inMemory({
+      packages: [], cacheWarming: "off", retry: { enabled: false }, compaction: { enabled: false },
+    });
+    const parentManager = SessionManager.create(root, root);
+    const context = {
+      cwd: root,
+      sessionManager: parentManager,
+      model,
+      thinkingLevel: "off",
+      modelRegistry: {
+        getRegisteredProviderIds: () => ["fixture"],
+        getRegisteredNativeProvider: () => undefined,
+        getRegisteredProviderConfig: () => provider,
+      },
+      isProjectTrusted: () => false,
+      abort: () => {},
+    } as unknown as ExtensionContext;
+    const pi = {
+      getSettings: () => settingsManager.getSettings(),
+      appendEntry: (customType: string, data: unknown) => { parentManager.appendCustomEntry(customType, data); },
+    } as unknown as ExtensionAPI;
+    agents = new Subagents(pi, () => context);
+    const childPersona = parsePersona("worker", "---\nmode: all\ntools: read bash(echo) delegate\n---\nCHILD_PERSONA");
+    const expectedTools = personaToolSelection(childPersona, true);
+    assert.ok(expectedTools);
+    const expectedSection = personaPromptSection(childPersona, SUBAGENT_NOTE);
+
+    const result = await agents.delegate({ id: "a", persona: "worker", task: "ping" }, [childPersona]);
+    assert.equal(result.status, "done");
+    assert.equal(result.persona, "worker");
+    assert.equal(requests.length, 1);
+    const firstRequest = requests[0]!;
+    assert.ok(firstRequest.prompt.includes(expectedSection), "child prompt must embed the shared persona composition");
+    assert.deepEqual([...firstRequest.tools].sort(), [...expectedTools].sort());
+    assert.ok(!firstRequest.tools.includes("delegate"));
+
+    const woke = await agents.delegate({ id: "a" }, [childPersona]);
+    assert.equal(woke.status, "done");
+    assert.equal(requests.length, 2);
+    const wakeRequest = requests[1]!;
+    assert.equal(wakeRequest.wake, false, "WAKE custom messages stay out of the provider context");
+    assert.ok(wakeRequest.roles.every((role) => role !== "custom"));
+    assert.deepEqual([...wakeRequest.tools].sort(), [...expectedTools].sort());
+
+    const child = agents.list().find((item) => item.id === "a");
+    assert.ok(child);
+    const session = child.session;
+    assert.ok(session);
+    const sessionTools = session.getAllTools().map((tool) => tool.name);
+    assert.ok(!sessionTools.includes("delegate"));
+    assert.ok(!sessionTools.includes("subagent"));
+  } finally {
+    await agents?.close();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});

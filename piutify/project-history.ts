@@ -1,7 +1,7 @@
 import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { projectKey } from "../paths.ts";
-import { readJsonFile, writeJsonFile } from "../storage.ts";
+import { readCachedJsonFile, writeJsonFile } from "../storage.ts";
 import { isRecord } from "../util.ts";
 import { directoryPath, hash, isProjectMetadata, text, type ProjectMetadata } from "./project-model.ts";
 
@@ -45,7 +45,7 @@ export async function bootstrapHistory(options: HistoryBootstrapOptions): Promis
   const { root, historyRoot, childrenRoot } = options;
   for (const entry of await entries(join(root, "projects"))) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-    const value = await readJsonFile(join(root, "projects", entry.name), isProjectMetadata);
+    const value = await readCachedJsonFile(join(root, "projects", entry.name), isProjectMetadata);
     if (value) options.remember({ cwd: value.cwd, file: value.file, updatedAt: value.updatedAt });
   }
   const directories = new Map<string, string>();

@@ -1,55 +1,68 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Container, Text, type Component } from "@earendil-works/pi-tui";
 import { contributeToolLabels, type ToolLabel, type ToolLabelProvider } from "../tool-labels.ts";
+import { createRegistry } from "../registry.ts";
 import { summarizeShellEdit } from "./shell-edits.ts";
 import { singleLine } from "../tui/text.ts";
 
-class ShellCall extends Container {
-  native?: Component;
+export const SHELL_RECEIPTS = "golden-ratio:shell-receipts";
+
+/** Structured shell-edit receipt inferred by QOL; presentation layers own styling and expansion. */
+export interface ShellEditReceipt {
+  readonly kind: "edit";
+  readonly tool: string;
+  readonly path?: string;
+  readonly added?: number;
+  readonly removed?: number;
+}
+
+export type ShellReceiptProvider = (name: string, args: unknown) => ShellEditReceipt | undefined;
+
+const shellReceipts = createRegistry<ShellReceiptProvider>(SHELL_RECEIPTS);
+
+export function contributeShellReceipts(pi: ExtensionAPI, provider: ShellReceiptProvider): void {
+  shellReceipts.contribute(pi, [provider]);
+}
+
+export function collectShellReceipts(pi: ExtensionAPI): ShellReceiptProvider {
+  const providers = shellReceipts.collect(pi);
+  return (name, args) => {
+    for (const provider of providers) {
+      const receipt = provider(name, args);
+      if (receipt) return receipt;
+    }
+    return undefined;
+  };
 }
 
 const isShell = (name: string) => name === "bash" || name === "powershell";
 
+function labelFor(receipt: ShellEditReceipt): ToolLabel {
+  const counts = [
+    receipt.added === undefined ? "" : `+${receipt.added}`,
+    receipt.removed === undefined ? "" : `-${receipt.removed}`,
+  ].filter(Boolean).join(" ");
+  const path = singleLine(receipt.path ?? "");
+  return { name: "edit", detail: [path, counts ? `≈ ${counts}` : "", `· via ${receipt.tool}`].filter(Boolean).join(" ") };
+}
+
 export function registerShellEditCounts(pi: ExtensionAPI, enabled: () => boolean): void {
-  const cache = new WeakMap<object, { command: string; label: ToolLabel | undefined }>();
-  const labelFor: ToolLabelProvider = (name, args) => {
+  const cache = new WeakMap<object, { command: string; receipt: ShellEditReceipt | undefined; label: ToolLabel | undefined }>();
+  const resolve = (name: string, args: unknown) => {
     if (!enabled() || !isShell(name) || !args || typeof args !== "object") return undefined;
     const command: unknown = Reflect.get(args, "command");
     if (typeof command !== "string") return undefined;
     const previous = cache.get(args);
-    if (previous?.command === command) return previous.label;
+    if (previous?.command === command) return previous;
     const summary = summarizeShellEdit(command);
-    let label: ToolLabel | undefined;
-    if (summary) {
-      const counts = [
-        summary.added === undefined ? "" : `+${summary.added}`,
-        summary.removed === undefined ? "" : `-${summary.removed}`,
-      ].filter(Boolean).join(" ");
-      const path = singleLine(summary.path ?? "");
-      label = { name: "edit", detail: [path, counts ? `≈ ${counts}` : "", `· via ${name}`].filter(Boolean).join(" ") };
-    }
-    cache.set(args, { command, label });
-    return label;
+    const receipt: ShellEditReceipt | undefined = summary
+      ? { kind: "edit", tool: name, path: summary.path, added: summary.added, removed: summary.removed }
+      : undefined;
+    const entry = { command, receipt, label: receipt ? labelFor(receipt) : undefined };
+    cache.set(args, entry);
+    return entry;
   };
-  contributeToolLabels(pi, labelFor);
-
-  pi.registerToolRenderer((name, next) => {
-    const downstream = next();
-    if (!isShell(name)) return downstream;
-    return {
-      ...downstream,
-      renderCall(args: unknown, theme, context) {
-        const component = context.lastComponent instanceof ShellCall ? context.lastComponent : new ShellCall();
-        component.native = downstream?.renderCall?.(args, theme, { ...context, lastComponent: component.native });
-        const label = context.argsComplete && !context.expanded ? labelFor(name, args) : undefined;
-        component.clear();
-        if (label) {
-          const glyph = context.isError ? theme.fg("error", "×")
-            : context.isPartial ? theme.fg("dim", "·") : theme.fg("success", "✓");
-          component.addChild(new Text(`${glyph} ${theme.fg("toolTitle", theme.bold(label.name))} ${theme.fg("dim", label.detail)}`, 0, 0));
-        } else component.addChild(component.native ?? new Text(theme.fg("toolTitle", theme.bold(name)), 0, 0));
-        return component;
-      },
-    };
-  });
+  const receiptFor: ShellReceiptProvider = (name, args) => resolve(name, args)?.receipt;
+  contributeShellReceipts(pi, receiptFor);
+  const labels: ToolLabelProvider = (name, args) => resolve(name, args)?.label;
+  contributeToolLabels(pi, labels);
 }

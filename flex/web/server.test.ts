@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Script } from "node:vm";
 import { startPanel, type PanelDeps } from "./server.ts";
 
 const request = (input: string, init?: RequestInit) => fetch(input, { ...init, signal: AbortSignal.timeout(2000) });
@@ -57,14 +56,25 @@ test("panel serves registered routes behind bearer or cookie auth", async () => 
 			const html = await response.text();
 			assert.doesNotMatch(html, /__PAGE_(?:STYLE|SCRIPT)__|__INLINE_(?:CSS|JS)__/);
 			assert.doesNotMatch(html, /<style[\s>]/);
-			const scriptTag = /<script\s+src="([^"]+)"\s+defer><\/script>/.exec(html);
-			assert.ok(scriptTag, "page must load scripts as external assets");
-			const scriptPath = scriptTag[1] ?? "";
-			assert.ok(scriptPath.startsWith("/assets/"));
-			const scriptResponse = await request(route(scriptPath));
-			assert.equal(scriptResponse.status, 200);
-			assert.match(scriptResponse.headers.get("content-type") ?? "", /javascript/);
-			new Script(await scriptResponse.text(), { filename: "flex-dashboard.js" });
+			const scriptTag = /<script\s+type="module"\s+src="([^"]+)"\s*><\/script>/.exec(html);
+			assert.ok(scriptTag, "page must load its entry as an ES module asset");
+			const entryPath = scriptTag[1] ?? "";
+			assert.ok(entryPath.startsWith("/assets/"));
+			const pending = [entryPath];
+			const seen = new Set<string>();
+			while (pending.length) {
+				const assetPath = pending.pop() ?? "";
+				if (seen.has(assetPath)) continue;
+				seen.add(assetPath);
+				const assetResponse = await request(route(assetPath));
+				assert.equal(assetResponse.status, 200, assetPath);
+				assert.match(assetResponse.headers.get("content-type") ?? "", /javascript/, assetPath);
+				const source = await assetResponse.text();
+				for (const match of source.matchAll(/(?:^|\n)\s*(?:import|export)\b[^\n]*?\bfrom\s+["'](\.\/[^"']+)["']/g)) {
+					pending.push(new URL(match[1] ?? "", `http://127.0.0.1${assetPath}`).pathname);
+				}
+			}
+			assert.ok(seen.size > 1, "entry module graph must resolve more than the entry itself");
 			const styleTag = /<link\s+rel="stylesheet"\s+href="([^"]+)">/.exec(html);
 			assert.ok(styleTag, "page must load styles as external assets");
 			const stylePath = styleTag[1] ?? "";

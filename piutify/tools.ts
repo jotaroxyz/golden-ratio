@@ -8,13 +8,16 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
+  Container,
   type Component,
+  Text,
   type TuiMouseEvent,
   truncateToWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { patchToolUpdateDisplay, setToolShowImages, toolDisplayState } from "../host.ts";
-import { collectToolLabels, type ToolLabelProvider } from "../tool-labels.ts";
+import { collectShellReceipts, type ShellEditReceipt, type ShellReceiptProvider } from "../qol/shell-receipts.ts";
+import { collectToolLabels, type ToolLabel, type ToolLabelProvider } from "../tool-labels.ts";
 import { sanitizeTerminal, singleLine } from "../tui/text.ts";
 
 type RenderContext = Parameters<NonNullable<ToolDefinition["renderCall"]>>[2];
@@ -22,6 +25,36 @@ type Result = AgentToolResult<unknown>;
 
 const builtinNames = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
 const isShell = (name: string) => name === "bash" || name === "powershell";
+
+class NativeShellCall extends Container {
+  native?: Component;
+}
+
+function statusGlyph(theme: Theme, context: RenderContext): string {
+  return context.isError ? theme.fg("error", "×")
+    : context.isPartial ? theme.fg("dim", "·") : theme.fg("success", "✓");
+}
+
+function receiptHeader(receipt: ShellEditReceipt, theme: Theme, context: RenderContext): string {
+  const parts: string[] = [];
+  const path = singleLine(receipt.path ?? "");
+  if (path) parts.push(theme.fg("dim", path));
+  if (receipt.added !== undefined || receipt.removed !== undefined) {
+    const counts = [
+      receipt.added === undefined ? "" : theme.fg("success", `+${receipt.added}`),
+      receipt.removed === undefined ? "" : theme.fg("error", `-${receipt.removed}`),
+    ].filter(Boolean).join(" ");
+    parts.push(`${theme.fg("dim", "≈")} ${counts}`);
+  }
+  parts.push(theme.fg("dim", `· via ${singleLine(receipt.tool)}`));
+  return `${statusGlyph(theme, context)} ${theme.fg("accent", theme.bold(receipt.kind))} ${parts.join(" ")}`;
+}
+
+function labelHeader(label: ToolLabel, theme: Theme, context: RenderContext): string {
+  const toolName = singleLine(label.name) || "Tool";
+  const detail = singleLine(label.detail);
+  return `${statusGlyph(theme, context)} ${theme.fg("accent", theme.bold(toolName))}${detail ? ` ${colorCounts(detail, theme)}` : ""}`;
+}
 
 function field(value: unknown, key: string): unknown {
   return value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
@@ -159,19 +192,40 @@ export function installCollapsedToolImages(enabled: () => boolean): () => void {
 
 export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): void {
   let labelFor: ToolLabelProvider = () => undefined;
+  let receiptFor: ShellReceiptProvider = () => undefined;
   const editCounts = new WeakMap<RenderContext["state"], string>();
-  pi.on("session_start", () => { labelFor = collectToolLabels(pi); });
+  pi.on("session_start", () => {
+    labelFor = collectToolLabels(pi);
+    receiptFor = collectShellReceipts(pi);
+  });
   pi.registerToolRenderer((name, next) => {
     const downstream = next();
-    if (!enabled()) return downstream;
+    if (!enabled()) {
+      if (!isShell(name)) return downstream;
+      return {
+        ...downstream,
+        renderCall(args: unknown, theme, context: RenderContext) {
+          const component = context.lastComponent instanceof NativeShellCall ? context.lastComponent : new NativeShellCall();
+          component.native = downstream?.renderCall?.(args, theme, { ...context, lastComponent: component.native });
+          const receipt = context.argsComplete && !context.expanded ? receiptFor(name, args) : undefined;
+          const label = !receipt && context.argsComplete && !context.expanded ? labelFor(name, args) : undefined;
+          component.clear();
+          if (receipt) component.addChild(new Text(receiptHeader(receipt, theme, context), 0, 0));
+          else if (label) component.addChild(new Text(labelHeader(label, theme, context), 0, 0));
+          else component.addChild(component.native ?? new Text(theme.fg("toolTitle", theme.bold(name)), 0, 0));
+          return component;
+        },
+      };
+    }
     const builtin = builtinNames.has(name);
     return {
       renderShell: "self",
       renderCall(args: unknown, theme, context: RenderContext) {
-        const label = context.argsComplete ? labelFor(name, args) : undefined;
+        const receipt = context.argsComplete ? receiptFor(name, args) : undefined;
+        const label = !receipt && context.argsComplete ? labelFor(name, args) : undefined;
         const header = () => {
-          const glyph = context.isError ? theme.fg("error", "×")
-            : context.isPartial ? theme.fg("dim", "·") : theme.fg("success", "✓");
+          if (receipt) return receiptHeader(receipt, theme, context);
+          const glyph = statusGlyph(theme, context);
           const toolName = singleLine(label?.name ?? name) || "Tool";
           const detail = label ? singleLine(label.detail) : subject(name, args);
           if (!label && isShell(name)) return `${glyph} ${theme.fg("accent", detail)}`;

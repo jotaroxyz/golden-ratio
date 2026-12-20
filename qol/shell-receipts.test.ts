@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text, stripTerminalSequences, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { registerToolReceipts } from "../piutify/tools.ts";
-import { registerShellEditCounts } from "./shell-receipts.ts";
+import { collectShellReceipts, registerShellEditCounts } from "./shell-receipts.ts";
 
 initTheme("dark");
 const command = String.raw`python3 - <<'PY'
@@ -16,7 +16,7 @@ text = path.read_text().replace('private-old', 'private-new\nsecond')
 path.write_text(text)
 PY`;
 
-function fixture(previews = true) {
+function fixture(previews = true, shellFirst = false) {
   const state = { enabled: true, active: true };
   const starts: (() => void)[] = [];
   const resolvers: ToolRendererResolver[] = [];
@@ -34,18 +34,22 @@ function fixture(previews = true) {
       return Reflect.get(target, key);
     },
   }) as unknown as ExtensionAPI;
-  registerToolReceipts(api, () => previews);
-  registerShellEditCounts(api, () => state.enabled);
+  if (shellFirst) {
+    registerShellEditCounts(api, () => state.enabled);
+    registerToolReceipts(api, () => previews);
+  } else {
+    registerToolReceipts(api, () => previews);
+    registerShellEditCounts(api, () => state.enabled);
+  }
+  assert.equal(resolvers.length, 1, "only the presentation layer registers a tool renderer");
   for (const start of starts) start();
   return {
     state,
+    receiptFor: collectShellReceipts(api),
     row(name: "bash" | "powershell", args: { command: string }, native?: ToolRenderers) {
       const base = native ?? (name === "bash" ? createBashToolDefinition(process.cwd()) : createPowerShellToolDefinition(process.cwd())) as ToolRenderers;
-      const resolve = (index: number): ToolRenderers | undefined => {
-        const resolver = resolvers[index];
-        return resolver ? resolver(name, () => resolve(index + 1)) : base;
-      };
-      return new ToolExecutionComponent(name, "shell-counts", args, { outputPad: 1 }, resolve(0),
+      const renderers = resolvers[0]!(name, () => base);
+      return new ToolExecutionComponent(name, "shell-counts", args, { outputPad: 1 }, renderers,
         { requestRender() {} } as unknown as TUI, process.cwd());
     },
   };
@@ -187,4 +191,20 @@ test("inferred paths cannot inject terminal controls into native headers", () =>
   assert.match(text, /edit a file\.txt ≈ \+1/);
   assert.ok([...text].every((char) => char === "\n" || char.charCodeAt(0) >= 32));
   assert.equal(text.includes("\u202e"), false);
+});
+
+test("shell edit inference exposes structured receipts and ignores registration order", () => {
+  const args = { command: "echo first > a.txt" };
+  const receipt = fixture().receiptFor("bash", args);
+  assert.equal(receipt?.kind, "edit");
+  assert.equal(receipt.tool, "bash");
+  assert.equal(receipt.path, "a.txt");
+  assert.equal(receipt.added, 1);
+  assert.equal(receipt.removed, undefined);
+  for (const shellFirst of [false, true]) {
+    const tool = fixture(true, shellFirst).row("bash", { command });
+    tool.setArgsComplete();
+    tool.updateResult(result());
+    assert.match(plain(tool), /✓ edit src\/a\.py ≈ \+2 -1 · via bash/);
+  }
 });

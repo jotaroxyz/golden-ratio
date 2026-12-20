@@ -3,6 +3,11 @@
 /** @typedef {import('./model.ts').DiffLine} DiffLine */
 /** @typedef {import('./model.ts').PromptProfile} PromptProfile */
 /** @typedef {import('./model.ts').PromptConfig} PromptConfig */
+/** @typedef {import('./model.ts').PromptSnapshot} PromptSnapshot */
+/** @typedef {import('./model.ts').PromptDocument} PromptDocument */
+/** @typedef {import('./model.ts').EditorState} EditorState */
+/** @typedef {"Load" | "Refresh" | "Save" | "Reload" | "Recovery" | "Import" | "Copy" | "Variable"} Task */
+/** @typedef {"Load" | "Refresh" | "Save" | "Reload" | "Recovery"} DocumentTask */
 
 export class PromptValidationError extends Error {}
 
@@ -186,4 +191,341 @@ export function diffLines(before, after) {
   }
   for (let i = endA; i < a.length; i++) result.push({ type: "same", text: /** @type {string} */ (a[i]) });
   return result;
+}
+
+/** @param {unknown} value */
+const serializedValue = (value) => JSON.stringify(value);
+/** @template T @param {T} value @returns {T} */
+const copyValue = (value) => structuredClone(value);
+
+export class RequestError extends Error {
+  /** @param {number} status @param {string} message */
+  constructor(status, message) {
+    super(message);
+    this.name = "RequestError";
+    this.status = status;
+  }
+}
+
+export class PromptDocumentModel {
+  /** @param {() => number} [clock] */
+  constructor(clock = () => Date.now()) {
+    this.clock = clock;
+    /** @type {PromptConfig | null} */
+    this._draft = null;
+    /** @type {PromptConfig | null} */
+    this._saved = null;
+    /** @type {PromptSnapshot | null} */
+    this._snapshot = null;
+    /** @type {EditorState["applied"]} */
+    this.applied = null;
+    this.revision = "";
+    /** @type {import('./model.ts').RevisionSummary[]} */
+    this.history = [];
+    this.loaded = false;
+    this.conflict = false;
+    /** @type {EditorState | null} */
+    this.remote = null;
+    /** @type {PromptConfig[]} */
+    this.undoStack = [];
+    /** @type {PromptConfig[]} */
+    this.redoStack = [];
+    this.editGroup = "";
+    this.editTime = 0;
+    this.draftGeneration = 0;
+    this.pendingVariable = { name: "", value: "" };
+    /** @type {string[]} */
+    this.knownTools = [];
+  }
+
+  get draft() {
+    if (!this._draft) throw new Error("document is not loaded");
+    return this._draft;
+  }
+
+  get saved() {
+    if (!this._saved) throw new Error("document is not loaded");
+    return this._saved;
+  }
+
+  get snapshot() {
+    if (!this._snapshot) throw new Error("document is not loaded");
+    return this._snapshot;
+  }
+
+  hasPendingVariable() {
+    return this.pendingVariable.name !== "" || this.pendingVariable.value !== "";
+  }
+
+  /** @param {string} name @param {string} value */
+  setPendingVariable(name, value) {
+    if (this.pendingVariable.name === name && this.pendingVariable.value === value) return;
+    this.pendingVariable = { name, value };
+    this.noteDraftChange();
+  }
+
+  clearPendingVariable() {
+    if (!this.hasPendingVariable()) return false;
+    this.pendingVariable = { name: "", value: "" };
+    this.noteDraftChange();
+    return true;
+  }
+
+  noteDraftChange() {
+    this.draftGeneration++;
+  }
+
+  isDirty() {
+    if (!this.loaded || !this._draft || !this._saved) return false;
+    return serializedValue(this._draft) !== serializedValue(this._saved) || this.hasPendingVariable();
+  }
+
+  documentChanged() {
+    return this.loaded && this._draft !== null && this._saved !== null && serializedValue(this._draft) !== serializedValue(this._saved);
+  }
+
+  /** @param {EditorState} state */
+  reset(state) {
+    this._draft = copyValue(state.config);
+    this._saved = copyValue(state.config);
+    this.revision = state.revision;
+    this.history = state.history;
+    this._snapshot = state.snapshot;
+    this.applied = state.applied;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.editGroup = "";
+    this.editTime = 0;
+    this.knownTools = [...new Set([...state.snapshot.tools, ...state.config.profiles.flatMap((profile) => profile.disabledTools ?? [])])];
+    this.noteDraftChange();
+    this.conflict = false;
+    this.remote = null;
+    this.loaded = true;
+  }
+
+  /** @param {EditorState} state */
+  applyRefresh(state) {
+    this._snapshot = state.snapshot;
+    this.applied = state.applied;
+    this.history = state.history;
+    if (state.revision !== this.revision) {
+      if (this.isDirty() || this.conflict) {
+        this.conflict = true;
+        this.remote = state;
+      } else {
+        this.reset(state);
+      }
+    }
+  }
+
+  /** @param {PromptDocument} result @param {boolean} unchanged */
+  applySave(result, unchanged) {
+    this._saved = copyValue(result.config);
+    if (unchanged) this._draft = copyValue(result.config);
+    this.revision = result.revision;
+    this.history = result.history;
+  }
+
+  keepDraft() {
+    if (!this.remote) return false;
+    this._saved = copyValue(this.remote.config);
+    this.revision = this.remote.revision;
+    this.history = this.remote.history;
+    this.remote = null;
+    this.conflict = false;
+    this.editGroup = "";
+    return true;
+  }
+
+  /** @param {PromptConfig} previous @param {string} group */
+  recordHistory(previous, group) {
+    const now = this.clock();
+    if (!group || group !== this.editGroup || now - this.editTime > 800) {
+      this.undoStack.push(previous);
+      if (this.undoStack.length > 80) this.undoStack.shift();
+    }
+    this.editGroup = group;
+    this.editTime = now;
+    this.redoStack = [];
+    this.noteDraftChange();
+  }
+
+  /** @param {(config: PromptConfig) => void} update @param {string} [group] */
+  mutate(update, group = "") {
+    if (!this.loaded || !this._draft) return false;
+    const previous = copyValue(this._draft);
+    update(this._draft);
+    if (serializedValue(previous) === serializedValue(this._draft)) return false;
+    this.recordHistory(previous, group);
+    return true;
+  }
+
+  /** @param {PromptConfig} next @param {string} [group] */
+  replaceDraft(next, group = "") {
+    if (!this.loaded || !this._draft) return false;
+    const previous = copyValue(this._draft);
+    this._draft = copyValue(next);
+    if (serializedValue(previous) === serializedValue(this._draft)) return false;
+    this.recordHistory(previous, group);
+    return true;
+  }
+
+  /** @param {boolean} [redo] */
+  undo(redo = false) {
+    if (!this.loaded || !this._draft) return false;
+    const from = redo ? this.redoStack : this.undoStack;
+    const to = redo ? this.undoStack : this.redoStack;
+    const next = from.pop();
+    if (!next) return false;
+    to.push(copyValue(this._draft));
+    this._draft = next;
+    this.noteDraftChange();
+    this.editGroup = "";
+    return true;
+  }
+}
+
+/** @typedef {object} DocumentTransport
+ * @property {() => Promise<EditorState>} state
+ * @property {(submitted: { config: PromptConfig; revision: string }) => Promise<PromptDocument>} save
+ * @property {(id: string) => Promise<PromptConfig>} history
+ */
+
+/** @typedef {{ task: Task; message: string; retry: (() => unknown) | null }} DocumentFailure */
+
+const CHANGED_MESSAGES = /** @type {Partial<Record<DocumentTask, string>>} */ ({
+  Reload: "draft changed during reload; try again",
+  Recovery: "draft changed while loading revision; recover again",
+});
+
+export class DocumentOperations {
+  /**
+   * @param {object} options
+   * @param {PromptDocumentModel} options.model
+   * @param {DocumentTransport} options.transport
+   * @param {(error: unknown) => string} [options.describeError]
+   * @param {() => void} [options.onChange]
+   */
+  constructor(options) {
+    this.model = options.model;
+    this.transport = options.transport;
+    this.describeError = options.describeError ?? ((error) => error instanceof Error ? error.message : String(error));
+    this.onChange = options.onChange ?? (() => {});
+    /** @type {DocumentFailure | null} */
+    this.failure = null;
+    this.notice = "";
+    /** @type {{ task: DocumentTask; generation: number; id: string } | null} */
+    this.operation = null;
+  }
+
+  /** @param {DocumentTask} task */
+  operationIs(task) {
+    return this.operation?.task === task;
+  }
+
+  /** @param {Task} task @param {unknown} error @param {(() => unknown) | null} [retry] */
+  reportFailure(task, error, retry = null) {
+    this.failure = { task, message: `${task} failed · ${this.describeError(error)}`, retry };
+    this.onChange();
+  }
+
+  /**
+   * @template T
+   * @param {DocumentTask} task
+   * @param {() => Promise<T>} load
+   * @param {(value: T, unchanged: boolean) => void} commit
+   * @param {() => unknown} retry
+   * @param {string} [id]
+   */
+  async run(task, load, commit, retry, id = "") {
+    if (this.operationIs("Save") || ((task === "Load" || task === "Refresh") && this.operation)) return;
+    const owner = { task, generation: this.model.draftGeneration, id };
+    const changedMessage = CHANGED_MESSAGES[task] ?? "";
+    this.operation = owner;
+    let hadConflict = false;
+    this.onChange();
+    try {
+      const value = await load();
+      if (this.operation !== owner) return;
+      const unchanged = owner.generation === this.model.draftGeneration;
+      if (changedMessage && !unchanged) throw new Error(changedMessage);
+      commit(value, unchanged);
+    } catch (error) {
+      if (this.operation !== owner) return;
+      const unchanged = owner.generation === this.model.draftGeneration;
+      if (task === "Refresh" && !unchanged) return;
+      if (task === "Save" && error instanceof RequestError && error.status === 409) {
+        this.model.conflict = true;
+        this.model.remote = null;
+        hadConflict = true;
+      }
+      this.reportFailure(task, changedMessage && !unchanged ? new Error(changedMessage) : error, retry);
+    } finally {
+      if (this.operation === owner) {
+        this.operation = null;
+        this.onChange();
+        if (hadConflict) void this.refresh();
+      }
+    }
+  }
+
+  async load() {
+    if (this.model.loaded) return;
+    await this.run("Load", () => this.transport.state(), (state) => {
+      this.model.reset(state);
+      this.failure = null;
+    }, () => this.load());
+  }
+
+  async refresh() {
+    if (!this.model.loaded) return;
+    await this.run("Refresh", () => this.transport.state(), (state) => {
+      this.model.applyRefresh(state);
+      if (this.failure?.task === "Refresh") this.failure = null;
+    }, () => this.refresh());
+  }
+
+  async save() {
+    if (!this.model.loaded || this.operationIs("Save") || this.model.conflict) return;
+    const submitted = copyValue(this.model.draft);
+    const submittedRevision = this.model.revision;
+    this.model.editGroup = "";
+    this.failure = null;
+    this.notice = "";
+    await this.run("Save", () => this.transport.save({ config: submitted, revision: submittedRevision }), (result, unchanged) => {
+      this.model.applySave(result, unchanged);
+      this.notice = submitted.enabled ? "Applied" : "Pi default restored";
+    }, () => this.save());
+  }
+
+  async reload() {
+    if (!this.model.loaded) return;
+    await this.run("Reload", () => this.transport.state(), (state) => {
+      this.model.clearPendingVariable();
+      this.model.reset(state);
+      this.notice = "Reloaded saved configuration";
+      this.failure = null;
+    }, () => this.reload());
+  }
+
+  /** @param {string} id */
+  async recover(id) {
+    if (!this.model.loaded) return;
+    await this.run("Recovery", () => this.transport.history(id), (recovered) => {
+      this.model.clearPendingVariable();
+      this.model.replaceDraft(copyValue(recovered));
+      this.notice = "Revision recovered to draft";
+      this.failure = null;
+    }, () => this.recover(id), id);
+  }
+
+  keepDraft() {
+    if (!this.model.remote || this.operationIs("Save")) return false;
+    this.operation = null;
+    this.model.keepDraft();
+    this.failure = null;
+    this.notice = "Draft retained · apply to replace saved configuration";
+    this.onChange();
+    return true;
+  }
 }

@@ -1,23 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import { assembleHtmlPage, htmlHeaders, idleShutdown, json, listenLoopback, readBody, withLoopbackAuth } from "../../web.ts";
+import { buildPage, htmlHeaders, idleShutdown, json, listenLoopback, readBody, withLoopbackAuth } from "../../web.ts";
 
 const PAGE = fileURLToPath(new URL("./page.html", import.meta.url));
-const STYLES = [fileURLToPath(new URL("./styles.css", import.meta.url))];
-const script = (name: string, dependsOn: string[] = []) => ({
-	path: fileURLToPath(new URL(`./client/${name}`, import.meta.url)),
-	dependsOn,
+const pageAsset = (name: string) => ({
+	url: `/assets/flex/${name}`,
+	file: fileURLToPath(new URL(name === "styles.css" ? "./styles.css" : `./client/${name}`, import.meta.url)),
 });
-const SCRIPTS = [
-	script("format.js"),
-	script("state.js", ["format.js"]),
-	script("charts.js", ["format.js", "state.js"]),
-	script("models.js", ["format.js", "state.js", "charts.js"]),
-	script("sessions.js", ["format.js", "state.js"]),
-	script("presence.js", ["format.js", "state.js"]),
-	script("card.js", ["format.js", "state.js"]),
-	script("app.js", ["format.js", "state.js", "charts.js", "models.js", "sessions.js", "presence.js", "card.js"]),
+const MODULES = [
+	"main.js", "app.js", "api.js", "state.js", "ui.js", "metrics.js", "format.js",
+	"charts.js", "models.js", "sessions.js", "presence.js", "card.js",
+	"pages/usage.js", "pages/sessions.js", "pages/presence.js",
 ];
 
 export type PanelDeps = {
@@ -34,7 +28,14 @@ type Route = (req: IncomingMessage, res: ServerResponse) => Promise<void> | void
 
 export async function startPanel(deps: PanelDeps): Promise<Panel> {
 	const token = randomUUID();
-	const page = assembleHtmlPage({ html: PAGE, styles: STYLES, scripts: SCRIPTS });
+	const page = buildPage({
+		html: PAGE,
+		assets: [pageAsset("styles.css"), ...MODULES.map(pageAsset)],
+		replace: {
+			__PAGE_STYLE__: "/assets/flex/styles.css",
+			__PAGE_SCRIPT__: "/assets/flex/main.js",
+		},
+	});
 	let closed = false;
 
 	const close = () => {
@@ -48,7 +49,7 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 
 	const pageRoute: Route = (_req, res) => {
 		res.writeHead(200, htmlHeaders());
-		res.end(page());
+		res.end(page.html);
 	};
 	const routes: Record<string, Route> = {
 		"GET /": pageRoute,
@@ -77,7 +78,7 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 				return;
 			}
 			await route(req, res);
-		}, { publicPaths: ["/", "/index.html"] }),
+		}, { publicPaths: ["/", "/index.html"], assets: page.assets }),
 	);
 
 	const port = await listenLoopback(server);

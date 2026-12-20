@@ -289,7 +289,7 @@ test("real theme controller: native theme selection, reload, footer caching and 
   const legacyConfig = { piutify: { palette: "dark", baseTheme: "dark", colorway: "ember-dark", colorwayBase: "system", centerConversation: "yes", conversationWidth: 0 } };
   await writeFile(join(root, "golden-ratio", "config.json"), JSON.stringify(legacyConfig));
   setRegisteredThemes([dark, light]);
-  const handlers = new Map<string, (...args: any[]) => any>();
+  const handlers = new Map<string, ((...args: any[]) => any)[]>();
   const listeners = new Map<string, (value: any) => void>();
   const shortcuts = new Map<string, { handler: () => Promise<void> }>();
   let focused: (Component & { focused?: boolean }) | null = null;
@@ -395,8 +395,16 @@ test("real theme controller: native theme selection, reload, footer caching and 
     },
   }) as unknown as ExtensionContext;
   const pi = {
-    on: (event: string, handler: (...args: any[]) => any) => handlers.set(event, handler),
-    events: { on: (name: string, listener: (value: any) => void) => listeners.set(name, listener) },
+    on: (event: string, handler: (...args: any[]) => any) => {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => { const index = list.indexOf(handler); if (index >= 0) list.splice(index, 1); };
+    },
+    events: {
+      on: (name: string, listener: (value: any) => void) => listeners.set(name, listener),
+      emit: (name: string, value: any) => { listeners.get(name)?.(value); },
+    },
     registerToolRenderer() {},
     registerShortcut: (key: string, shortcut: { handler: () => Promise<void> }) => shortcuts.set(key, shortcut),
     getThinkingLevel() { assert.ok(contextActive, "stale pi access"); return "high"; },
@@ -406,9 +414,19 @@ test("real theme controller: native theme selection, reload, footer caching and 
     },
   } as unknown as ExtensionAPI;
   const exitListeners = process.listenerCount("exit");
-  try {
+  const fire = async (event: string, payload: unknown = {}, context?: ExtensionContext): Promise<void> => {
+    for (const handler of [...(handlers.get(event) ?? [])]) {
+      const value = context === undefined ? handler(payload) : handler(payload, context);
+      if (value instanceof Promise) await value;
+    }
+  };
+  const load = (): void => {
+    handlers.clear();
     piutify(pi);
-    await handlers.get("session_start")!({ reason: "startup" }, ctx);
+  };
+  try {
+    load();
+    await fire("session_start", { reason: "startup" }, ctx);
     const prompt = new UserMessageComponent("retained prompt");
     const thinking = new AssistantMessageComponent({
       role: "assistant", content: [{ type: "thinking", thinking: "retained thinking" }],
@@ -453,7 +471,7 @@ test("real theme controller: native theme selection, reload, footer caching and 
     leaf = "next";
     footer!.render(160);
     assert.equal(usageCalls, 2);
-    handlers.get("model_select")!({ model: { id: "new", name: "New", provider: "test" } });
+    await fire("model_select", { model: { id: "new", name: "New", provider: "test" } });
     assert.match(plain(footer!, 160)[0]!, /New/);
     assert.equal(usageCalls, 3);
     statuses.set("persona", "worker\nsecond line");
@@ -549,8 +567,8 @@ test("real theme controller: native theme selection, reload, footer caching and 
     assert.match(plain(side, 32)[4]!, /42\.0%/, "re-enabling preserves metadata with unchanged session data");
     const firstPrompt = manager.appendMessage({ role: "user", content: "first iteration", timestamp: Date.now() });
     idle = false;
-    handlers.get("agent_start")!({}, ctx);
-    handlers.get("turn_start")!({}, ctx);
+    await fire("agent_start", {}, ctx);
+    await fire("turn_start", {}, ctx);
     const workingFrame = side.render(28);
     const workingLines = [...workingFrame];
     assert.equal(stripTerminalSequences(workingFrame.at(-1)!).trim(), "===");
@@ -562,11 +580,11 @@ test("real theme controller: native theme selection, reload, footer caching and 
     assert.deepEqual(workingFrame, workingLines, "animation does not mutate earlier frames");
     assert.equal(usageCalls, animationUsage, "animation does not rescan session usage");
     t.mock.timers.tick(2920);
-    handlers.get("agent_start")!({}, ctx);
-    handlers.get("turn_start")!({}, ctx);
-    handlers.get("message_end")!({ message: { role: "assistant", stopReason: "stop" } }, ctx);
+    await fire("agent_start", {}, ctx);
+    await fire("turn_start", {}, ctx);
+    await fire("message_end", { message: { role: "assistant", stopReason: "stop" } }, ctx);
     idle = true;
-    await handlers.get("agent_settled")!({ aborted: false }, ctx);
+    await fire("agent_settled", { aborted: false }, ctx);
     assert.match(plain(side, 28)[1]!, /^ 3s\s+2 turns$/, "automatic continuations retain the run timer and cumulative turns");
     assert.equal(visibleWidth(plain(side, 28)[1]!), 28);
     assert.ok(side.render(32).some((line) => line.includes(light.getFgAnsi("success")) && stripTerminalSequences(line).includes("fixture task")));
@@ -576,19 +594,19 @@ test("real theme controller: native theme selection, reload, footer caching and 
     assert.equal(tuiRenders, settledRenders, "idle sidebars do not animate");
     t.mock.timers.tick(50_000);
     idle = false;
-    handlers.get("agent_start")!({}, ctx);
+    await fire("agent_start", {}, ctx);
     assert.match(plain(side, 28)[1]!, /^ 3s\s+2 turns$/, "a new iteration keeps prior work without adding idle time");
-    handlers.get("turn_start")!({}, ctx);
+    await fire("turn_start", {}, ctx);
     t.mock.timers.tick(2000);
-    handlers.get("message_end")!({ message: { role: "assistant", stopReason: "error" } }, ctx);
+    await fire("message_end", { message: { role: "assistant", stopReason: "error" } }, ctx);
     assert.equal(plain(side, 28).at(-1)!.trim(), "===");
     idle = true;
-    await handlers.get("agent_settled")!({ aborted: false }, ctx);
+    await fire("agent_settled", { aborted: false }, ctx);
     assert.match(plain(side, 28)[1]!, /^ 5s\s+3 turns$/, "failed iterations add to the session totals");
     assert.equal(plain(side, 28).at(-1)!.trim(), "", "failed completion also clears the spinner");
     const snapshots = manager.getEntries().filter((entry) => entry.type === "custom" && entry.customType === "piutify.session-metrics");
     assert.equal(snapshots.length, 2, "totals are checkpointed once per settled run");
-    await handlers.get("session_shutdown")!({ reason: "reload" }, ctx);
+    await fire("session_shutdown", { reason: "reload" }, ctx);
     assert.equal(manager.getEntries().length, 3, "shutdown after settlement does not append or count the run twice");
     for (const component of slots.slice(0, 2)) {
       assert.equal(component.render, Container.prototype.render);
@@ -620,8 +638,8 @@ test("real theme controller: native theme selection, reload, footer caching and 
     manager.branch(firstPrompt);
     manager.appendThinkingLevelChange("high");
     idle = true;
-    piutify(pi);
-    await handlers.get("session_start")!({ reason: "reload" }, ctx);
+    load();
+    await fire("session_start", { reason: "reload" }, ctx);
     assert.equal(controller.getThemeSelection(), "piutify-light", "reload preserves pi's theme selection over legacy config");
     assert.deepEqual(columnLines(slots[0]), [" ".repeat(44) + "transcript"], "reload restores the saved column toggle and width");
     await shortcuts.get("ctrl+shift+b")!.handler();
@@ -630,16 +648,16 @@ test("real theme controller: native theme selection, reload, footer caching and 
     t.mock.timers.tick(60_000);
     assert.match(plain(resumedSide, 28)[1]!, /^ 5s\s+3 turns$/, "resumed idle time does not extend working time");
     idle = false;
-    handlers.get("agent_start")!({}, ctx);
-    handlers.get("turn_start")!({}, ctx);
+    await fire("agent_start", {}, ctx);
+    await fire("turn_start", {}, ctx);
     t.mock.timers.tick(1000);
     idle = true;
-    await handlers.get("agent_settled")!({ aborted: true }, ctx);
+    await fire("agent_settled", { aborted: true }, ctx);
     assert.match(plain(resumedSide, 28)[1]!, /^ 6s\s+4 turns$/, "aborted iterations also accumulate after reload");
-    await handlers.get("session_shutdown")!({ reason: "reload" }, ctx);
+    await fire("session_shutdown", { reason: "reload" }, ctx);
     terminalFailure = true;
-    piutify(pi);
-    await handlers.get("session_start")!({ reason: "reload" }, ctx);
+    load();
+    await fire("session_start", { reason: "reload" }, ctx);
     assert.deepEqual(errors, ["piutify: Error: terminal unavailable"]);
     assert.equal(AssistantMessageComponent.prototype.updateContent, nativeThinking);
     assert.equal(Reflect.get(UserMessageComponent.prototype, "rebuild"), nativePrompt);
@@ -652,7 +670,7 @@ test("real theme controller: native theme selection, reload, footer caching and 
     t.mock.timers.tick(80);
     assert.equal(tuiRenders, failedRenderCount, "failed startup also stops the footer timer");
   } finally {
-    await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx);
+    await fire("session_shutdown", { reason: "quit" }, ctx);
     footer = undefined;
     controller.dispose();
     setRegisteredThemes([]);

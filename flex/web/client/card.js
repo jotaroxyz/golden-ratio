@@ -1,9 +1,22 @@
 // @ts-check
-/// <reference path="./client.d.ts" />
+/** @import { FlexEnv } from './client.js' */
+/** @import { createStore } from './state.js' */
+/** @typedef {ReturnType<typeof import("./ui.js").createUi>} Ui */
 /** @typedef {import("../../usage-aggregate.ts").DaySummary} DaySummary */
 /** @typedef {import("../../usage-aggregate.ts").DailyUsage} DailyUsage */
+import { buildHeatmapSlots, compact, cost, full, grouped, heatmapLevel, localDateKey, num } from "./format.js";
+import { sharePercent } from "./metrics.js";
 
-export const renderFlexCard = () => {
+/** @typedef {ReturnType<typeof createStore>} Store */
+
+/**
+ * @param {{ env: FlexEnv; store: Store; ui: Ui }} ctx
+ */
+export function createCard(ctx) {
+	const { env, store, ui } = ctx;
+	const { $ } = ui;
+
+const renderFlexCard = () => {
 		const canvas = $("card-canvas");
 		const ctx = canvas.getContext("2d");
 		if (!ctx) return;
@@ -16,12 +29,12 @@ export const renderFlexCard = () => {
 
 		const sans = 'ui-sans-serif, "Segoe UI", system-ui, -apple-system, sans-serif';
 		const mono = 'ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace';
-		const stats = state?.stats;
+		const stats = store.panel?.stats;
 		const all = stats?.periods?.allTime || { total: 0, cost: 0, messages: 0, input: 0, cacheRead: 0 };
 		const streaks = stats?.streaks;
 		const pad = 56;
 
-		const rootStyle = getComputedStyle(document.documentElement);
+		const rootStyle = env.getComputedStyle(env.document.documentElement);
 		/** @param {string} name @param {string} fallback */
 		const cssVar = (name, fallback) => rootStyle.getPropertyValue(name).trim() || fallback;
 		const pal = {
@@ -155,7 +168,7 @@ export const renderFlexCard = () => {
 			ctx.fillText(name, pad, y);
 			ctx.textAlign = "right";
 			ctx.fillStyle = pal.ink2;
-			ctx.fillText(`${Math.round(((m.total || 0) / totalTok) * 100)}%`, colMid - 120, y);
+			ctx.fillText(`${sharePercent(m.total || 0, totalTok)}%`, colMid - 120, y);
 			ctx.fillStyle = pal.ink;
 			ctx.fillText(compact(m.total), colMid - 36, y);
 			ctx.textAlign = "left";
@@ -198,3 +211,6 @@ export const renderFlexCard = () => {
 			ctx.fillText(val, x, y + 24);
 		});
 	};
+
+	return { renderFlexCard };
+}

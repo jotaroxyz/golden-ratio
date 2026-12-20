@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { Script } from "node:vm";
 import { test } from "node:test";
-import { assembleHtmlPage } from "../web.ts";
+import { start } from "./web/client/main.js";
 import { DEFAULT_CONFIG } from "./config.ts";
 import { buildPanelState, type PanelState } from "./panel-state.ts";
 import { emptyTotals } from "./totals.ts";
@@ -12,8 +11,6 @@ import { buildSessionReview, type SessionSummary, type SessionToolUsage } from "
 const asset = (name: string) => fileURLToPath(new URL(`./web/${name}`, import.meta.url));
 const markup = readFileSync(asset("page.html"), "utf8");
 const styles = readFileSync(asset("styles.css"), "utf8");
-const assembled = assembleHtmlPage({ html: asset("page.html"), styles: [asset("styles.css")], scripts: ["format", "state", "charts", "models", "sessions", "presence", "card", "app"].map((name) => asset(`client/${name}.js`)) });
-const script = new Script(assembled.js, { filename: "flex-dashboard.js" });
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 type EventFields = { key?: string; ctrlKey?: boolean; metaKey?: boolean; target?: Element; preventDefault?: () => void };
@@ -168,7 +165,7 @@ function browser(reduce = false) {
 		setTimeout: (callback: () => void) => { const id = ++nextId; timers.set(id, callback); return id; }, clearTimeout: (id: number) => timers.delete(id), setInterval: (callback: () => void) => { intervals.push(callback); return ++nextId; },
 		fetch: (path: string, init?: FetchInit) => { const body: unknown = init?.body ? JSON.parse(init.body) : undefined; requests.push({ path, method: init?.method ?? "GET", body, headers: init?.headers ?? {} }); return new Promise<Reply>((resolve) => pending.push(resolve)); },
 	};
-	script.runInNewContext(context);
+	start(context as any);
 	return {
 		element, media, window, document, location, replaced, requests, downloads, clipboard, cardText, timers, intervals,
 		async reply(body: unknown) { const resolve = pending.shift(); assert.ok(resolve, "no pending request"); resolve({ ok: true, status: 200, json: () => Promise.resolve(body) }); await flush(); assert.notEqual(element("save-status").className, "save-status bad", element("save-status").textContent); },
