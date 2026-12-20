@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { MockTerminal } from "../tests/mock-terminal.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   AssistantMessageComponent, createReadToolDefinition, initTheme, ToolExecutionComponent, UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import {
   Container, getCapabilities, Image, MouseRegion, setCapabilities, Spacer, Text, TuiAltScreen, TuiMainScreen,
-  stripTerminalSequences, visibleWidth, type Terminal, type TUI, type TuiMouseEvent,
+  stripTerminalSequences, visibleWidth, type TUI, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
 import { createInteractiveTuiReference, InteractiveMode } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js";
@@ -283,27 +284,10 @@ test("cleanup preserves later wrappers and their retained calls cannot query sta
   assert.equal(document.handleMouse(mouse(79, 0))?.handled, true, "retained wrappers restore the entire native hit area");
 });
 
-class MockTerminal implements Terminal {
-  columns = 120;
-  rows = 12;
-  kittyProtocolActive = false;
-  start() {}
-  stop() {}
-  async drainInput() {}
-  write() {}
-  moveBy() {}
-  hideCursor() {}
-  showCursor() {}
-  clearLine() {}
-  clearFromCursor() {}
-  clearScreen() {}
-  setTitle() {}
-  setProgress() {}
-  setProgramStatus() {}
-}
-
 test("native sidebar and regular/fullscreen remounts center document and pending messages in the remaining chat width", (t) => {
   const terminal = new MockTerminal();
+  terminal.columns = 120;
+  terminal.rows = 12;
   const document = new Container();
   document.addChild(new Text("transcript", 0, 0));
   const pendingMessages = new Container();

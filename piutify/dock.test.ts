@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { MockTerminal } from "../tests/mock-terminal.ts";
 import {
   Container, HStack, Spacer, Text, TuiAltScreen, TuiMainScreen, VStack, sliceByColumn, stripTerminalSequences, visibleWidth,
-  type Component, type StackEntry, type Terminal, type TuiMouseEvent,
+  type Component, type StackEntry, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
@@ -19,28 +20,6 @@ const renderWidgets = Reflect.get(InteractiveMode.prototype, "renderWidgetContai
   container: Container, widgets: Map<string, Component>, spacerWhenEmpty: boolean, leadingSpacer: boolean,
 ) => void;
 const plain = (lines: readonly string[]) => lines.map((line) => stripTerminalSequences(line).trimEnd());
-
-class MockTerminal implements Terminal {
-  columns = 80;
-  rows = 16;
-  kittyProtocolActive = false;
-  writes: string[] = [];
-  input: (data: string) => void = () => {};
-  resize: () => void = () => {};
-  start(input: (data: string) => void, resize: () => void) { this.input = input; this.resize = resize; }
-  stop() {}
-  async drainInput() {}
-  write(data: string) { this.writes.push(data); }
-  moveBy() {}
-  hideCursor() {}
-  showCursor() {}
-  clearLine() {}
-  clearFromCursor() {}
-  clearScreen() {}
-  setTitle() {}
-  setProgress() {}
-  setProgramStatus() {}
-}
 
 function host(t: TestContext, mode: "fullscreen" | "regular" = "fullscreen", columns = 80) {
   const terminal = new MockTerminal();

@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { isolateAgentDir } from "../tests/isolate.ts";
 import { subagentSessionsDir } from "../paths.ts";
 import { DEFAULT_CONFIG, DEFAULT_PRESENCE, sanitizeConfig, sanitizePresence } from "./config.ts";
 import { compactTokens, dateKey, formatCost, renderTemplate } from "../format.ts";
@@ -29,15 +30,6 @@ const tmp = async () => {
 	const dir = await mkdtemp(join(tmpdir(), "flex-test-"));
 	tempDirs.push(dir);
 	return dir;
-};
-
-const isolateAgentDir = (dir: string) => {
-	const previous = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = dir;
-	return () => {
-		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = previous;
-	};
 };
 
 const parseSession = (text: string) => parseSessionBuffer(Buffer.from(text, "utf8"));
@@ -260,8 +252,7 @@ test("usage totals derive missing token totals without adding reasoning twice", 
 });
 
 test("subagent assistant and summary replays count live while child files supply the ledger", async () => {
-	const root = await tmp();
-	const restore = isolateAgentDir(root);
+	const { root, restore } = await isolateAgentDir("flex-test-");
 	try {
 		const time = "2026-01-10T01:00:00.000Z";
 		const parentDir = join(root, "sessions");
@@ -305,7 +296,7 @@ test("subagent assistant and summary replays count live while child files supply
 		assert.ok(Math.abs(stats.allTime.cost - 0.067) < 1e-9);
 		assert.equal(required(stats.models["p/child"]).total, 500);
 	} finally {
-		restore();
+		await restore();
 	}
 });
 
@@ -343,8 +334,7 @@ test("selectProcess follows the last message or the heaviest session", () => {
 });
 
 test("the process registry keeps live windows, drops dead pids, and never hides itself", async () => {
-	const dir = await tmp();
-	const restore = isolateAgentDir(dir);
+	const { root: dir, restore } = await isolateAgentDir("flex-test-");
 	try {
 		const self = processInfo(process.pid, 500, 42);
 		publish(self);
@@ -364,7 +354,7 @@ test("the process registry keeps live windows, drops dead pids, and never hides 
 		const injected = listProcesses(Date.now(), { ...self, updatedAt: Date.now(), sessionTokens: 77 });
 		assert.equal(injected.find((entry) => entry.pid === process.pid)?.sessionTokens, 77);
 	} finally {
-		restore();
+		await restore();
 	}
 });
 
@@ -525,8 +515,7 @@ test("summary and full reads share scans, promote details, and discard stale tot
 });
 
 test("usage store counts subagent sessions from the agent dir", async () => {
-	const dir = await tmp();
-	const restore = isolateAgentDir(dir);
+	const { root: dir, restore } = await isolateAgentDir("flex-test-");
 	try {
 		const sessionDir = subagentSessionsDir();
 		assert.equal(sessionDir, join(dir, "golden-ratio", "subagents"));
@@ -543,7 +532,7 @@ test("usage store counts subagent sessions from the agent dir", async () => {
 		assert.equal(stats.allTime.total, 180);
 		assert.equal(stats.sessions, 1);
 	} finally {
-		restore();
+		await restore();
 	}
 });
 
