@@ -1,7 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import { buildPage, htmlHeaders, idleShutdown, json, listenLoopback, readBody, withLoopbackAuth } from "../../web.ts";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { buildPage, htmlHeaders, idleShutdown, json, listenPanel, readBody } from "../../web.ts";
 
 const PAGE = fileURLToPath(new URL("./page.html", import.meta.url));
 const pageAsset = (name: string) => ({
@@ -27,7 +26,6 @@ export type Panel = { url: string; close: () => void; closed: () => boolean };
 type Route = (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
 
 export async function startPanel(deps: PanelDeps): Promise<Panel> {
-	const token = randomUUID();
 	const page = buildPage({
 		html: PAGE,
 		assets: [pageAsset("styles.css"), ...MODULES.map(pageAsset)],
@@ -36,17 +34,6 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 			__PAGE_SCRIPT__: "/assets/flex/main.js",
 		},
 	});
-	let closed = false;
-
-	const close = () => {
-		if (closed) return;
-		closed = true;
-		idle.stop();
-		server.close();
-		server.closeAllConnections();
-	};
-	const idle = idleShutdown(close);
-
 	const pageRoute: Route = (_req, res) => {
 		res.writeHead(200, htmlHeaders());
 		res.end(page.html);
@@ -70,18 +57,21 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 		},
 	};
 
-	const server = createServer(
-		withLoopbackAuth(token, idle.touch, async (req: IncomingMessage, res: ServerResponse, url: URL) => {
+	const idle = idleShutdown(() => panel.close());
+	const panel = await listenPanel({
+		page,
+		publicPaths: ["/", "/index.html"],
+		touch: idle.touch,
+		onClose: idle.stop,
+		handle: async (req, res, url) => {
 			const route = routes[`${req.method ?? ""} ${url.pathname}`];
 			if (!route) {
 				json(res, 404, { error: "not found" });
 				return;
 			}
 			await route(req, res);
-		}, { publicPaths: ["/", "/index.html"], assets: page.assets }),
-	);
-
-	const port = await listenLoopback(server);
+		},
+	});
 	idle.touch();
-	return { url: `http://127.0.0.1:${port}/#token=${encodeURIComponent(token)}`, close, closed: () => closed };
+	return panel;
 }

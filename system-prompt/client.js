@@ -317,8 +317,8 @@ function addVariable() {
 	return true;
 }
 
-async function saveConfig(commitPending = true) {
-	if (!model.loaded || ops.operationIs("Save") || model.conflict || (commitPending && !addVariable())) return;
+async function saveConfig() {
+	if (!model.loaded || ops.operationIs("Save") || model.conflict) return;
 	ops.notice = "";
 	await ops.save();
 }
@@ -327,7 +327,7 @@ async function applyDraft() {
 	if (!model.loaded || ops.operationIs("Save") || model.conflict || !addVariable()) return;
 	changeConfig(() => { model.draft.enabled = true; });
 	if (byId("editor-options").open) closeOptions();
-	await saveConfig(false);
+	await saveConfig();
 }
 
 function keepDraft() {
@@ -966,7 +966,7 @@ listen("replace-one", "click", () => replaceMatch(false)); listen("replace-all",
 listen("diff-base", "change", renderDiff);
 listen("undo", "click", () => undoModel()); listen("redo", "click", () => undoModel(true));
 listen("save", "click", () => { void applyDraft(); });
-listen("pi-default", "click", () => { if (!model.loaded || operationIs("Save") || model.conflict) return; byId("profile-menu").open = false; changeConfig(() => { model.draft.enabled = false; }); void saveConfig(false); });
+listen("pi-default", "click", () => { if (!model.loaded || operationIs("Save") || model.conflict) return; byId("profile-menu").open = false; changeConfig(() => { model.draft.enabled = false; }); void saveConfig(); });
 listen("copy-prompt", "click", () => { void copyPrompt(); });
 listen("prompt-view", "change", () => { if (model.loaded) { renderStats(); renderPreview(); } });
 listen("load-retry", "click", () => { void loadState(); });

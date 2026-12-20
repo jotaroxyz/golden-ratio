@@ -1,7 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import { buildPage, htmlHeaders, json, listenLoopback, readBody, withLoopbackAuth } from "../web.ts";
+import { buildPage, htmlHeaders, json, listenPanel, readBody } from "../web.ts";
 import { ConfigError } from "./config.ts";
 import type { EditorState, PromptConfig, PromptDocument } from "./model.ts";
 
@@ -29,9 +27,7 @@ export async function startEditor(deps: {
       __PAGE_SCRIPT__: "/assets/system-prompt/bootstrap.js",
     },
   });
-  const token = randomUUID();
-  let closed = false;
-  type Route = (req: IncomingMessage, res: ServerResponse, url: URL) => void | Promise<void>;
+  type Route = (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse, url: URL) => void | Promise<void>;
   const routes: Record<string, Route> = {
     "GET /": (_req, res) => {
       res.writeHead(200, htmlHeaders());
@@ -47,24 +43,21 @@ export async function startEditor(deps: {
       json(res, 200, await deps.history(url.searchParams.get("id") ?? ""));
     },
   };
-  const server = createServer(withLoopbackAuth(token, () => {}, async (req, res, url) => {
-    try {
+  return listenPanel({
+    page,
+    publicPaths: ["/"],
+    handle: async (req, res, url) => {
       const route = routes[`${req.method} ${url.pathname}`];
-      if (route) await route(req, res, url);
-      else json(res, 404, { error: "not found" });
-    } catch (error) {
-      if (!(error instanceof ConfigError)) throw error;
-      json(res, error.status, { error: error.message });
-    }
-  }, { publicPaths: ["/"], assets: page.assets }));
-  const port = await listenLoopback(server);
-  return {
-    url: `http://127.0.0.1:${port}/#token=${encodeURIComponent(token)}`,
-    close() {
-      if (closed) return;
-      closed = true;
-      server.close();
-      server.closeAllConnections();
+      if (!route) {
+        json(res, 404, { error: "not found" });
+        return;
+      }
+      try {
+        await route(req, res, url);
+      } catch (error) {
+        if (!(error instanceof ConfigError)) throw error;
+        json(res, error.status, { error: error.message });
+      }
     },
-  };
+  });
 }

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
-import type { IncomingMessage, RequestListener, Server, ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from "node:http";
 
 const BODY_LIMIT = 256 * 1024;
 const LOOPBACK_PEERS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
@@ -206,6 +206,42 @@ export function withLoopbackAuth(
 		}
 	}
 	return (req, res) => { void serve(req, res); };
+}
+
+export interface LoopbackPanel {
+	readonly url: string;
+	close(): void;
+	closed(): boolean;
+}
+
+export interface LoopbackPanelOptions {
+	page: PageBundle;
+	/** GET/HEAD paths served without authentication. */
+	publicPaths: readonly string[];
+	handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> | void;
+	touch?: () => void;
+	onClose?: () => void;
+}
+
+/** Serve one authenticated loopback page whose routes are dispatched by the caller. */
+export async function listenPanel(options: LoopbackPanelOptions): Promise<LoopbackPanel> {
+	const token = randomUUID();
+	let closed = false;
+	const server = createServer(withLoopbackAuth(
+		token,
+		options.touch ?? (() => {}),
+		async (req, res, url) => { await options.handle(req, res, url); },
+		{ publicPaths: options.publicPaths, assets: options.page.assets },
+	));
+	const close = () => {
+		if (closed) return;
+		closed = true;
+		options.onClose?.();
+		server.close();
+		server.closeAllConnections();
+	};
+	const port = await listenLoopback(server);
+	return { url: `http://127.0.0.1:${port}/#token=${encodeURIComponent(token)}`, close, closed: () => closed };
 }
 
 export function listenLoopback(server: Server): Promise<number> {
