@@ -1,12 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { defineConfigSection, readSection, updateSection, type ConfigSection } from "../config.ts";
+import { HttpError } from "../web.ts";
 import { isRecord } from "../util.ts";
 import { migrateConfig, parseConfig as decodeConfig, PromptValidationError } from "./engine.js";
 import type { PromptConfig, PromptDocument } from "./model.ts";
 
-export class ConfigError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
-}
+export class ConfigError extends HttpError {}
 
 export type StoredRevision = { id: string; at: string; name: string; config: PromptConfig };
 export type SystemPromptSection = { config: PromptConfig; history: StoredRevision[] };

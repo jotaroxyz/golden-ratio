@@ -18,7 +18,7 @@ const ASSET_TYPES: Record<string, string> = {
 	".css": "text/css; charset=utf-8",
 };
 
-class HttpError extends Error {
+export class HttpError extends Error {
 	readonly status: number;
 
 	constructor(status: number, message: string) {
@@ -214,23 +214,33 @@ export interface LoopbackPanel {
 	closed(): boolean;
 }
 
+export type PanelRoute = (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void> | void;
+
 export interface LoopbackPanelOptions {
 	page: PageBundle;
 	/** GET/HEAD paths served without authentication. */
 	publicPaths: readonly string[];
-	handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> | void;
+	/** Handlers keyed by "METHOD /path". */
+	routes: Record<string, PanelRoute>;
 	touch?: () => void;
 	onClose?: () => void;
 }
 
-/** Serve one authenticated loopback page whose routes are dispatched by the caller. */
+/** Serve one authenticated loopback page with a method/path route table. */
 export async function listenPanel(options: LoopbackPanelOptions): Promise<LoopbackPanel> {
 	const token = randomUUID();
 	let closed = false;
 	const server = createServer(withLoopbackAuth(
 		token,
 		options.touch ?? (() => {}),
-		async (req, res, url) => { await options.handle(req, res, url); },
+		async (req, res, url) => {
+			const route = options.routes[`${req.method ?? ""} ${url.pathname}`];
+			if (!route) {
+				json(res, 404, { error: "not found" });
+				return;
+			}
+			await route(req, res, url);
+		},
 		{ publicPaths: options.publicPaths, assets: options.page.assets },
 	));
 	const close = () => {

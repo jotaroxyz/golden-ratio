@@ -1,6 +1,5 @@
 import { fileURLToPath } from "node:url";
-import type { IncomingMessage, ServerResponse } from "node:http";
-import { buildPage, htmlHeaders, idleShutdown, json, listenPanel, readBody } from "../../web.ts";
+import { buildPage, htmlHeaders, idleShutdown, json, listenPanel, readBody, type PanelRoute } from "../../web.ts";
 
 const PAGE = fileURLToPath(new URL("./page.html", import.meta.url));
 const pageAsset = (name: string) => ({
@@ -23,8 +22,6 @@ export type PanelDeps = {
 
 export type Panel = { url: string; close: () => void; closed: () => boolean };
 
-type Route = (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
-
 export async function startPanel(deps: PanelDeps): Promise<Panel> {
 	const page = buildPage({
 		html: PAGE,
@@ -34,11 +31,11 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 			__PAGE_SCRIPT__: "/assets/flex/main.js",
 		},
 	});
-	const pageRoute: Route = (_req, res) => {
+	const pageRoute: PanelRoute = (_req, res) => {
 		res.writeHead(200, htmlHeaders());
 		res.end(page.html);
 	};
-	const routes: Record<string, Route> = {
+	const routes: Record<string, PanelRoute> = {
 		"GET /": pageRoute,
 		"GET /index.html": pageRoute,
 		"GET /api/state": async (_req, res) => { json(res, 200, await deps.state()); },
@@ -58,20 +55,7 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 	};
 
 	const idle = idleShutdown(() => panel.close());
-	const panel = await listenPanel({
-		page,
-		publicPaths: ["/", "/index.html"],
-		touch: idle.touch,
-		onClose: idle.stop,
-		handle: async (req, res, url) => {
-			const route = routes[`${req.method ?? ""} ${url.pathname}`];
-			if (!route) {
-				json(res, 404, { error: "not found" });
-				return;
-			}
-			await route(req, res);
-		},
-	});
+	const panel = await listenPanel({ page, publicPaths: ["/", "/index.html"], routes, touch: idle.touch, onClose: idle.stop });
 	idle.touch();
 	return panel;
 }

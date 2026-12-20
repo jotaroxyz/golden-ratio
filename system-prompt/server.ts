@@ -1,6 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { buildPage, htmlHeaders, json, listenPanel, readBody } from "../web.ts";
-import { ConfigError } from "./config.ts";
+import { buildPage, htmlHeaders, json, listenPanel, readBody, type PanelRoute } from "../web.ts";
 import type { EditorState, PromptConfig, PromptDocument } from "./model.ts";
 
 export interface Editor {
@@ -27,8 +26,7 @@ export async function startEditor(deps: {
       __PAGE_SCRIPT__: "/assets/system-prompt/bootstrap.js",
     },
   });
-  type Route = (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse, url: URL) => void | Promise<void>;
-  const routes: Record<string, Route> = {
+  const routes: Record<string, PanelRoute> = {
     "GET /": (_req, res) => {
       res.writeHead(200, htmlHeaders());
       res.end(page.html);
@@ -43,21 +41,5 @@ export async function startEditor(deps: {
       json(res, 200, await deps.history(url.searchParams.get("id") ?? ""));
     },
   };
-  return listenPanel({
-    page,
-    publicPaths: ["/"],
-    handle: async (req, res, url) => {
-      const route = routes[`${req.method} ${url.pathname}`];
-      if (!route) {
-        json(res, 404, { error: "not found" });
-        return;
-      }
-      try {
-        await route(req, res, url);
-      } catch (error) {
-        if (!(error instanceof ConfigError)) throw error;
-        json(res, error.status, { error: error.message });
-      }
-    },
-  });
+  return listenPanel({ page, publicPaths: ["/"], routes });
 }
