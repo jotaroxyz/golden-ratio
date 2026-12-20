@@ -12,8 +12,6 @@ import { firstSessionHeader, transcriptTotals } from "../session.ts";
 import { sectionLine } from "../tui/chrome.ts";
 import { terminalLine as clean } from "../tui/text.ts";
 import { branchMessages, TranscriptRenderer } from "../tui/transcript.ts";
-export { sidebarContext } from "./context.ts";
-export { sectionLine };
 import { projectLabel } from "../paths.ts";
 
 const PROJECT_CLICK_DELAY = 550;
