@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -12,24 +11,13 @@ import {
   type AgentSession, type ExtensionAPI, type ExtensionCommandContext, type ProviderConfig,
 } from "@earendil-works/pi-coding-agent";
 import { readConfig, updateConfig } from "../config.ts";
+import { isolated } from "../tests/isolate.ts";
 import systemPrompt from "./index.ts";
 import { loadConfig, loadRevision, saveConfig } from "./config.ts";
 import { capturePrompt } from "./host.ts";
 import { compose } from "./engine.js";
 import type { EditorState, PromptConfig, PromptDocument } from "./model.ts";
 import { startEditor } from "./server.ts";
-
-async function isolated(run: (root: string) => Promise<void>) {
-  const root = await mkdtemp(join(tmpdir(), "system-prompt-"));
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = root;
-  try { await run(root); }
-  finally {
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    await rm(root, { recursive: true, force: true });
-  }
-}
 
 function editorToken(editor: string): string {
   return new URLSearchParams(new URL(editor).hash.replace(/^#/, "")).get("token") ?? "";
@@ -65,7 +53,7 @@ const shutdown = async (session: AgentSession) => {
 };
 
 test("authenticated workspace routes assemble both clients, validate saves, detect conflicts, and recover revisions", { timeout: 15000 }, async () => {
-  await isolated(async (root) => {
+  await isolated("system-prompt-", async (root) => {
     const snapshot = await capturePrompt({ cwd: root }, { model: undefined });
     const editor = await startEditor({ state: async () => ({ ...await loadConfig(), snapshot, applied: null }), save: saveConfig, history: loadRevision });
     try {
@@ -148,7 +136,7 @@ test("authenticated workspace routes assemble both clients, validate saves, dete
 });
 
 test("real SDK previews live inputs before a run and keeps global composition across workspaces", { timeout: 30000 }, async () => {
-  await isolated(async (root) => {
+  await isolated("system-prompt-", async (root) => {
     const requests: { prompt: string; tools: string[] }[] = [];
     const errors: string[] = [];
     let beforeStarts = 0;

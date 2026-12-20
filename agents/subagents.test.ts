@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { isolateAgentDir } from "../tests/isolate.ts";
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, initTheme,
@@ -18,9 +18,7 @@ import { pickPersona } from "./picker.ts";
 const usage = () => ({ input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 
 test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hidden storage", { timeout: 30000 }, async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "golden-ratio-test-"));
-  const prior = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = root;
+  const { root, restore } = await isolateAgentDir("golden-ratio-test-");
   let active = 0;
   let peak = 0;
   const requests: { id?: string; prompt: string; tools: string[]; users: number; last: string }[] = [];
@@ -402,8 +400,6 @@ test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hid
   } finally {
     await agents.close();
     parent.dispose();
-    if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prior;
-    await rm(root, { recursive: true, force: true });
+    await restore();
   }
 });

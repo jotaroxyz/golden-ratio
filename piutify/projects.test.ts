@@ -3,11 +3,11 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs, { type FSWatcher } from "node:fs";
-import promises, { mkdir, mkdtemp, open, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
+import promises, { mkdir, open, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { isolateAgentDir } from "../tests/isolate.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SidebarProjects, type SidebarProject, type SidebarSession } from "./projects.ts";
 
@@ -26,18 +26,12 @@ function context(cwd: string, id = "current", options: { name?: string; file?: s
 
 async function fixture(t: TestContext) {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
-  const agent = await mkdtemp(join(tmpdir(), "piutify-projects-"));
+  const { root: agent, restore } = await isolateAgentDir("piutify-projects-");
   const root = join(agent, "golden-ratio", "piutify");
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agent;
   const stores: SidebarProjects[] = [];
   t.after(async () => {
     try { await Promise.all(stores.map((store) => store.close().catch(() => {}))); }
-    finally {
-      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previous;
-      await rm(agent, { recursive: true, force: true });
-    }
+    finally { await restore(); }
   });
   return {
     agent, root,

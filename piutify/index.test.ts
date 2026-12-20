@@ -1,9 +1,9 @@
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { isolateAgentDir } from "../tests/isolate.ts";
 import { AssistantMessageComponent, UserMessageComponent, SessionManager, initTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, CURSOR_MARKER, stripTerminalSequences, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
@@ -281,9 +281,7 @@ test("terminal canvas restores reported defaults and is idempotent across theme 
 
 test("real theme controller: native theme selection, reload, footer caching and shutdown", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_000_000 });
-  const root = await mkdtemp(join(tmpdir(), "piutify-test-"));
-  const prior = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = root;
+  const { root, restore } = await isolateAgentDir("piutify-test-");
   let manager = SessionManager.create(root, join(root, "sessions"));
   await mkdir(join(root, "golden-ratio"));
   const legacyConfig = { piutify: { palette: "dark", baseTheme: "dark", colorway: "ember-dark", colorwayBase: "system", centerConversation: "yes", conversationWidth: 0 } };
@@ -675,8 +673,6 @@ test("real theme controller: native theme selection, reload, footer caching and 
     controller.dispose();
     setRegisteredThemes([]);
     initTheme("dark");
-    if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prior;
-    await rm(root, { recursive: true, force: true });
+    await restore();
   }
 });

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { isolated } from "./isolate.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import agentsExtension from "../agents/index.ts";
 import { loadPersonas, parsePersona } from "../agents/personas.ts";
@@ -66,19 +66,6 @@ async function beforeAgentStart(events: EventEmitter, options: PromptInputs, con
   for (const listener of events.listeners("before_agent_start")) {
     const result = (listener as BeforeStartHook)({ systemPromptOptions: options }, context);
     if (result instanceof Promise) await result;
-  }
-}
-
-async function isolated(prefix: string, run: (root: string) => Promise<void>): Promise<void> {
-  const root = await mkdtemp(join(tmpdir(), prefix));
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = root;
-  try {
-    await run(root);
-  } finally {
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    await rm(root, { recursive: true, force: true });
   }
 }
 

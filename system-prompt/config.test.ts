@@ -1,25 +1,21 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
+import { isolateAgentDir } from "../tests/isolate.ts";
 import { ConfigError, loadActiveConfig, loadConfig, loadRevision, saveConfig } from "./config.ts";
 import type { PromptConfig, RevisionSummary } from "./model.ts";
 
 let agentDir = "";
-let previousAgentDir: string | undefined;
+let restoreAgentDir: () => Promise<void> = async () => {};
 
 beforeEach(async () => {
-  previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-  agentDir = await mkdtemp(join(tmpdir(), "gr-system-prompt-config-"));
-  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const isolatedDir = await isolateAgentDir("gr-system-prompt-config-");
+  agentDir = isolatedDir.root;
+  restoreAgentDir = isolatedDir.restore;
 });
 
-afterEach(async () => {
-  if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-  else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-  await rm(agentDir, { recursive: true, force: true });
-});
+afterEach(() => restoreAgentDir());
 
 const storagePath = () => join(agentDir, "golden-ratio", "config.json");
 

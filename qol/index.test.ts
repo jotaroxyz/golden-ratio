@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { isolateAgentDirSync } from "../tests/isolate.ts";
 import {
   CustomEditor, initTheme,
   type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolDefinition,
@@ -28,9 +29,7 @@ function prototypeState() {
 }
 
 function fixture(t: TestContext, config?: Record<string, unknown>) {
-  const root = mkdtempSync(join(tmpdir(), "qol-lifecycle-test-"));
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = root;
+  const { root, restore } = isolateAgentDirSync("qol-lifecycle-test-");
   const dataPath = join(root, "golden-ratio");
   const configPath = join(dataPath, "config.json");
   const historyPath = join(dataPath, "qol", "history.jsonl");
@@ -42,9 +41,7 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
     try {
       for (const cleanup of cleanups.reverse()) await cleanup();
     } finally {
-      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previous;
-      rmSync(root, { recursive: true, force: true });
+      restore();
     }
   });
   if (config !== undefined) {

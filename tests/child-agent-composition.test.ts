@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { isolateAgentDir } from "./isolate.ts";
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   ModelRuntime,
@@ -118,9 +117,7 @@ test("child and main persona composition share pipeline selection, section text,
 });
 
 test("real child sessions keep shared persona/tool selection and filter WAKE custom messages", { timeout: 30000 }, async () => {
-  const root = await mkdtemp(join(tmpdir(), "golden-ratio-seams-child-"));
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = root;
+  const { root, restore } = await isolateAgentDir("golden-ratio-seams-child-");
   let agents: Subagents | undefined;
   try {
     const requests: { prompt: string; tools: string[]; wake: boolean; roles: string[] }[] = [];
@@ -212,8 +209,6 @@ test("real child sessions keep shared persona/tool selection and filter WAKE cus
     assert.ok(!sessionTools.includes("subagent"));
   } finally {
     await agents?.close();
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    await rm(root, { recursive: true, force: true });
+    await restore();
   }
 });

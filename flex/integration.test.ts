@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -10,6 +9,7 @@ import {
 	type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { readConfig, updateConfig } from "../config.ts";
+import { isolated } from "../tests/isolate.ts";
 import settings from "../settings/index.ts";
 import flex from "./index.ts";
 import { listProcesses } from "./processes.ts";
@@ -57,20 +57,8 @@ function harness() {
 	};
 }
 
-async function isolated(run: (root: string) => Promise<void>) {
-	const root = await mkdtemp(join(tmpdir(), "flex-integration-"));
-	const previous = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = root;
-	try { await run(root); }
-	finally {
-		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = previous;
-		await rm(root, { recursive: true, force: true });
-	}
-}
-
 test("the bundle manifest exposes one golden-ratio entry", { timeout: 15000 }, async () => {
-	await isolated(async (root) => {
+	await isolated("flex-integration-", async (root) => {
 		const resources = new DefaultResourceLoader({
 			cwd: root, agentDir: root, noContextFiles: true,
 			settingsManager: SettingsManager.inMemory({ packages: [] }),
@@ -84,7 +72,7 @@ test("the bundle manifest exposes one golden-ratio entry", { timeout: 15000 }, a
 });
 
 test("both settings aliases route flex actions and preserve shared config", async () => {
-	await isolated(async () => {
+	await isolated("flex-integration-", async () => {
 		await updateConfig("agents", { persona: "fixture" });
 		await updateConfig("flex", { presence: { enabled: false } });
 		const app = harness();
@@ -115,7 +103,7 @@ test("both settings aliases route flex actions and preserve shared config", asyn
 });
 
 test("a session restart resets shutdown state and publishes the window again", async () => {
-	await isolated(async () => {
+	await isolated("flex-integration-", async () => {
 		const app = harness();
 		await app.emit("session_start");
 		assert.equal(listProcesses().length, 1);
@@ -128,7 +116,7 @@ test("a session restart resets shutdown state and publishes the window again", a
 });
 
 test("json sessions do not publish windows and can save flex config without timers", async () => {
-	await isolated(async (root) => {
+	await isolated("flex-integration-", async (root) => {
 		const app = harness();
 		app.ctx = Object.assign(app.ctx, { mode: "json", hasUI: false });
 		try {

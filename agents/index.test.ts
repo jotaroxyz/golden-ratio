@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { test } from "node:test";
+import { isolateAgentDir } from "../tests/isolate.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type PromptInputs } from "../prompt.ts";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
@@ -17,9 +17,7 @@ function personaFile(prompt: string, tools?: string): string {
 }
 
 test("main persona selection reconciles catalog edits, directory changes, and tool restoration", async () => {
-  const root = await mkdtemp(join(tmpdir(), "golden-ratio-agents-"));
-  const priorAgentDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = root;
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
   const branch = [{ type: "custom", customType: "golden-ratio:persona", data: { name: "writer", previousTools: ["read", "bash", "delegate"] } }];
   const events = new EventEmitter();
   const commands = new Map<string, Command>();
@@ -109,16 +107,12 @@ test("main persona selection reconciles catalog edits, directory changes, and to
     assert.deepEqual(entries.at(-1), { customType: "golden-ratio:persona", data: {} });
     assert.deepEqual(notifications, ["main persona is unavailable: writer"]);
   } finally {
-    if (priorAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = priorAgentDir;
-    await rm(root, { recursive: true, force: true });
+    await restore();
   }
 });
 
 test("a persona that does not narrow tools never restores a stale loadout", async () => {
-  const root = await mkdtemp(join(tmpdir(), "golden-ratio-agents-"));
-  const priorAgentDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = root;
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
   const branch = [{ type: "custom", customType: "golden-ratio:persona", data: { name: "writer" } }];
   const events = new EventEmitter();
   const commands = new Map<string, Command>();
@@ -150,8 +144,6 @@ test("a persona that does not narrow tools never restores a stale loadout", asyn
     await commands.get("persona")!.handler("", ctx);
     assert.deepEqual(activeTools, ["read"], "reloading the catalog must not re-enable tools the user disabled");
   } finally {
-    if (priorAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = priorAgentDir;
-    await rm(root, { recursive: true, force: true });
+    await restore();
   }
 });
