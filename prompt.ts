@@ -129,7 +129,6 @@ export interface ProfileAdapter {
 
 export interface PromptPreviewOptions {
   profile?: ProfilePromptInput;
-  activeTools?: readonly string[];
 }
 
 export interface PromptPipeline {
@@ -240,7 +239,7 @@ function previewFromState(pi: ExtensionAPI, state: PipelineState, base: BuildSys
     upstream.base ??= structuredClone(hostBase);
     retained = retainUpstream(hostBase, upstream.base, upstream.inputs) as BuildSystemPromptOptions;
   }
-  const selectedTools = [...new Set([...(hostBase.selectedTools ?? []), ...(options.activeTools ?? pi.getActiveTools())])];
+  const selectedTools = [...new Set([...(hostBase.selectedTools ?? []), ...pi.getActiveTools()])];
   const target = { ...structuredClone(retained), selectedTools };
   const result = assemblePromptInputs(pi, target, {
     persona: state.personaProvider?.(),

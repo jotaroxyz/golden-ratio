@@ -3,13 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export interface IsolatedAgentDir {
-  readonly root: string;
-  readonly restore: () => Promise<void>;
-}
-
 /** Point PI_CODING_AGENT_DIR at a fresh temporary directory until restore() runs. */
-export async function isolateAgentDir(prefix: string): Promise<IsolatedAgentDir> {
+export async function isolateAgentDir(prefix: string): Promise<{ root: string; restore: () => Promise<void> }> {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = root;
