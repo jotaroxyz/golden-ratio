@@ -5,7 +5,21 @@ export interface ShellEditSummary {
 }
 
 function lineCount(text: string): number {
-  return (text.match(/\r\n|\r|\n/g)?.length ?? 0) + (/[^\r\n]$/.test(text) ? 1 : 0);
+  let lines = 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code === 13) {
+      lines++;
+      if (text.charCodeAt(index + 1) === 10) index++;
+    } else if (code === 10) {
+      lines++;
+    }
+  }
+  if (text.length > 0) {
+    const last = text.charCodeAt(text.length - 1);
+    if (last !== 13 && last !== 10) lines++;
+  }
+  return lines;
 }
 
 function count(summary: ShellEditSummary, key: "added" | "removed", text: string | undefined): void {
@@ -57,48 +71,59 @@ type ShellToken =
   | { kind: "op"; op: string; heredoc?: { marker?: string; body?: string } }
   | { kind: "newline" };
 
+const SHELL_LITERAL_SPECIAL = /['"\\$`*?()[\]{}~]/g;
+const SHELL_LITERAL_DOUBLE_SPECIAL = /["\\$`]/g;
+
 function shellLiteral(word: string | undefined): string | undefined {
   if (word === undefined) return undefined;
-  let out = "";
-  for (let index = 0; index < word.length; index++) {
+  const chunks: string[] = [];
+  let index = 0;
+  while (index < word.length) {
     const char = word[index] ?? "";
     if (char === "'") {
       const end = word.indexOf("'", index + 1);
       if (end < 0) return undefined;
-      out += word.slice(index + 1, end);
-      index = end;
+      chunks.push(word.slice(index + 1, end));
+      index = end + 1;
       continue;
     }
     if (char === '"') {
+      index++;
+      let spanStart = index;
       let closed = false;
-      for (index++; index < word.length; index++) {
-        const next = word[index] ?? "";
+      while (index < word.length) {
+        SHELL_LITERAL_DOUBLE_SPECIAL.lastIndex = index;
+        const match = SHELL_LITERAL_DOUBLE_SPECIAL.exec(word);
+        if (!match) return undefined;
+        const special = match.index;
+        const next = match[0];
         if (next === '"') {
+          if (special > spanStart) chunks.push(word.slice(spanStart, special));
+          index = special + 1;
           closed = true;
           break;
         }
-        if (next === "\\") {
-          const escaped = word[index + 1];
-          if (escaped === undefined) return undefined;
-          if (escaped === "\n") {
-            index++;
-            continue;
-          }
-          if (escaped === "\r" && word[index + 2] === "\n") {
-            index += 2;
-            continue;
-          }
-          if (escaped === "$" || escaped === "`" || escaped === '"' || escaped === "\\") {
-            out += escaped;
-            index++;
-            continue;
-          }
-          out += `\\${escaped}`;
-          index++;
+        if (next === "$" || next === "`") return undefined;
+        if (special > spanStart) chunks.push(word.slice(spanStart, special));
+        const escaped = word[special + 1];
+        if (escaped === undefined) return undefined;
+        if (escaped === "\n") {
+          index = special + 2;
+          spanStart = index;
           continue;
         }
-        if (next === "$" || next === "`") return undefined;
-        out += next;
+        if (escaped === "\r" && word[special + 2] === "\n") {
+          index = special + 3;
+          spanStart = index;
+          continue;
+        }
+        if (escaped === "$" || escaped === "`" || escaped === '"' || escaped === "\\") {
+          chunks.push(escaped);
+        } else {
+          chunks.push(`\\${escaped}`);
+        }
+        index = special + 2;
+        spanStart = index;
       }
       if (!closed) return undefined;
       continue;
@@ -107,21 +132,32 @@ function shellLiteral(word: string | undefined): string | undefined {
       const escaped = word[index + 1];
       if (escaped === undefined) return undefined;
       if (escaped === "\n") {
-        index++;
-        continue;
-      }
-      if (escaped === "\r" && word[index + 2] === "\n") {
         index += 2;
         continue;
       }
-      out += escaped;
-      index++;
+      if (escaped === "\r" && word[index + 2] === "\n") {
+        index += 3;
+        continue;
+      }
+      chunks.push(escaped);
+      index += 2;
       continue;
     }
-    if (char === "$" || char === "`" || /[*?()[\]{}~]/.test(char)) return undefined;
-    out += char;
+    SHELL_LITERAL_SPECIAL.lastIndex = index;
+    const match = SHELL_LITERAL_SPECIAL.exec(word);
+    if (!match) {
+      chunks.push(word.slice(index));
+      break;
+    }
+    const special = match.index;
+    if (special > index) {
+      chunks.push(word.slice(index, special));
+      index = special;
+      continue;
+    }
+    return undefined;
   }
-  return out;
+  return chunks.join("");
 }
 
 function skipCommandSub(command: string, index: number): number {
@@ -155,18 +191,31 @@ function skipCommandSub(command: string, index: number): number {
   return command.length;
 }
 
+const SHELL_WORD_SPECIAL = /[\s|&;<>()'"\\$`]/g;
+const SHELL_DOUBLE_SPECIAL = /["\\$`]/g;
+const SHELL_ANSI_SPECIAL = /['\\]/g;
+const SHELL_BACKTICK_SPECIAL = /[\\`]/g;
+
 function skipBacktick(command: string, index: number): number {
   let cursor = index + 1;
   while (cursor < command.length) {
-    if (command[cursor] === "\\") cursor += 2;
-    else if (command[cursor] === "`") return cursor + 1;
-    else cursor++;
+    SHELL_BACKTICK_SPECIAL.lastIndex = cursor;
+    const match = SHELL_BACKTICK_SPECIAL.exec(command);
+    if (!match) return command.length;
+    if (match[0] === "\\") cursor = match.index + 2;
+    else return match.index + 1;
   }
   return command.length;
 }
 
 function isWordBoundary(char: string | undefined): boolean {
-  return char === undefined || /\s/.test(char) || /[|&;<>()]/.test(char);
+  if (char === undefined) return true;
+  const code = char.charCodeAt(0);
+  if (code === 32 || (code >= 9 && code <= 13)) return true;
+  if (code < 128) {
+    return code === 124 || code === 38 || code === 59 || code === 60 || code === 62 || code === 40 || code === 41;
+  }
+  return /\s/.test(char);
 }
 
 function redirectOpAt(command: string, index: number): { op: string; length: number } | undefined {
@@ -276,9 +325,13 @@ function tokenizeShell(command: string): ShellToken[] {
         continue;
       }
     }
-    if (/[0-9]/.test(char)) {
+    if (char >= "0" && char <= "9") {
       let digitsEnd = index;
-      while (digitsEnd < command.length && /[0-9]/.test(command[digitsEnd] ?? "")) digitsEnd++;
+      while (digitsEnd < command.length) {
+        const digit = command.charCodeAt(digitsEnd);
+        if (digit < 48 || digit > 57) break;
+        digitsEnd++;
+      }
       const redirect = redirectOpAt(command, digitsEnd);
       if (redirect) {
         const op = `${command.slice(index, digitsEnd)}${redirect.op}`;
@@ -290,18 +343,31 @@ function tokenizeShell(command: string): ShellToken[] {
     }
     let cursor = index;
     while (cursor < command.length) {
+      SHELL_WORD_SPECIAL.lastIndex = cursor;
+      const match = SHELL_WORD_SPECIAL.exec(command);
+      if (!match) {
+        cursor = command.length;
+        break;
+      }
+      cursor = match.index;
       const current = command[cursor] ?? "";
       if (isWordBoundary(current)) break;
       if (current === "'") {
-        cursor++;
-        while (cursor < command.length && command[cursor] !== "'") cursor++;
-        if (cursor < command.length) cursor++;
+        const end = command.indexOf("'", cursor + 1);
+        cursor = end < 0 ? command.length : end + 1;
         continue;
       }
       if (current === '"') {
         cursor++;
         while (cursor < command.length) {
-          const inner = command[cursor] ?? "";
+          SHELL_DOUBLE_SPECIAL.lastIndex = cursor;
+          const innerMatch = SHELL_DOUBLE_SPECIAL.exec(command);
+          if (!innerMatch) {
+            cursor = command.length;
+            break;
+          }
+          cursor = innerMatch.index;
+          const inner = innerMatch[0];
           if (inner === "\\") cursor += 2;
           else if (inner === '"') { cursor++; break; }
           else if (inner === "$" && command[cursor + 1] === "(") cursor = skipCommandSub(command, cursor + 1);
@@ -321,9 +387,18 @@ function tokenizeShell(command: string): ShellToken[] {
       if (current === "$" && command[cursor + 1] === "'") {
         cursor += 2;
         while (cursor < command.length) {
-          if (command[cursor] === "\\") cursor += 2;
-          else if (command[cursor] === "'") { cursor++; break; }
-          else cursor++;
+          SHELL_ANSI_SPECIAL.lastIndex = cursor;
+          const ansiMatch = SHELL_ANSI_SPECIAL.exec(command);
+          if (!ansiMatch) {
+            cursor = command.length;
+            break;
+          }
+          if (ansiMatch[0] === "\\") {
+            cursor = ansiMatch.index + 2;
+            continue;
+          }
+          cursor = ansiMatch.index + 1;
+          break;
         }
         continue;
       }
@@ -437,6 +512,8 @@ interface ScriptToken {
   literal?: string;
 }
 
+const NEWLINE_TOKEN: ScriptToken = { kind: "newline", value: "\n" };
+
 interface ScriptValue {
   kind: "text" | "path" | "handle" | "other" | "ref";
   text?: string;
@@ -447,6 +524,31 @@ interface ScriptValue {
 const JS_REGEX_KEYWORDS = new Set([
   "return", "throw", "case", "delete", "void", "typeof", "instanceof", "in", "of", "yield", "await", "new", "else", "do",
 ]);
+const SCRIPT_NUMBER = /(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?|\.\d[\d_]*(?:[eE][+-]?\d+)?)/y;
+const PYTHON_OP = /(?:\*\*=|\/\/=|>>=|<<=|:=|->|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|==|!=|<=|>=|\/\/|\*\*|<<|>>)/y;
+const PYTHON_STRING_PREFIX = /([rRbBuUfF]{1,2})(?=['"])/y;
+const JS_OP = /(?:===|!==|>>>|\*\*=|>>=|<<=|&&=|\|\|=|\?\?=|=>|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|==|!=|<=|>=|&&|\|\||\?\?|\?\.|\.\.\.|\+\+|--|\*\*|<<|>>)/y;
+const PYTHON_PREFIX_KEYWORDS = new Set(["await", "not"]);
+const JS_PREFIX_KEYWORDS = new Set(["await", "new", "yield", "void", "delete", "typeof"]);
+const PREFIX_PUNCT = new Set(["+", "-", "!", "~"]);
+const BINARY_OPERATORS = new Set([
+  "+", "-", "*", "/", "%", "**", "==", "===", "!=", "!==", "<", ">", "<=", ">=", "&&", "||", "??", "&", "|", "^", "<<", ">>", "=>",
+]);
+const WORD_OPERATORS = new Set(["and", "or", "in", "is", "if", "else", "as"]);
+const ASSIGNMENT_OPERATORS = new Set(["=", "+=", "-=", "*=", "/=", "%="]);
+const ARG_STOP = new Set([",", ")"]);
+const PAREN_STOP = new Set([")"]);
+const WITH_STOP = new Set(["as", ",", ":", "\n", ";"]);
+const STATEMENT_STOP = new Set(["\n", ";", ":", ",", ")", "]", "}"]);
+const ASSIGNMENT_STOP = new Set(["\n", ";"]);
+
+function isIdentifierStartCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+}
+
+function isIdentifierPartCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 95 || code === 36;
+}
 
 function lexPython(source: string): ScriptToken[] {
   const tokens: ScriptToken[] = [];
@@ -454,15 +556,16 @@ function lexPython(source: string): ScriptToken[] {
   while (index < source.length) {
     const char = source[index] ?? "";
     if (char === " " || char === "\t" || char === "\r") { index++; continue; }
-    if (char === "\n") { tokens.push({ kind: "newline", value: "\n" }); index++; continue; }
+    if (char === "\n") { tokens.push(NEWLINE_TOKEN); index++; continue; }
     if (char === "#") {
       while (index < source.length && source[index] !== "\n") index++;
       continue;
     }
     let prefix = "";
     let isStringStart = char === "'" || char === '"';
-    if (!isStringStart) {
-      const prefixMatch = /^([rRbBuUfF]{1,2})(?=['"])/.exec(source.slice(index, index + 4));
+    if (!isStringStart && "rRbBuUfF".includes(char)) {
+      PYTHON_STRING_PREFIX.lastIndex = index;
+      const prefixMatch = PYTHON_STRING_PREFIX.exec(source);
       if (prefixMatch) {
         prefix = prefixMatch[1] ?? "";
         isStringStart = true;
@@ -493,20 +596,24 @@ function lexPython(source: string): ScriptToken[] {
       tokens.push({ kind: "string", value: body, ...(literal === undefined ? {} : { literal }) });
       continue;
     }
-    if (/[A-Za-z_$]/.test(char)) {
+    if (isIdentifierStartCode(char.charCodeAt(0))) {
       let end = index + 1;
-      while (end < source.length && /[\w$]/.test(source[end] ?? "")) end++;
+      while (end < source.length && isIdentifierPartCode(source.charCodeAt(end))) end++;
       tokens.push({ kind: "id", value: source.slice(index, end) });
       index = end;
       continue;
     }
-    const number = /^(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?|\.\d[\d_]*(?:[eE][+-]?\d+)?)/.exec(source.slice(index));
-    if (number) {
-      tokens.push({ kind: "number", value: number[0] });
-      index += number[0].length;
-      continue;
+    if (char === "." || (char >= "0" && char <= "9")) {
+      SCRIPT_NUMBER.lastIndex = index;
+      const number = SCRIPT_NUMBER.exec(source);
+      if (number) {
+        tokens.push({ kind: "number", value: number[0] });
+        index += number[0].length;
+        continue;
+      }
     }
-    const op = /^(?:\*\*=|\/\/=|>>=|<<=|:=|->|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|==|!=|<=|>=|\/\/|\*\*|<<|>>)/.exec(source.slice(index, index + 3));
+    PYTHON_OP.lastIndex = index;
+    const op = PYTHON_OP.exec(source);
     if (op) {
       tokens.push({ kind: "punct", value: op[0] });
       index += op[0].length;
@@ -558,7 +665,7 @@ function lexJavaScript(source: string): ScriptToken[] {
   while (index < source.length) {
     const char = source[index] ?? "";
     if (char === " " || char === "\t" || char === "\r") { index++; continue; }
-    if (char === "\n") { tokens.push({ kind: "newline", value: "\n" }); index++; continue; }
+    if (char === "\n") { tokens.push(NEWLINE_TOKEN); index++; continue; }
     if (source.startsWith("//", index)) {
       while (index < source.length && source[index] !== "\n") index++;
       continue;
@@ -619,26 +726,34 @@ function lexJavaScript(source: string): ScriptToken[] {
       }
       if (closed) {
         cursor++;
-        while (cursor < source.length && /[a-z]/i.test(source[cursor] ?? "")) cursor++;
+        while (cursor < source.length) {
+          const code = source.charCodeAt(cursor);
+          if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) cursor++;
+          else break;
+        }
         tokens.push({ kind: "regex", value: source.slice(index, cursor) });
         index = cursor;
         continue;
       }
     }
-    if (/[A-Za-z_$]/.test(char)) {
+    if (isIdentifierStartCode(char.charCodeAt(0))) {
       let end = index + 1;
-      while (end < source.length && /[\w$]/.test(source[end] ?? "")) end++;
+      while (end < source.length && isIdentifierPartCode(source.charCodeAt(end))) end++;
       tokens.push({ kind: "id", value: source.slice(index, end) });
       index = end;
       continue;
     }
-    const number = /^(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?|\.\d[\d_]*(?:[eE][+-]?\d+)?)/.exec(source.slice(index));
-    if (number) {
-      tokens.push({ kind: "number", value: number[0] });
-      index += number[0].length;
-      continue;
+    if (char === "." || (char >= "0" && char <= "9")) {
+      SCRIPT_NUMBER.lastIndex = index;
+      const number = SCRIPT_NUMBER.exec(source);
+      if (number) {
+        tokens.push({ kind: "number", value: number[0] });
+        index += number[0].length;
+        continue;
+      }
     }
-    const op = /^(?:===|!==|>>>|\*\*=|>>=|<<=|&&=|\|\|=|\?\?=|=>|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|==|!=|<=|>=|&&|\|\||\?\?|\?\.|\.\.\.|\+\+|--|\*\*|<<|>>)/.exec(source.slice(index, index + 4));
+    JS_OP.lastIndex = index;
+    const op = JS_OP.exec(source);
     if (op) {
       tokens.push({ kind: "punct", value: op[0] });
       index += op[0].length;
@@ -780,9 +895,9 @@ class ScriptAnalyzer {
       if (token.kind === "punct" && token.value === ",") { this.pos++; continue; }
       if (token.kind === "id" && this.peek(1)?.kind === "punct" && this.peek(1)?.value === "=") {
         this.pos += 2;
-        args.push(this.parseExpression(new Set([",", ")"])));
+        args.push(this.parseExpression(ARG_STOP));
       } else {
-        args.push(this.parseExpression(new Set([",", ")"])));
+        args.push(this.parseExpression(ARG_STOP));
       }
       const next = this.peek();
       if (next?.kind === "punct" && next.value === ",") { this.pos++; continue; }
@@ -798,12 +913,11 @@ class ScriptAnalyzer {
       const token = this.tokens[this.pos];
       if (!token) break;
       if (token.kind === "id" &&
-          (this.python ? ["await", "not"].includes(token.value)
-            : ["await", "new", "yield", "void", "delete", "typeof"].includes(token.value))) {
+          (this.python ? PYTHON_PREFIX_KEYWORDS.has(token.value) : JS_PREFIX_KEYWORDS.has(token.value))) {
         this.pos++;
         continue;
       }
-      if (token.kind === "punct" && ["+", "-", "!", "~"].includes(token.value)) {
+      if (token.kind === "punct" && PREFIX_PUNCT.has(token.value)) {
         this.pos++;
         continue;
       }
@@ -834,7 +948,7 @@ class ScriptAnalyzer {
         this.pos++;
         return { kind: "other" };
       }
-      const value = this.parseExpression(new Set([")"]));
+      const value = this.parseExpression(PAREN_STOP);
       if (this.peek()?.kind === "punct" && this.peek()?.value === ")") this.pos++;
       return value;
     }
@@ -887,8 +1001,8 @@ class ScriptAnalyzer {
         this.pos++;
         continue;
       }
-      if (token.kind === "punct" && ["+", "-", "*", "/", "%", "**", "==", "===", "!=", "!==", "<", ">", "<=", ">=", "&&", "||", "??", "&", "|", "^", "<<", ">>", "=>"].includes(token.value) ||
-          (token.kind === "id" && ["and", "or", "in", "is", "if", "else", "as"].includes(token.value))) {
+      if ((token.kind === "punct" && BINARY_OPERATORS.has(token.value)) ||
+          (token.kind === "id" && WORD_OPERATORS.has(token.value))) {
         const op = token.value;
         this.pos++;
         if (stops.has(op)) break;
@@ -909,7 +1023,7 @@ class ScriptAnalyzer {
   private parseWith(): void {
     this.pos++;
     while (this.pos < this.tokens.length) {
-      const value = this.parseExpression(new Set(["as", ",", ":", "\n", ";"]));
+      const value = this.parseExpression(WITH_STOP);
       if (this.peek()?.kind === "id" && this.peek()?.value === "as") {
         this.pos++;
         const alias = this.peek();
@@ -950,7 +1064,7 @@ class ScriptAnalyzer {
         continue;
       }
       const before = this.pos;
-      this.parseExpression(new Set(["\n", ";", ":", ",", ")", "]", "}"]));
+      this.parseExpression(STATEMENT_STOP);
       if (this.pos === before) this.pos++;
     }
     if (this.targets.size === 0) return undefined;
@@ -960,18 +1074,18 @@ class ScriptAnalyzer {
 
   private isAssignmentAt(index: number): boolean {
     const next = this.tokens[index + 1];
-    return next?.kind === "punct" && (next.value === "=" || next.value === "+=" || next.value === "-=" || next.value === "*=" || next.value === "/=" || next.value === "%=");
+    return next?.kind === "punct" && ASSIGNMENT_OPERATORS.has(next.value);
   }
 
   private parseAssignment(): void {
     const nameToken = this.peek();
     if (!nameToken || nameToken.kind !== "id") return;
     const opToken = this.peek(1);
-    if (!opToken || opToken.kind !== "punct" || !["=", "+=", "-=", "*=", "/=", "%="].includes(opToken.value)) return;
+    if (!opToken || opToken.kind !== "punct" || !ASSIGNMENT_OPERATORS.has(opToken.value)) return;
     const name = nameToken.value;
     const op = opToken.value;
     this.pos += 2;
-    const value = this.parseExpression(new Set(["\n", ";"]));
+    const value = this.parseExpression(ASSIGNMENT_STOP);
     if (op === "=") {
       this.bindings.set(name, value);
       return;
@@ -987,7 +1101,12 @@ class ScriptAnalyzer {
   }
 }
 
+function hasWriteApi(source: string): boolean {
+  return source.includes("open") || source.includes("write") || source.includes("append");
+}
+
 function scriptSummary(source: string, python: boolean): ShellEditSummary | undefined {
+  if (!hasWriteApi(source)) return undefined;
   return new ScriptAnalyzer(source, python).run();
 }
 
@@ -1021,20 +1140,26 @@ function parseSubstitutions(expression: string, perl: boolean): { added?: string
       const closing = delimiterPair[delimiter];
       const readPart = (start: number, expectedClosing: string, escapeDelimiter: string): { text: string; next: number } | undefined => {
         let cursor = start;
-        let text = "";
+        let spanStart = start;
+        const chunks: string[] = [];
+        const closingCode = expectedClosing.charCodeAt(0);
         while (cursor < expression.length) {
-          const current = expression[cursor] ?? "";
-          if (current === "\\") {
-            const next = expression[cursor + 1];
-            if (next === undefined) return undefined;
-            if (next === escapeDelimiter || next === expectedClosing) text += next;
-            else text += `\\${next}`;
+          const code = expression.charCodeAt(cursor);
+          if (code === 92) {
+            if (cursor > spanStart) chunks.push(expression.slice(spanStart, cursor));
+            const escaped = expression[cursor + 1];
+            if (escaped === undefined) return undefined;
+            if (escaped === escapeDelimiter || escaped === expectedClosing) chunks.push(escaped);
+            else chunks.push(`\\${escaped}`);
             cursor += 2;
+            spanStart = cursor;
             continue;
           }
-          if (current === expectedClosing) return { text, next: cursor + 1 };
-          if (current === "\n") return undefined;
-          text += current;
+          if (code === closingCode) {
+            if (cursor > spanStart) chunks.push(expression.slice(spanStart, cursor));
+            return { text: chunks.join(""), next: cursor + 1 };
+          }
+          if (code === 10) return undefined;
           cursor++;
         }
         return undefined;
@@ -1251,13 +1376,40 @@ function inPlaceTextEdit(command: TextEditCommand): ShellEditSummary | undefined
 }
 
 
+const PATCH_HEADER_PREFIXES = ["*** Update File: ", "*** Add File: ", "*** Delete File: "];
+
 function patchSummary(patch: string | undefined): ShellEditSummary {
   if (patch === undefined || !patch.startsWith("*** Begin Patch")) return {};
-  const paths = [...patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)\r?$/gm)].map((match) => match[1]);
-  const result: ShellEditSummary = paths.length === 1 && paths[0] !== undefined ? { path: paths[0].trim() } : {};
-  for (const match of patch.matchAll(/^([+-])/gm)) {
-    if (match[1] === "+") result.added = (result.added ?? 0) + 1;
-    else result.removed = (result.removed ?? 0) + 1;
+  const result: ShellEditSummary = {};
+  let pathCount = 0;
+  let singlePath: string | undefined;
+  let lineStart = 0;
+  while (lineStart < patch.length) {
+    let lineEnd = lineStart;
+    while (lineEnd < patch.length) {
+      const code = patch.charCodeAt(lineEnd);
+      if (code === 10 || code === 13 || code === 8232 || code === 8233) break;
+      lineEnd++;
+    }
+    if (patch.charCodeAt(lineStart) === 43) {
+      result.added = (result.added ?? 0) + 1;
+    } else if (patch.charCodeAt(lineStart) === 45) {
+      result.removed = (result.removed ?? 0) + 1;
+    } else if (patch.startsWith("*** ", lineStart)) {
+      for (const prefix of PATCH_HEADER_PREFIXES) {
+        if (patch.startsWith(prefix, lineStart) && lineStart + prefix.length < lineEnd) {
+          pathCount++;
+          singlePath = patch.slice(lineStart + prefix.length, lineEnd);
+          break;
+        }
+      }
+    }
+    if (lineEnd >= patch.length) break;
+    const code = patch.charCodeAt(lineEnd);
+    lineStart = lineEnd + (code === 13 && patch.charCodeAt(lineEnd + 1) === 10 ? 2 : 1);
+  }
+  if (pathCount === 1 && singlePath !== undefined) {
+    return { path: singlePath.trim(), ...result };
   }
   return result;
 }
@@ -1274,12 +1426,12 @@ function summarizeCommand(parsed: ParsedCommand): ShellEditSummary | undefined {
     const source = body ?? shellLiteral(raw);
     const candidate = source ?? (raw?.startsWith('"') ? raw.slice(1, -1) : undefined);
     if (candidate !== undefined) {
-      script = scriptSummary(candidate, python);
-      if (
-        script !== undefined &&
-        (source === undefined || (body !== undefined && !/^['"]/.test(marker) && /[$`\\]/.test(body)))
-      ) {
-        script = {};
+      const expandedHeredoc = body !== undefined && !/^['"]/.test(marker) && /[$`\\]/.test(body);
+      if (expandedHeredoc) {
+        script = hasWriteApi(body) ? {} : undefined;
+      } else {
+        script = scriptSummary(candidate, python);
+        if (script !== undefined && source === undefined) script = {};
       }
     }
   }

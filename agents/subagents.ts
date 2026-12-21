@@ -10,7 +10,7 @@ import { atomicWriteFileSync } from "../fs.ts";
 import { hostAuthPath, hostModelsPath, subagentDir } from "../paths.ts";
 import {
   ASSISTANT_ROLE, CHILD_STATE, WAKE, childIndexOf, customEntryOf, entryTimestamp, isChildState,
-  isMessageEntry, lastCustomEntryData, type ChildIndex, type ChildState,
+  isMessageEntry, type ChildIndex, type ChildState,
 } from "../session.ts";
 import { usePromptPipeline } from "../prompt.ts";
 import { isRecord } from "../util.ts";
@@ -166,17 +166,21 @@ function isAssistantPart(part: unknown): part is AssistantPart {
   return false;
 }
 
-function assistantParts(message: unknown): AssistantPart[] {
-  if (!isRecord(message) || !Array.isArray(message.content)) return [];
-  return message.content.filter(isAssistantPart);
-}
-
 function assistantOutput(message: unknown): string {
-  return assistantParts(message).flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+  if (!isRecord(message) || !Array.isArray(message.content)) return "";
+  const texts: string[] = [];
+  for (const part of message.content) {
+    if (isAssistantPart(part) && part.type === "text") texts.push(part.text);
+  }
+  return texts.join("\n");
 }
 
 function assistantHasToolCall(message: unknown): boolean {
-  return assistantParts(message).some((part) => part.type === "toolCall");
+  if (!isRecord(message) || !Array.isArray(message.content)) return false;
+  for (const part of message.content) {
+    if (isAssistantPart(part) && part.type === "toolCall") return true;
+  }
+  return false;
 }
 
 function waitForRetry(delayMs: number, signal: AbortSignal, closing: () => boolean): Promise<boolean> {
@@ -204,6 +208,8 @@ export class Subagents {
   private providers = new Map<string, { native: unknown; config: unknown }>();
   private closing = false;
   private parentPromptOptions?: BuildSystemPromptOptions;
+  private composition?: { manager: unknown; sessionId: unknown; cwd: string | undefined; value: ParentComposition };
+  private seenEntries = new WeakMap<Child, number>();
 
   constructor(
     private pi: ExtensionAPI,
@@ -213,6 +219,7 @@ export class Subagents {
     const on = (pi as unknown as { on?: unknown }).on;
     if (typeof on === "function") {
       (on as (this: unknown, event: string, handler: (event: unknown) => void) => unknown).call(pi, "before_agent_start", (event) => {
+        this.composition = undefined;
         if (!isRecord(event) || !isRecord(event.systemPromptOptions)) return;
         this.parentPromptOptions = event.systemPromptOptions as unknown as BuildSystemPromptOptions;
       });
@@ -232,6 +239,7 @@ export class Subagents {
 
   private changed(child: Child): void {
     child.revision++;
+    this.seenEntries.set(child, child.manager.getEntryCount());
     this.notify();
   }
 
@@ -252,9 +260,42 @@ export class Subagents {
     return SessionManager.open(path, dirname(path));
   }
 
+  private childStateFromBranch(stored: ChildIndex, branch: readonly unknown[]): ChildState {
+    const latestEntry = branch.findLast((entry) => customEntryOf(entry, CHILD_STATE) !== undefined);
+    const latest = latestEntry === undefined ? undefined : customEntryOf(latestEntry, CHILD_STATE)?.data;
+    const state: ChildState = isChildState(latest) ? { ...latest } : { ...stored, status: "idle" };
+    if (state.status === "running") {
+      Object.assign(state, { status: "interrupted", finishedAt: entryTimestamp(branch.at(-1)) || state.startedAt });
+    } else if (state.status !== "idle" && state.finishedAt === undefined) {
+      state.finishedAt = entryTimestamp(branch.at(-1)) || state.startedAt;
+    }
+    if (state.lastToolAt === undefined) {
+      const toolEntry = branch.findLast((item) =>
+        isMessageEntry(item) && item.message.role === ASSISTANT_ROLE && assistantHasToolCall(item.message));
+      if (isMessageEntry(toolEntry) && isRecord(toolEntry.message) && typeof toolEntry.message.timestamp === "number" && Number.isFinite(toolEntry.message.timestamp)) {
+        state.lastToolAt = toolEntry.message.timestamp;
+      }
+    }
+    return state;
+  }
+
+  private adoptChild(existing: Child, state: ChildState, sessionFile: string, manager: SessionManager): void {
+    if (existing.session && existing.manager !== manager) {
+      try { existing.session.dispose(); } catch { /* session disposal is best effort */ }
+      existing.session = undefined;
+    }
+    const keep = new Set(["manager", "session", "streaming", "run", "revision"]);
+    for (const key of Object.keys(existing)) {
+      if (!(key in state) && !keep.has(key)) delete (existing as unknown as Record<string, unknown>)[key];
+    }
+    Object.assign(existing, state, { sessionFile, manager, streaming: undefined });
+    existing.revision++;
+  }
+
   restore(): void {
     const ctx = this.context();
     this.closing = false;
+    this.composition = undefined;
     const previous = this.children;
     const next = new Map<string, Child>();
     const indexes = new Map<string, ChildIndex>();
@@ -264,6 +305,21 @@ export class Subagents {
       if (index && (sessionId ??= ctx.sessionManager.getSessionId()) === index.parentId) indexes.set(index.id, index);
     }
     for (const stored of indexes.values()) {
+      const existing = previous.get(stored.id);
+      if (existing && existing.sessionFile === stored.sessionFile && existing.manager.getSessionFile() === stored.sessionFile) {
+        const manager = existing.manager;
+        const count = manager.getEntryCount();
+        if (existing.run || this.seenEntries.get(existing) === count) {
+          this.seenEntries.set(existing, count);
+          next.set(stored.id, existing);
+          continue;
+        }
+        const state = this.childStateFromBranch(stored, manager.getBranch());
+        this.adoptChild(existing, state, stored.sessionFile, manager);
+        this.seenEntries.set(existing, count);
+        next.set(stored.id, existing);
+        continue;
+      }
       const manager = existsSync(stored.sessionFile)
         ? SessionManager.open(stored.sessionFile, dirname(stored.sessionFile))
         : this.recreateChildSession(ctx, stored);
@@ -271,36 +327,19 @@ export class Subagents {
       if (sessionFile !== stored.sessionFile) {
         this.pi.appendEntry(CHILD_STATE, { id: stored.id, parentId: stored.parentId, persona: stored.persona, sessionFile });
       }
-      const branch = manager.getBranch();
-      const latest = lastCustomEntryData(branch, CHILD_STATE);
-      const state: ChildState = isChildState(latest) ? { ...latest } : { ...stored, status: "idle" };
-      if (state.status === "running") {
-        Object.assign(state, { status: "interrupted", finishedAt: entryTimestamp(branch.at(-1)) || state.startedAt });
-      } else if (state.status !== "idle" && state.finishedAt === undefined) {
-        state.finishedAt = entryTimestamp(branch.at(-1)) || state.startedAt;
+      const state = this.childStateFromBranch(stored, manager.getBranch());
+      const child = existing ?? { ...state, sessionFile, manager, revision: 1 };
+      if (existing) this.adoptChild(existing, state, sessionFile, manager);
+      next.set(stored.id, child);
+      this.seenEntries.set(child, manager.getEntryCount());
+    }
+    for (const [id, child] of previous) {
+      if (next.has(id)) continue;
+      if (child.session) {
+        try { child.session.dispose(); } catch { /* session disposal is best effort */ }
+        child.session = undefined;
       }
-      const toolEntry = state.lastToolAt === undefined
-        ? branch.findLast((item) => isMessageEntry(item) && item.message.role === ASSISTANT_ROLE && assistantHasToolCall(item.message))
-        : undefined;
-      if (isMessageEntry(toolEntry) && isRecord(toolEntry.message) && typeof toolEntry.message.timestamp === "number" && Number.isFinite(toolEntry.message.timestamp)) {
-        state.lastToolAt = toolEntry.message.timestamp;
-      }
-      const existing = previous.get(state.id);
-      if (existing) {
-        if (existing.session && existing.manager !== manager) {
-          try { existing.session.dispose(); } catch { /* session disposal is best effort */ }
-          existing.session = undefined;
-        }
-        const keep = new Set(["manager", "session", "streaming", "run", "revision"]);
-        for (const key of Object.keys(existing)) {
-          if (!(key in state) && !keep.has(key)) delete (existing as unknown as Record<string, unknown>)[key];
-        }
-        Object.assign(existing, state, { sessionFile, manager, streaming: undefined });
-        existing.revision++;
-        next.set(state.id, existing);
-      } else {
-        next.set(state.id, { ...state, sessionFile, manager, revision: 1 });
-      }
+      if (child.run) void child.run.cancel().catch(() => {});
     }
     this.children = next;
     this.notify();
@@ -407,6 +446,19 @@ export class Subagents {
     }
   }
 
+  private snapshotParentComposition(ctx: ExtensionContext): ParentComposition {
+    const manager = ctx.sessionManager as unknown;
+    const sessionId = attempt(() => {
+      const getter = (manager as { getSessionId?: () => unknown } | undefined)?.getSessionId;
+      return typeof getter === "function" ? getter.call(manager) : undefined;
+    });
+    const cached = this.composition;
+    if (cached && cached.manager === manager && cached.sessionId === sessionId && cached.cwd === ctx.cwd) return cached.value;
+    const value = this.parentComposition(ctx);
+    this.composition = { manager, sessionId, cwd: ctx.cwd, value };
+    return value;
+  }
+
   private parentComposition(ctx: ExtensionContext): ParentComposition {
     const loader = findParentLoader(ctx) ?? findParentLoader(this.pi);
     const options = promptOptionsOf(ctx) ?? this.parentPromptOptions;
@@ -446,11 +498,11 @@ export class Subagents {
         }
       }
     }
+    const allTools = hostCall(ctx, this.pi, "getAllTools");
     if (!result.exactExtensions) {
       const paths = new Set<string>();
-      const tools = hostCall(ctx, this.pi, "getAllTools");
-      if (Array.isArray(tools)) {
-        for (const tool of tools) if (isRecord(tool)) extensionPathFromInfo(tool.sourceInfo, ctx.cwd, paths);
+      if (Array.isArray(allTools)) {
+        for (const tool of allTools) if (isRecord(tool)) extensionPathFromInfo(tool.sourceInfo, ctx.cwd, paths);
       }
       const commands = hostCall(ctx, this.pi, "getCommands");
       if (Array.isArray(commands)) {
@@ -470,7 +522,6 @@ export class Subagents {
         result.appendSystemPrompt = options.appendSystemPrompt ? [options.appendSystemPrompt] : [];
       }
     }
-    const allTools = hostCall(ctx, this.pi, "getAllTools");
     if (Array.isArray(allTools)) {
       const names = allTools.flatMap((tool) => isRecord(tool) && typeof tool.name === "string" ? [tool.name] : []);
       result.allowedTools = [...new Set(names)];
@@ -496,7 +547,7 @@ export class Subagents {
     if (child.session) return child.session;
     const ctx = this.context();
     const composition = subagentComposition(child.persona);
-    const parent = this.parentComposition(ctx);
+    const parent = this.snapshotParentComposition(ctx);
     const settingsManager = SettingsManager.inMemory(
       { ...(parent.settings ?? this.pi.getSettings()), cacheWarming: "off" },
       { projectTrusted: parent.projectTrusted ?? ctx.isProjectTrusted() },
@@ -518,22 +569,22 @@ export class Subagents {
     const contextFiles = parent.contextFiles;
     if (contextFiles) {
       loaderOptions.noContextFiles = true;
-      loaderOptions.agentsFilesOverride = () => ({ agentsFiles: contextFiles.map((file) => ({ ...file })) });
+      loaderOptions.agentsFilesOverride = () => ({ agentsFiles: contextFiles });
     }
     const skills = parent.skills;
     if (skills) {
       loaderOptions.noSkills = true;
-      loaderOptions.skillsOverride = () => ({ skills: cloneSkills(skills), diagnostics: [] });
+      loaderOptions.skillsOverride = () => ({ skills, diagnostics: [] });
     }
     const prompts = parent.prompts;
     if (prompts) {
       loaderOptions.noPromptTemplates = true;
-      loaderOptions.promptsOverride = () => ({ prompts: clonePrompts(prompts), diagnostics: [] });
+      loaderOptions.promptsOverride = () => ({ prompts, diagnostics: [] });
     }
     const systemPrompt = parent.systemPrompt;
     if (systemPrompt !== undefined) loaderOptions.systemPromptOverride = () => systemPrompt;
     const appendSystemPrompt = parent.appendSystemPrompt;
-    if (appendSystemPrompt) loaderOptions.appendSystemPromptOverride = () => [...appendSystemPrompt];
+    if (appendSystemPrompt) loaderOptions.appendSystemPromptOverride = () => appendSystemPrompt;
     const resources = new DefaultResourceLoader(loaderOptions);
     await resources.reload();
     if (resources.getExtensions().errors.length) {
@@ -575,7 +626,7 @@ export class Subagents {
     session.subscribe((event) => {
       if (event.type === "tool_execution_start") {
         child.lastToolAt = Date.now();
-        try { this.save(child); } catch { this.changed(child); }
+        this.changed(child);
       } else {
         if ((event.type === "message_start" || event.type === "message_update") && event.message.role === ASSISTANT_ROLE) child.streaming = event.message;
         else if (event.type === "message_end") child.streaming = undefined;
@@ -602,14 +653,17 @@ export class Subagents {
         await session.sendCustomMessage({ customType: WAKE, content: "", display: false }, { triggerTurn: true });
         taskSent = true;
       }
-      const last: unknown = child.manager.getEntries()
-        .slice(entryCount)
-        .flatMap((item) => {
-          if (!isMessageEntry(item)) return [];
-          const message: unknown = item.message;
-          return isRecord(message) && message.role === ASSISTANT_ROLE ? [message] : [];
-        })
-        .at(-1);
+      const entries = child.manager.getEntries();
+      let last: unknown;
+      for (let index = entries.length - 1; index >= entryCount; index--) {
+        const item = entries[index];
+        if (!isMessageEntry(item)) continue;
+        const message: unknown = item.message;
+        if (isRecord(message) && message.role === ASSISTANT_ROLE) {
+          last = message;
+          break;
+        }
+      }
       const output = assistantOutput(last);
       outcome = { status: "done", output };
       if (isRecord(last) && last.stopReason === "error") {
@@ -632,6 +686,7 @@ export class Subagents {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.composition = undefined;
     await Promise.all(this.list().map(async (child) => {
       const run = child.run;
       if (run) await run.cancel().catch(() => {}).then(() => run.result.catch(() => {}));

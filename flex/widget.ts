@@ -16,12 +16,15 @@ const NO_STORE_JSON = { "content-type": "application/json; charset=utf-8", "cach
  * format them itself. Served from the last presence-refresh snapshot, so a
  * request never waits on a session scan.
  */
-export function buildWidgetPayload(context: VariableContext): Record<string, unknown> {
+export function buildWidgetPayload(
+	context: VariableContext,
+	variables: Record<string, string> = buildVariables(context),
+): Record<string, unknown> {
 	const { stats, session } = context;
 	const rate = cacheHitRate(stats);
 	const updatedAt = new Date(stats.updatedAt).toISOString();
 	return {
-		...buildVariables(context),
+		...variables,
 		stats: {
 			today: { ...stats.today },
 			week: { ...stats.week },
@@ -52,7 +55,7 @@ export function buildWidgetPayload(context: VariableContext): Record<string, unk
  * the ?key= check here is the only auth on that public URL.
  */
 export async function startWidgetServer(options: { port: number; key: string; onError?: (error: unknown) => void }) {
-	let snapshot: unknown;
+	let snapshot: { body: string; headers: Record<string, string> } | undefined;
 	let closed = false;
 	const expectedKey = Buffer.from(options.key);
 
@@ -63,10 +66,13 @@ export async function startWidgetServer(options: { port: number; key: string; on
 			const denied = url.pathname !== WIDGET_PATH ? [404, "not found"] as const
 				: !provided || Buffer.byteLength(provided) !== expectedKey.length || !timingSafeEqual(Buffer.from(provided), expectedKey) ? [401, "unauthorized"] as const
 				: req.method !== "GET" && req.method !== "HEAD" ? [405, "method not allowed"] as const
-				: snapshot === undefined ? [503, "warming up"] as const : undefined;
+				: undefined;
 			if (denied) return json(res, denied[0], { error: denied[1] });
-			if (req.method === "HEAD") return void res.writeHead(200, NO_STORE_JSON).end();
-			json(res, 200, snapshot);
+			const current = snapshot;
+			if (!current) return json(res, 503, { error: "warming up" });
+			if (req.method === "HEAD") return void res.writeHead(200, current.headers).end();
+			res.writeHead(200, current.headers);
+			res.end(current.body);
 		} catch {
 			if (!res.headersSent) json(res, 500, { error: "internal server error" });
 			else res.destroy();
@@ -102,7 +108,14 @@ export async function startWidgetServer(options: { port: number; key: string; on
 	return {
 		port: address && typeof address === "object" ? address.port : options.port,
 		key: options.key,
-		setSnapshot: (next: unknown) => void (snapshot = next),
+		setSnapshot: (next: unknown) => {
+			if (next === undefined) {
+				snapshot = undefined;
+				return;
+			}
+			const body = JSON.stringify(next);
+			snapshot = { body, headers: { ...NO_STORE_JSON, "content-length": String(Buffer.byteLength(body)) } };
+		},
 		close,
 		closed: () => closed,
 	};

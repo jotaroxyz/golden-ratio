@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -24,7 +25,7 @@ export async function mapConcurrent<T, R>(items: readonly T[], concurrency: numb
 export async function listSessionFiles(dirs: readonly string[]): Promise<SessionFile[]> {
 	const seen = new Set<string>();
 	const files = new Map<string, SessionFile>();
-	const walk = async (rawPath: string): Promise<void> => {
+	async function walkEntry(rawPath: string): Promise<void> {
 		try {
 			const canonical = await realpath(rawPath);
 			const info = await stat(canonical);
@@ -32,18 +33,39 @@ export async function listSessionFiles(dirs: readonly string[]): Promise<Session
 				if (canonical.endsWith(".jsonl")) files.set(canonical, { path: canonical, size: info.size, mtimeMs: info.mtimeMs });
 				return;
 			}
-			if (!info.isDirectory() || seen.has(canonical)) return;
-			seen.add(canonical);
-			const entries = await readdir(canonical, { withFileTypes: true });
-			await mapConcurrent(
-				entries.filter((entry) => !entry.isFile() || entry.name.endsWith(".jsonl")).map((entry) => join(canonical, entry.name)),
-				READ_CONCURRENCY,
-				walk,
-			);
+			if (info.isDirectory()) await walkDirectory(canonical);
 		} catch {
 			// sessions can disappear during a scan.
 		}
-	};
-	await mapConcurrent(dirs, READ_CONCURRENCY, walk);
+	}
+	async function walkDirectory(canonical: string): Promise<void> {
+		if (seen.has(canonical)) return;
+		seen.add(canonical);
+		let entries: Dirent[];
+		try {
+			entries = await readdir(canonical, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		await mapConcurrent(entries, READ_CONCURRENCY, async (entry) => {
+			const path = join(canonical, entry.name);
+			if (entry.isDirectory()) {
+				await walkDirectory(path);
+				return;
+			}
+			if (entry.isFile()) {
+				if (!entry.name.endsWith(".jsonl")) return;
+				try {
+					const info = await stat(path);
+					if (info.isFile()) files.set(path, { path, size: info.size, mtimeMs: info.mtimeMs });
+				} catch {
+					// sessions can disappear during a scan.
+				}
+				return;
+			}
+			await walkEntry(path);
+		});
+	}
+	await mapConcurrent(dirs, READ_CONCURRENCY, walkEntry);
 	return [...files.values()].sort((a, b) => a.path.localeCompare(b.path));
 }

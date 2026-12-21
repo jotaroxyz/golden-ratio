@@ -13,12 +13,29 @@ import { withUserPromptIterations } from "./user.ts";
 
 const PROJECT_CLICK_DELAY = 550;
 const SESSION_MARKS: Record<SidebarSession["state"], [string, RowColor]> = { running: ["●", "warning"], done: ["✓", "success"], failed: ["×", "error"] };
+const sessionNames = new WeakMap<SidebarSession, { name: string; text: string }>();
+const sessionName = (session: SidebarSession): string => {
+  const cached = sessionNames.get(session);
+  if (cached?.name === session.name) return cached.text;
+  const text = clean(session.name);
+  sessionNames.set(session, { name: session.name, text });
+  return text;
+};
 
 export const directoryLabel = (cwd: string) => cwd.split(/[\\/]+/).filter(Boolean).slice(-2).join("/") || cwd;
 export const sidebarCost = (entries: readonly SessionEntry[]): number => transcriptTotals(entries).cost;
 
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const formatted = (value: number): string => Math.round(value).toLocaleString("en-US");
+
+const markerText = (inner: number, frame: number, working: boolean): string => {
+  if (!working) return "";
+  const markerWidth = Math.min(3, inner);
+  const travel = inner - markerWidth;
+  const phase = frame % Math.max(1, 2 * travel);
+  const offset = Math.min(phase, 2 * travel - phase);
+  return " ".repeat(offset) + "=".repeat(markerWidth);
+};
 
 function contextUsage(ctx: ExtensionContext): [tokens: string, percent: string, limit: string] {
   const usage = ctx.getContextUsage();
@@ -110,11 +127,15 @@ export class PiutifySidebar implements Component {
   readonly invalidate = (): void => { this.layout = undefined; };
 
   readonly animate = (): void => bestEffort(() => {
-    if (this.data?.working) {
-      this.frame++;
-      this.invalidate();
-      this.requestRender();
+    if (!this.data?.working) return;
+    this.frame++;
+    const layout = this.currentLayout(this.lastWidth);
+    if (layout?.lines.length) {
+      const inner = Math.max(0, layout.width - 1);
+      const marker = truncateToWidth(" " + layout.theme.fg("dim", markerText(inner, this.frame, true)), layout.width, "");
+      this.layout = { ...layout, lines: [...layout.lines.slice(0, -1), marker] };
     }
+    this.requestRender();
   }); // a stopped renderer cannot crash animation.
 
   private readonly cancelProjectClick = (): void => {
@@ -153,16 +174,20 @@ export class PiutifySidebar implements Component {
       { text: "" },
       { text: sectionLine("projects", inner), bold: true, color: "dim" },
     ];
+    const labelled = data.projects.map((project) => {
+      const cwd = clean(project.cwd);
+      return { project, cwd, label: projectLabel(cwd) };
+    });
     const names = new Map<string, number>();
-    for (const project of data.projects) names.set(projectLabel(clean(project.cwd)), (names.get(projectLabel(clean(project.cwd))) ?? 0) + 1);
+    for (const { label } of labelled) names.set(label, (names.get(label) ?? 0) + 1);
     const projects: Row[] = [];
-    for (const project of data.projects) {
+    for (const { project, cwd, label } of labelled) {
       projects.push({
-        text: names.get(projectLabel(clean(project.cwd))) === 1 ? projectLabel(clean(project.cwd)) : directoryLabel(clean(project.cwd)),
+        text: names.get(label) === 1 ? label : directoryLabel(cwd),
         action: { type: "project", project },
       });
       projects.push(...project.sessions.map((session): Row => ({
-        text: clean(session.name),
+        text: sessionName(session),
         action: { type: "session", session },
         color: "muted",
         prefix: { text: `  ${SESSION_MARKS[session.state][0]} `, color: SESSION_MARKS[session.state][1] },
@@ -173,11 +198,7 @@ export class PiutifySidebar implements Component {
     this.scroll = Math.min(this.scroll, maxScroll);
     const visibleRows = [...rows, ...projects.slice(this.scroll, this.scroll + projectHeight)].slice(0, height - 1);
     while (visibleRows.length < height - 1) visibleRows.push({ text: "" });
-    const markerWidth = Math.min(3, inner);
-    const travel = inner - markerWidth;
-    const phase = this.frame % Math.max(1, 2 * travel);
-    const offset = Math.min(phase, 2 * travel - phase);
-    visibleRows.push({ text: data.working ? " ".repeat(offset) + "=".repeat(markerWidth) : "", color: "dim" });
+    visibleRows.push({ text: markerText(inner, this.frame, data.working), color: "dim" });
     const thinking = truncateToWidth(clean(data.thinking), inner, "…");
     const targets = visibleRows.flatMap((row, rowIndex): Target[] => {
       if (row.action?.type === "model") {

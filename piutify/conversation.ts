@@ -25,8 +25,13 @@ export function installConversationColumn(component: Component | undefined, getW
         const source = render.call(component, width);
         if (!margin) return source;
         if (cache.source === source && cache.margin === margin) return cache.lines;
+        const previous = cache;
         const padding = " ".repeat(margin);
-        cache = { source, margin, lines: source.map((line) => {
+        cache = { source, margin, lines: source.map((line, index) => {
+          if (previous.margin === margin && previous.source?.[index] === line) {
+            const prior = previous.lines[index];
+            if (prior !== undefined) return prior;
+          }
           // keep native prompt zones at column zero and image placeholder rows empty.
           if (!line) return line;
           const prefix = zonePrefix.exec(line)?.[0] ?? "";

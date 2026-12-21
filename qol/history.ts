@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import type { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { patchEditorHistory } from "../host.ts";
@@ -39,9 +39,28 @@ export function installHistory(path: string, onError: (error: unknown) => void):
     } catch {}
   }
   history.reverse();
+  let fd: number | undefined;
+  let dirReady = false;
+  const closeJournal = () => {
+    if (fd === undefined) return;
+    const openFd = fd;
+    fd = undefined;
+    try {
+      closeSync(openFd);
+    } catch {}
+  };
+  const appendJournal = (entry: string) => {
+    if (!dirReady) {
+      mkdirSync(dirname(path), { recursive: true });
+      dirReady = true;
+    }
+    fd ??= openSync(path, "a", 0o600);
+    // one append preserves other processes' entries; the leading newline isolates a torn tail.
+    writeSync(fd, `\n${JSON.stringify(entry)}`);
+  };
   const state = { saved: history.at(-1), seeded: new WeakSet<CustomEditor>(), reported: false };
 
-  return patchEditorHistory({
+  const uninstall = patchEditorHistory({
     addToHistory(_editor, text, original) {
       original(text);
       const trimmed = text.trim();
@@ -52,11 +71,11 @@ export function installHistory(path: string, onError: (error: unknown) => void):
       if (history.length > HISTORY_LIMIT) history.shift();
       if (trimmed === state.saved) return;
       try {
-        mkdirSync(dirname(path), { recursive: true });
-        // one append preserves other processes' entries; the leading newline isolates a torn tail.
-        appendFileSync(path, `\n${JSON.stringify(trimmed)}`, { mode: 0o600 });
+        appendJournal(trimmed);
         state.saved = trimmed;
       } catch (error) {
+        closeJournal();
+        dirReady = false;
         if (!state.reported) {
           state.reported = true;
           try {
@@ -68,11 +87,31 @@ export function installHistory(path: string, onError: (error: unknown) => void):
       }
     },
     handleInput(editor, data, original) {
-      if (!state.seeded.has(editor)) {
+      if (!state.seeded.has(editor) && navigatesHistory(editor, data)) {
         state.seeded.add(editor);
         for (const text of history) original.addToHistory(text);
       }
       original.handleInput(data);
     },
   });
+  return () => {
+    try {
+      uninstall();
+    } finally {
+      closeJournal();
+    }
+  };
+}
+
+interface KeyMatcher {
+  matches(data: string, binding: string): boolean;
+}
+
+function navigatesHistory(editor: CustomEditor, data: string): boolean {
+  const keybindings = (editor as unknown as { keybindings?: KeyMatcher }).keybindings;
+  if (!keybindings) return data === "\x1b[A" || data === "\x1b[B";
+  return keybindings.matches(data, "tui.editor.historyPrevious")
+    || keybindings.matches(data, "tui.editor.historyNext")
+    || keybindings.matches(data, "tui.editor.cursorUp")
+    || keybindings.matches(data, "tui.editor.cursorDown");
 }

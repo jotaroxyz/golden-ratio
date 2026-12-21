@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { defineConfigSection, readSection, readSectionSnapshotSync, updateSection, type ConfigSection } from "../config.ts";
+import { defineConfigSection, readSectionSnapshotSync, updateSection, type ConfigSection } from "../config.ts";
 import type { SessionFacts } from "../session-facts.ts";
 import { qolHistoryPath } from "../paths.ts";
 import { contributeSettings, toggleSetting } from "../settings.ts";
@@ -87,11 +87,11 @@ export default function qol(pi: ExtensionAPI, facts?: SessionFacts): void {
   })));
 
   pi.on("agent_settled", () => void jobs.killAll());
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
     tui = ctx.mode === "tui";
     guard.reset();
     try {
-      config = await readSection("qol");
+      config = readSectionSnapshotSync("qol").value;
       refreshShellqol();
       if (tui) {
         applyCopy(ctx);

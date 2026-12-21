@@ -16,8 +16,9 @@ export function createCard(ctx) {
 		if (!c) return;
 		const [W, H, S] = [1200, 630, 2];
 		// Draw in logical 1200x630 coordinates at 2x for crisp PNG export.
-		Object.assign(canvas, { width: W * S, height: H * S });
-		c.scale(S, S);
+		if (canvas.width !== W * S || canvas.height !== H * S) Object.assign(canvas, { width: W * S, height: H * S });
+		if (typeof c.setTransform === "function") c.setTransform(S, 0, 0, S, 0, 0);
+		else c.scale(S, S);
 
 		const [sans, mono] = ['ui-sans-serif, "Segoe UI", system-ui, -apple-system, sans-serif', 'ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace'];
 		const stats = store.panel?.stats;

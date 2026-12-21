@@ -8,6 +8,8 @@ const [BAR_ZERO_RATIO, RH_ZERO_RATIO] = [2 / 151, 2 / 111];
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WEEKDAY_ORDER = /** @type {readonly (readonly [number, string])[]} */ ([[1, "Mon"], [2, "Tue"], [3, "Wed"], [4, "Thu"], [5, "Fri"], [6, "Sat"], [0, "Sun"]]);
 
+/** @typedef {{ chart: HTMLElement; svg: SVGSVGElement; area: SVGPathElement; line: SVGPathElement; overlay: HTMLElement; crosshair: HTMLElement; dotAccent: HTMLElement; hits: HTMLElement; hitsN: number; focus: (index: number) => void; defaultIdx: number; series: ChartPoint[] | null; n: number }} CumulativeState */
+
 /** @param {number} n */
 const pad2 = (n) => String(n).padStart(2, "0");
 
@@ -20,9 +22,27 @@ export function createCharts(ctx) {
 	let barEntries = [];
 	/** @type {ChartPoint | undefined} */
 	let barDefaultPoint;
+	let barsSeries = /** @type {ChartPoint[] | null} */ (null);
+	let barsDensity = "";
+	let barsMaxVal = 0;
+	/** @type {CumulativeState | null} */
+	let cumulative = null;
+	/** @type {{ scroll: HTMLElement; cellBox: HTMLElement; dates: string[]; days: ReadoutPoint[]; slotDays: number[]; cellNodes: (HTMLElement | null)[]; totals: number[]; costs: number[]; maxVal: number } | null} */
+	let heatmapView = null;
+	/** @type {HTMLElement | null} */
+	let heatmapScale = null;
+	let mixSignature = "";
+	let mixBarWidth = /** @type {number | null} */ (null);
+	/** @type {{ swatch: HTMLElement; label: HTMLElement; val: HTMLElement; pct: HTMLElement }[]} */
+	let mixItems = [];
+	let recordsSignature = "";
+	let ledgerSignature = "";
+	/** @type {{ period: string; points: ChartPoint[] } | null} */
+	let seriesCache = null;
 	/** @type {WeakMap<HTMLElement, string>} */
 	const rhythmReadouts = new WeakMap();
 	let rhythmDefaultReadout = () => {};
+	let rhythmSignature = "";
 	const rangeMeta = () => rangeForPeriod(store.activePeriod);
 
 	/** @template {keyof SVGElementTagNameMap} Tag @param {Tag} tag @param {Record<string, string | number>} [attrs] */
@@ -54,12 +74,22 @@ export function createCharts(ctx) {
 		const entry = periodDefinition(store.activePeriod);
 		const totals = stats.periods[entry.key] || stats.periods.allTime;
 		const periodSessions = stats.sessionsByPeriod?.[entry.key] ?? stats.sessions;
-		$("mix-title").textContent = `token mix · ${entry.label}`;
-		$("mix-total").textContent = periodSessions > 0 ? `${full(periodSessions)} ${periodSessions === 1 ? "session" : "sessions"}` : "no sessions in period";
 		const mix = mixBreakdown(totals);
 		const values = mix.map((item) => item.value);
-		const sumParts = values.reduce((acc, v) => acc + v, 0);
 		const [bar, grid] = [$("mix-bar"), $("mix-grid")];
+		if (mixBarWidth === null) mixBarWidth = bar.clientWidth;
+		const barW = mixBarWidth || 1;
+		const signature = `${entry.key}\u0000${entry.label}\u0000${periodSessions}\u0000${values.join(",")}\u0000${barW}`;
+		if (mixSignature === signature && bar.classList.contains("ready") && bar.children.length === mix.length
+			&& grid.children.length === mix.length && mixItems.length === mix.length) return;
+		mixSignature = signature;
+
+		const titleNode = $("mix-title");
+		const title = `token mix · ${entry.label}`;
+		if (titleNode.textContent !== title) titleNode.textContent = title;
+		const totalNode = $("mix-total");
+		const totalText = periodSessions > 0 ? `${full(periodSessions)} ${periodSessions === 1 ? "session" : "sessions"}` : "no sessions in period";
+		if (totalNode.textContent !== totalText) totalNode.textContent = totalText;
 
 		if (bar.children.length !== mix.length) bar.replaceChildren(...mix.map(({ color }) => {
 			const seg = el("span", "mix-seg");
@@ -67,39 +97,68 @@ export function createCharts(ctx) {
 			return seg;
 		}));
 
-		const [barW, activeCount] = [bar.clientWidth || 1, values.filter((v) => v > 0).length];
+		const [sumParts, activeCount] = [values.reduce((acc, v) => acc + v, 0), values.filter((v) => v > 0).length];
 		const usable = Math.max(0, barW - Math.max(0, activeCount - 1) * 2);
 		const pcts = values.map((val) => (sumParts > 0 ? (val / sumParts) * 100 : 0));
 		const rawWidths = values.map((v) => (v > 0 ? Math.max(2, (v / sumParts) * usable) : 0));
 		const rawSum = rawWidths.reduce((a, b) => a + b, 0);
 		const scale = rawSum > usable && rawSum > 0 ? usable / rawSum : 1;
-		const shouldAnimate = animate && !reducedMotion.matches && bar.classList.contains("ready");
+		const wasReady = bar.classList.contains("ready");
+		const shouldAnimate = animate && !reducedMotion.matches && wasReady;
 		if (!shouldAnimate) bar.classList.remove("ready");
 		let cursor = 0;
+		let stylesChanged = false;
 
 		mix.forEach(({ label }, i) => {
 			const [val, seg] = [values[i] ?? 0, bar.children.item(i)];
 			if (!seg) return;
 			const segment = /** @type {HTMLElement} */ (seg);
 			const w = val > 0 ? (rawWidths[i] ?? 0) * scale : 0;
-			Object.assign(segment.style, { transform: `translate3d(${cursor.toFixed(2)}px, 0, 0) scaleX(${(barW > 0 ? w / barW : 0).toFixed(5)})`, opacity: val > 0 ? "1" : "0" });
-			segment.title = val > 0 ? `${label}: ${full(val)} tokens (${(pcts[i] ?? 0).toFixed(1)}%)` : "";
+			const transform = `translate3d(${cursor.toFixed(2)}px, 0, 0) scaleX(${(barW > 0 ? w / barW : 0).toFixed(5)})`;
+			const opacity = val > 0 ? "1" : "0";
+			if (shouldAnimate || segment.style.transform !== transform || segment.style.opacity !== opacity) {
+				Object.assign(segment.style, { transform, opacity });
+				stylesChanged = true;
+			}
+			const segmentTitle = val > 0 ? `${label}: ${full(val)} tokens (${(pcts[i] ?? 0).toFixed(1)}%)` : "";
+			if (segment.title !== segmentTitle) segment.title = segmentTitle;
 			if (val > 0) cursor += w + 2;
 		});
-		if (!shouldAnimate) flush(bar, "ready");
-
-		grid.textContent = "";
-		for (const { label, color, value: val, pct } of mix) {
-			const item = el("div", "mix-item");
-			const [head, swatch] = [el("div", "mix-item-head"), el("span", "mix-swatch")];
-			const valNode = Object.assign(el("span", "", compact(val)), { title: `${full(val)} tokens` });
-			swatch.style.background = color;
-			head.append(swatch, el("span", "", label));
-			const row = el("div", "mix-item-val");
-			row.append(valNode, el("span", "mix-item-pct", percent(pct)));
-			item.append(head, row);
-			grid.append(item);
+		if (!shouldAnimate) {
+			if (stylesChanged || !wasReady) flush(bar, "ready");
+			else bar.classList.add("ready");
 		}
+
+		if (mixItems.length !== mix.length || grid.children.length !== mix.length) {
+			grid.replaceChildren();
+			mixItems = mix.map(({ label, color }) => {
+				const item = el("div", "mix-item");
+				const head = el("div", "mix-item-head");
+				const swatch = el("span", "mix-swatch");
+				swatch.style.background = color;
+				const labelNode = el("span", "", label);
+				head.append(swatch, labelNode);
+				const valNode = el("span");
+				const pctNode = el("span", "mix-item-pct");
+				const row = el("div", "mix-item-val");
+				row.append(valNode, pctNode);
+				item.append(head, row);
+				grid.append(item);
+				return { swatch, label: labelNode, val: valNode, pct: pctNode };
+			});
+		}
+		mix.forEach(({ label, color, value: val, pct }, i) => {
+			const nodes = mixItems[i];
+			if (!nodes) return;
+			if (nodes.swatch.style.background !== color) nodes.swatch.style.background = color;
+			if (nodes.label.textContent !== label) nodes.label.textContent = label;
+			const valText = compact(val);
+			if (nodes.val.textContent !== valText) nodes.val.textContent = valText;
+			const valTitle = `${full(val)} tokens`;
+			if (nodes.val.title !== valTitle) nodes.val.title = valTitle;
+			const pctText = percent(pct);
+			if (nodes.pct.textContent !== pctText) nodes.pct.textContent = pctText;
+		});
 	};
 
 	const renderRecords = () => {
@@ -108,9 +167,13 @@ export function createCharts(ctx) {
 		const activeDays = streaks?.activeDays;
 		const bestDay = streaks?.bestDay;
 		const biggest = streaks?.biggestSession;
+		const signature = `${current}\u0000${activeDays ?? ""}\u0000${streaks?.longest ?? 0}\u0000${bestDay ? `${bestDay.total}:${bestDay.date}:${bestDay.cost}` : ""}\u0000${biggest ? `${biggest.total}:${biggest.project}:${biggest.date}` : ""}`;
+		const box = $("records");
+		if (signature === recordsSignature && box.children.length) return;
+		recordsSignature = signature;
 		const streakSub = activeDays ? `${full(activeDays)} active ${activeDays === 1 ? "day" : "days"}` : "no active days";
 
-		recCards($("records"), [
+		recCards(box, [
 			{ label: "streak", val: `${current}d`, sub: streakSub, tone: current > 0 ? "accent" : "" },
 			{ label: "longest", val: `${streaks?.longest ?? 0}d`, sub: "best run" },
 			{ label: "best day", val: bestDay ? compact(bestDay.total) : "—", sub: bestDay ? `${bestDay.date} · ${cost(bestDay.cost)}` : "no sessions yet" },
@@ -131,8 +194,8 @@ export function createCharts(ctx) {
 	const renderLedger = (animate = false) => {
 		const stats = store.panel?.stats;
 		if (!stats) return;
-		updateHero(animate);
 		const box = $("periods");
+		let rebuilt = false;
 
 		if (box.querySelectorAll(":scope > .period").length !== PERIODS.length) {
 			box.replaceChildren(...PERIODS.map(({ key, label }) => periodCard("period", key, label, "0 turns", (btn, next) => {
@@ -147,17 +210,26 @@ export function createCharts(ctx) {
 				renderChart(true);
 				ctx.renderModels(true);
 			})));
+			rebuilt = true;
 		}
 
-		for (const { key } of PERIODS) {
-			const btn = node(box, `.period[data-period="${key}"]`);
+		const signature = `${store.activePeriod}\u0000${PERIODS.map(({ key }) => {
 			const totals = stats.periods[key];
-			const msgs = num(totals.messages);
-			paintPeriod(btn, { active: key === store.activePeriod, value: compact(totals.total), title: `${full(totals.total)} tokens`,
-				cost: totals.cost > 0 ? cost(totals.cost) : null, meta: `${full(msgs)} ${msgs === 1 ? "turn" : "turns"}` });
+			return `${key}:${totals.total}:${totals.cost}:${totals.messages}`;
+		}).join("\u0001")}`;
+		if (rebuilt || signature !== ledgerSignature) {
+			updateHero(animate);
+			for (const { key } of PERIODS) {
+				const btn = node(box, `.period[data-period="${key}"]`);
+				const totals = stats.periods[key];
+				const msgs = num(totals.messages);
+				paintPeriod(btn, { active: key === store.activePeriod, value: compact(totals.total), title: `${full(totals.total)} tokens`,
+					cost: totals.cost > 0 ? cost(totals.cost) : null, meta: `${full(msgs)} ${msgs === 1 ? "turn" : "turns"}` });
+			}
+			syncInk(box, box.querySelector('.period[data-active="true"]'), false);
+			ledgerSignature = signature;
 		}
 
-		syncInk(box, box.querySelector('.period[data-active="true"]'), false);
 		renderMix(animate);
 		renderRecords();
 	};
@@ -166,8 +238,9 @@ export function createCharts(ctx) {
 	const getChartSeries = () => {
 		const stats = store.panel?.stats;
 		if (!stats) return [];
+		const period = store.activePeriod;
 
-		if (store.activePeriod === "today") {
+		if (period === "today") {
 			const hrs = /** @type {{ hour: number; total: number; cost: number; messages: number }[]} */ (Array.isArray(stats.todayHours) && stats.todayHours.length === 24
 				? stats.todayHours : Array.from({ length: 24 }, (_, hour) => ({ hour, total: 0, cost: 0, messages: 0 })));
 			const nowHour = new Date().getHours();
@@ -176,16 +249,31 @@ export function createCharts(ctx) {
 		}
 
 		const recent = stats.recentDays || [];
-		/** @type {ReadoutPoint[]} */
-		const days = store.activePeriod === "week" ? recent.slice(-7)
-			: store.activePeriod === "allTime" ? (stats.allDays?.length ? stats.allDays : (stats.yearDays?.length ? stats.yearDays : recent))
+		const days = period === "week" ? recent.slice(-7)
+			: period === "allTime" ? (stats.allDays?.length ? stats.allDays : (stats.yearDays?.length ? stats.yearDays : recent))
 			: recent;
-		return days.map((d, i) => ({ ...d, label: d.date, current: i === days.length - 1 }));
+		const cache = seriesCache;
+		if (cache && cache.period === period && cache.points.length === days.length) {
+			let same = true;
+			for (let i = 0; i < days.length; i++) {
+				const [day, point] = [days[i], cache.points[i]];
+				if (!day || !point || day.date !== point.date || num(day.total) !== num(point.total)
+					|| (Number(day.cost) || 0) !== (Number(point.cost) || 0) || num(day.messages) !== num(point.messages)) {
+					same = false;
+					break;
+				}
+			}
+			if (same) return cache.points;
+		}
+		const points = days.map((d, i) => ({ ...d, label: d.date, current: i === days.length - 1 }));
+		seriesCache = { period, points };
+		return points;
 	};
 
 	/** @param {HTMLElement} chart @param {ChartPoint[]} series @param {boolean} animate */
 	const renderBarsChart = (chart, series, animate) => {
 		const density = series.length > 240 ? " ultra-dense" : series.length > 90 ? " dense" : "";
+		if (chart.classList.contains("chart-bars") && barsSeries === series && barsDensity === density) return;
 		const maxVal = Math.max(1, ...series.map((point) => num(point.total)));
 		setGuides(maxVal);
 		barDefaultPoint = series.find((point) => point.current) || series.at(-1);
@@ -194,9 +282,11 @@ export function createCharts(ctx) {
 			chart.replaceChildren();
 			barEntries = [];
 		}
-		chart.className = `chart chart-bars${density}${shouldAnimate ? " ready" : ""}`;
+		const className = `chart chart-bars${density}${shouldAnimate ? " ready" : ""}`;
+		if (chart.className !== className) chart.className = className;
 		for (const entry of barEntries.splice(series.length)) entry.node.remove();
 		const entering = series.length > barEntries.length;
+		const maxChanged = maxVal !== barsMaxVal;
 
 		series.forEach((point, index) => {
 			let entry = barEntries[index];
@@ -205,23 +295,37 @@ export function createCharts(ctx) {
 				fill.style.transform = `scaleY(${BAR_ZERO_RATIO.toFixed(5)})`;
 				barNode.append(fill);
 				barNode.setAttribute("aria-hidden", "true");
-				const current = entry = { node: barNode, fill, point };
+				entry = { node: barNode, fill, point };
+				barNode.title = `${point.label} · ${full(point.total)} tokens · ${cost(point.cost)}`;
+				barNode.classList.toggle("zero", num(point.total) <= 0);
+				barNode.classList.toggle("today", point.current);
+				const current = entry;
 				barNode.addEventListener("pointerenter", () => setReadout(current.point));
 				barNode.addEventListener("pointerleave", () => setReadout(barDefaultPoint));
 				chart.append(barNode);
 				barEntries.push(entry);
+			} else {
+				const previous = entry.point;
+				entry.point = point;
+				const wasZero = num(previous.total) <= 0;
+				const isZero = num(point.total) <= 0;
+				if (previous.label !== point.label || num(previous.total) !== num(point.total) || (Number(previous.cost) || 0) !== (Number(point.cost) || 0)) {
+					entry.node.title = `${point.label} · ${full(point.total)} tokens · ${cost(point.cost)}`;
+				}
+				if (wasZero !== isZero) entry.node.classList.toggle("zero", isZero);
+				if (Boolean(previous.current) !== Boolean(point.current)) entry.node.classList.toggle("today", point.current);
 			}
-			entry.point = point;
-			entry.node.classList.toggle("zero", num(point.total) <= 0);
-			entry.node.classList.toggle("today", point.current);
-			entry.node.title = `${point.label} · ${full(point.total)} tokens · ${cost(point.cost)}`;
 		});
 
 		if (shouldAnimate && entering) void chart.offsetWidth;
-		for (const { fill, point } of barEntries) {
-			fill.style.transform = `scaleY(${(num(point.total) > 0 ? Math.max(0.02, num(point.total) / maxVal) : BAR_ZERO_RATIO).toFixed(5)})`;
+		for (const entry of barEntries) {
+			const next = `scaleY(${(num(entry.point.total) > 0 ? Math.max(0.02, num(entry.point.total) / maxVal) : BAR_ZERO_RATIO).toFixed(5)})`;
+			if (maxChanged || shouldAnimate || entry.fill.style.transform !== next) entry.fill.style.transform = next;
 		}
 		if (!shouldAnimate) flush(chart, "ready");
+		barsSeries = series;
+		barsDensity = density;
+		barsMaxVal = maxVal;
 
 		setReadout(barDefaultPoint);
 
@@ -233,12 +337,65 @@ export function createCharts(ctx) {
 		chart.setAttribute("aria-label", `token usage bar chart for ${meta.margin}, ${full(total)} tokens total`);
 	};
 
+	/** @param {HTMLElement} chart @returns {CumulativeState} */
+	const createCumulativeSkeleton = (chart) => {
+		const svg = svgEl("svg", { class: "svg-graph", viewBox: "0 0 600 152", preserveAspectRatio: "none", "aria-hidden": "true" });
+		const defs = svgEl("defs");
+		const grad = svgEl("linearGradient", { id: "grad-cum", x1: "0", y1: "0", x2: "0", y2: "1" });
+		grad.append(
+			svgEl("stop", { offset: "0%", "stop-color": "#d6a84e", "stop-opacity": "0.24" }),
+			svgEl("stop", { offset: "100%", "stop-color": "#d6a84e", "stop-opacity": "0.01" }),
+		);
+		defs.append(grad);
+		const area = svgEl("path", { d: "", fill: "url(#grad-cum)" });
+		const line = svgEl("path", { d: "", fill: "none", stroke: "var(--accent)", "stroke-width": "1.85", "vector-effect": "non-scaling-stroke" });
+		svg.append(defs, area, line);
+		const [overlay, crosshair, dotAccent] = [el("div", "svg-overlay active"), el("div", "svg-crosshair"), el("div", "svg-dot dot-accent")];
+		overlay.append(crosshair, dotAccent);
+		const hits = el("div", "svg-hits");
+		chart.append(svg, overlay, hits);
+		const state = /** @type {CumulativeState} */ ({
+			chart, svg, area, line, overlay, crosshair, dotAccent, hits, hitsN: 0,
+			focus: () => {}, defaultIdx: 0, series: null, n: 0,
+		});
+		hits.addEventListener("pointerleave", () => state.focus(state.defaultIdx));
+		return state;
+	};
+
+	/** @param {CumulativeState} state @param {number} n */
+	const syncCumulativeHits = (state, n) => {
+		if (state.hitsN === n) return;
+		state.hitsN = n;
+		state.hits.replaceChildren();
+		for (let i = 0; i < n; i++) {
+			const hit = el("div", "svg-hit");
+			hit.addEventListener("pointerenter", () => state.focus(i));
+			state.hits.append(hit);
+		}
+	};
+
 	/** @param {HTMLElement} chart @param {ChartPoint[]} series @param {boolean} animate */
 	const renderCumulativeChart = (chart, series, animate) => {
-		chart.className = "chart chart-svg";
-		chart.textContent = "";
 		const n = series.length;
-		if (!n) return;
+		let state = cumulative;
+		const live = !!state && state.chart === chart && state.svg.parentElement === chart;
+		if (!n) {
+			if (chart.className !== "chart chart-svg") chart.className = "chart chart-svg";
+			if (chart.children.length) chart.replaceChildren();
+			cumulative = null;
+			return;
+		}
+		if (live && state && state.series === series && state.n === n) return;
+		if (!live || !state) {
+			chart.className = "chart chart-svg";
+			chart.replaceChildren();
+			state = createCumulativeSkeleton(chart);
+			cumulative = state;
+		} else if (chart.className !== "chart chart-svg") {
+			chart.className = "chart chart-svg";
+		}
+		const current = state;
+
 		const stepVals = series.map((d) => num(d.total));
 		let running = 0;
 		const cumVals = stepVals.map((v) => (running += v));
@@ -260,45 +417,36 @@ export function createCharts(ctx) {
 			? `${linePath} L${span},${base} L0.00,${base} Z`
 			: `${linePath} L${(xRatioAt(n - 1) * W).toFixed(2)},${base} L${(xRatioAt(0) * W).toFixed(2)},${base} Z`;
 
-		const svg = svgEl("svg", { class: animate ? "svg-graph reveal" : "svg-graph", viewBox: `0 0 ${W} ${H}`,
-			preserveAspectRatio: "none", "aria-hidden": "true" });
-		const defs = svgEl("defs");
-		const grad = svgEl("linearGradient", { id: "grad-cum", x1: "0", y1: "0", x2: "0", y2: "1" });
-		grad.append(
-			svgEl("stop", { offset: "0%", "stop-color": "#d6a84e", "stop-opacity": "0.24" }),
-			svgEl("stop", { offset: "100%", "stop-color": "#d6a84e", "stop-opacity": "0.01" }),
-		);
-		defs.append(grad);
-		svg.append(defs, svgEl("path", { d: areaPath, fill: "url(#grad-cum)" }),
-			svgEl("path", { d: linePath, fill: "none", stroke: "var(--accent)", "stroke-width": "1.85", "vector-effect": "non-scaling-stroke" }));
-		chart.append(svg);
+		current.area.setAttribute("d", areaPath);
+		current.line.setAttribute("d", linePath);
 
-		const [overlay, crosshair, dotAccent] = [
-			el("div", animate ? "svg-overlay active enter" : "svg-overlay active"),
-			el("div", "svg-crosshair"),
-			el("div", "svg-dot dot-accent"),
-		];
-		overlay.append(crosshair, dotAccent);
 		const curIdx = series.findIndex((d) => d.current);
 		const defaultIdx = curIdx >= 0 ? curIdx : n - 1;
 		/** @param {number} i */
 		const focusIndex = (i) => {
-			const [point, cumulative] = [series[i], cumVals[i]];
-			if (!point || cumulative === undefined) return;
+			const [point, cumulativeValue] = [series[i], cumVals[i]];
+			if (!point || cumulativeValue === undefined) return;
 			const xPct = `${(xRatioAt(i) * 100).toFixed(3)}%`;
-			Object.assign(crosshair.style, { left: xPct });
-			Object.assign(dotAccent.style, { left: xPct, top: `${((yAt(cumulative) / H) * 100).toFixed(3)}%` });
-			$("chart-readout").textContent = `${point.label} · ${compact(cumulative)} cumulative (+${compact(stepVals[i])})`;
+			Object.assign(current.crosshair.style, { left: xPct });
+			Object.assign(current.dotAccent.style, { left: xPct, top: `${((yAt(cumulativeValue) / H) * 100).toFixed(3)}%` });
+			$("chart-readout").textContent = `${point.label} · ${compact(cumulativeValue)} cumulative (+${compact(stepVals[i])})`;
 		};
+		current.focus = focusIndex;
+		current.defaultIdx = defaultIdx;
+		current.series = series;
+		current.n = n;
+		syncCumulativeHits(current, n);
 
-		const hits = el("div", "svg-hits");
-		for (let i = 0; i < n; i++) {
-			const hit = el("div", "svg-hit");
-			hit.addEventListener("pointerenter", () => focusIndex(i));
-			hits.append(hit);
+		if (animate) {
+			current.svg.classList.remove("reveal");
+			current.overlay.classList.remove("enter");
+			void chart.offsetWidth;
+			current.svg.classList.add("reveal");
+			current.overlay.classList.add("enter");
+		} else {
+			current.svg.classList.remove("reveal");
+			current.overlay.classList.remove("enter");
 		}
-		hits.addEventListener("pointerleave", () => focusIndex(defaultIdx));
-		chart.append(overlay, hits);
 		focusIndex(defaultIdx);
 
 		const meta = rangeMeta();
@@ -309,10 +457,22 @@ export function createCharts(ctx) {
 		chart.setAttribute("aria-label", `cumulative tokens for ${meta.margin}, ${full(running)} tokens total`);
 	};
 
+	/** @returns {HTMLElement} */
+	const ensureHeatmapScale = () => {
+		if (heatmapScale) return heatmapScale;
+		const scale = el("span", "hm-scale");
+		scale.append(el("span", "", "less"), ...Array.from({ length: 5 }, (_, lvl) => {
+			const sw = el("span", "hm-swatch");
+			sw.dataset.level = String(lvl);
+			return sw;
+		}), el("span", "", "more"));
+		heatmapScale = scale;
+		return scale;
+	};
+
 	/** @param {boolean} animate */
 	const renderHeatmap = (animate) => {
 		const wrap = $("heatmap-wrap");
-		wrap.textContent = "";
 		wrap.classList.remove("panel-enter");
 		const [recent, all, yr] = [store.panel?.stats?.recentDays || [], store.panel?.stats?.allDays || [], store.panel?.stats?.yearDays || []];
 		const allTimeDays = all.length ? all : yr.length ? yr : recent;
@@ -321,68 +481,148 @@ export function createCharts(ctx) {
 			: store.activePeriod === "week" ? recent.slice(-7)
 			: store.activePeriod === "allTime" ? allTimeDays
 			: recent;
-
-		if (!calDays.length) return;
-		const maxVal = Math.max(1, ...calDays.map((d) => num(d.total)));
-		const { slots: rawSlots, weeks } = buildHeatmapSlots(calDays);
-		let dayIdx = 0;
-		const slots = rawSlots.map((day) => (day ? { day, index: dayIdx++ } : null));
-
-		const [scroll, layout] = [el("div", "hm-scroll"), el("div", "hm-layout")];
-		layout.append(el("div"));
-
-		const monthsRow = el("div", "hm-months");
-		monthsRow.style.gridTemplateColumns = `repeat(${weeks}, 11px)`;
-		let lastMonth = -1;
-		let lastLabelWeek = -4;
-		for (let w = 0; w < weeks; w++) {
-			const [cell, firstInWeek] = [el("span", "hm-month"), slots.slice(w * 7, w * 7 + 7).find(Boolean)];
-			const m = firstInWeek ? parseLocalIso(firstInWeek.day.date).getMonth() : -1;
-			if (m >= 0 && m !== lastMonth && w - lastLabelWeek >= 3) { cell.textContent = MONTH_NAMES[m] ?? ""; lastLabelWeek = w; }
-			if (m >= 0) lastMonth = m;
-			monthsRow.append(cell);
+		if (!calDays.length) {
+			wrap.replaceChildren();
+			heatmapView = null;
+			return;
 		}
-		layout.append(monthsRow);
+		const days = calDays;
+		const maxVal = Math.max(1, ...days.map((d) => num(d.total)));
+		const view = heatmapView;
+		let sameDates = false;
+		if (view && view.scroll.parentElement === wrap && view.dates.length === days.length) {
+			sameDates = true;
+			for (let i = 0; i < days.length; i++) {
+				if (days[i]?.date !== view.dates[i]) {
+					sameDates = false;
+					break;
+				}
+			}
+		}
+		let dataChanged = false;
 
-		const daysCol = el("div", "hm-days");
-		for (const label of ["", "Mon", "", "Wed", "", "Fri", ""]) daysCol.append(el("span", "", label));
-		layout.append(daysCol);
+		if (!sameDates) {
+			wrap.replaceChildren();
+			const { slots: rawSlots, weeks } = buildHeatmapSlots(days);
+			let dayIdx = 0;
+			const slots = rawSlots.map((day) => (day ? { day, index: dayIdx++ } : null));
+			const [scroll, layout] = [el("div", "hm-scroll"), el("div", "hm-layout")];
+			layout.append(el("div"));
 
-		const cells = el("div", "hm-cells");
-		cells.style.gridTemplateColumns = `repeat(${weeks}, 11px)`;
-		slots.forEach((entry) => {
-			if (!entry) return void cells.append(el("div", "hm-sq empty"));
-			const { day, index } = entry;
-			const val = num(day.total);
-			const sq = Object.assign(el("div", "hm-sq"), { title: `${day.date} · ${full(day.total)} tokens · ${cost(day.cost)}` });
-			sq.dataset.level = String(heatmapLevel(val, maxVal));
-			if (index === calDays.length - 1) sq.classList.add("today");
-			sq.addEventListener("pointerenter", () => setReadout(day));
-			sq.addEventListener("pointerleave", () => setReadout(calDays[calDays.length - 1]));
-			cells.append(sq);
-		});
-		layout.append(cells);
-		scroll.append(layout);
-		wrap.append(scroll);
+			const monthsRow = el("div", "hm-months");
+			monthsRow.style.gridTemplateColumns = `repeat(${weeks}, 11px)`;
+			let lastMonth = -1;
+			let lastLabelWeek = -4;
+			for (let w = 0; w < weeks; w++) {
+				const [cell, firstInWeek] = [el("span", "hm-month"), slots.slice(w * 7, w * 7 + 7).find(Boolean)];
+				const m = firstInWeek ? parseLocalIso(firstInWeek.day.date).getMonth() : -1;
+				if (m >= 0 && m !== lastMonth && w - lastLabelWeek >= 3) { cell.textContent = MONTH_NAMES[m] ?? ""; lastLabelWeek = w; }
+				if (m >= 0) lastMonth = m;
+				monthsRow.append(cell);
+			}
+			layout.append(monthsRow);
 
+			const daysCol = el("div", "hm-days");
+			for (const label of ["", "Mon", "", "Wed", "", "Fri", ""]) daysCol.append(el("span", "", label));
+			layout.append(daysCol);
+
+			const cellBox = el("div", "hm-cells");
+			cellBox.style.gridTemplateColumns = `repeat(${weeks}, 11px)`;
+			/** @type {number[]} */
+			const slotDays = [];
+			/** @type {(HTMLElement | null)[]} */
+			const cellNodes = [];
+			const totals = /** @type {number[]} */ (new Array(days.length).fill(0));
+			const costs = /** @type {number[]} */ (new Array(days.length).fill(0));
+			slots.forEach((entry) => {
+				if (!entry) {
+					cellBox.append(el("div", "hm-sq empty"));
+					slotDays.push(-1);
+					cellNodes.push(null);
+					return;
+				}
+				const { day, index } = entry;
+				const val = num(day.total);
+				const dayCost = Number(day.cost) || 0;
+				const sq = Object.assign(el("div", "hm-sq"), { title: `${day.date} · ${full(day.total)} tokens · ${cost(day.cost)}` });
+				sq.dataset.level = String(heatmapLevel(val, maxVal));
+				sq.dataset.day = String(index);
+				if (index === days.length - 1) sq.classList.add("today");
+				cellBox.append(sq);
+				slotDays.push(index);
+				cellNodes.push(sq);
+				totals[index] = val;
+				costs[index] = dayCost;
+			});
+			layout.append(cellBox);
+			scroll.append(layout);
+			wrap.append(scroll);
+			const created = {
+				scroll, cellBox, dates: days.map((day) => day.date), days, slotDays, cellNodes, totals, costs, maxVal,
+			};
+			/** @param {Event} event @returns {ReadoutPoint | null} */
+			const dayFromEvent = (event) => {
+				const target = /** @type {HTMLElement | null} */ (event.target);
+				const sq = /** @type {HTMLElement | null} */ (target?.closest(".hm-sq") ?? null);
+				const idx = sq?.dataset.day;
+				if (idx === undefined) return null;
+				return created.days[Number(idx)] ?? null;
+			};
+			const lastDay = () => created.days[created.days.length - 1] ?? null;
+			cellBox.addEventListener("pointerover", (event) => setReadout(dayFromEvent(event) ?? lastDay() ?? undefined));
+			cellBox.addEventListener("pointerout", (event) => {
+				const next = /** @type {Node | null} */ (event.relatedTarget);
+				if (next && cellBox.contains(next)) return;
+				setReadout(lastDay() ?? undefined);
+			});
+			heatmapView = created;
+			dataChanged = true;
+		} else if (view) {
+			const maxChanged = view.maxVal !== maxVal;
+			for (let slot = 0; slot < view.slotDays.length; slot++) {
+				const dayIndex = view.slotDays[slot];
+				if (dayIndex === undefined || dayIndex < 0) continue;
+				const day = days[dayIndex];
+				const sq = view.cellNodes[slot];
+				if (!day || !sq) continue;
+				const oldDay = view.days[dayIndex];
+				const val = num(day.total);
+				const dayCost = Number(day.cost) || 0;
+				const changed = val !== view.totals[dayIndex] || dayCost !== view.costs[dayIndex]
+					|| day.label !== oldDay?.label || num(day.messages) !== num(oldDay?.messages);
+				if (changed) {
+					sq.title = `${day.date} · ${full(day.total)} tokens · ${cost(day.cost)}`;
+					view.totals[dayIndex] = val;
+					view.costs[dayIndex] = dayCost;
+				}
+				if (changed || maxChanged) {
+					sq.dataset.level = String(heatmapLevel(val, maxVal));
+					dataChanged = true;
+				}
+			}
+			view.days = days;
+			view.maxVal = maxVal;
+		}
+
+		const scale = ensureHeatmapScale();
+		const axisLeft = $("axis-left");
+		if (!dataChanged && !animate && axisLeft.children[0] === scale) return;
+
+		const lastDay = days[days.length - 1];
+		if (axisLeft.children[0] !== scale) axisLeft.replaceChildren(scale);
+		setReadout(lastDay);
 		if (animate) flush(wrap, "panel-enter");
-		setReadout(calDays[calDays.length - 1]);
 
-		const scale = el("span", "hm-scale");
-		scale.append(el("span", "", "less"), ...Array.from({ length: 5 }, (_, lvl) => {
-			const sw = el("span", "hm-swatch");
-			sw.dataset.level = String(lvl);
-			return sw;
-		}), el("span", "", "more"));
-		$("axis-left").replaceChildren(scale);
-
-		const activeDays = calDays.filter((d) => num(d.total) > 0).length;
-		const peakDay = peakOf(calDays);
-		const dayLabel = calDays.length === 1 ? "day" : "days";
-		$("chart-summary").textContent = peakDay && num(peakDay.total) > 0
-			? `${activeDays}/${calDays.length} active ${dayLabel} · peak ${compact(peakDay.total)} (${peakDay.date})`
+		const activeDays = days.filter((d) => num(d.total) > 0).length;
+		const peakDay = peakOf(days);
+		const dayLabel = days.length === 1 ? "day" : "days";
+		const summary = peakDay && num(peakDay.total) > 0
+			? `${activeDays}/${days.length} active ${dayLabel} · peak ${compact(peakDay.total)} (${peakDay.date})`
 			: rangeMeta().empty;
-		$("axis-right").textContent = "today";
+		const summaryNode = $("chart-summary");
+		if (summaryNode.textContent !== summary) summaryNode.textContent = summary;
+		const axisRight = $("axis-right");
+		if (axisRight.textContent !== "today") axisRight.textContent = "today";
 	};
 
 	/** @param {boolean} animate */
@@ -404,6 +644,10 @@ export function createCharts(ctx) {
 			$("chart-readout").textContent = totalHours <= 0 ? meta.empty
 				: `peak ${pad2(peakHour)}:00 (${compact(hours[peakHour])}) · ${peakDayLabel} (${compact(weekdays[peakDayIdx])})`;
 		};
+
+		const signature = `${store.activePeriod}\u0000${hours.join(",")}\u0000${weekdays.join(",")}`;
+		if (!animate && rhythmSignature === signature && wrap.querySelector(".rhythm-grid") && wrap.classList.contains("ready")) return;
+		rhythmSignature = signature;
 
 		const [shouldAnimate, firstBuild] = [animate && !reducedMotion.matches, !wrap.querySelector(".rhythm-grid")];
 		/** @param {HTMLElement} item */
@@ -497,6 +741,14 @@ export function createCharts(ctx) {
 			$("rhythm-wrap").textContent = "";
 			$("rhythm-wrap").classList.remove("ready");
 		}
+		if (type !== "bars") {
+			barEntries = [];
+			barDefaultPoint = undefined;
+			barsSeries = null;
+			barsDensity = "";
+			barsMaxVal = 0;
+		}
+		if (type !== "cumulative") cumulative = null;
 		if (isHeatmap || isRhythm) {
 			$("chart").textContent = "";
 			$("chart").className = "chart";
@@ -509,7 +761,7 @@ export function createCharts(ctx) {
 		else renderBarsChart(chart, series, animate);
 	};
 
-	return { renderMix, renderLedger, renderChart };
+	return { renderMix, renderLedger, renderChart, invalidateMixWidth: () => { mixBarWidth = null; } };
 }
 
 /** @param {PageContext} ctx @returns {DashboardPage} */
@@ -578,9 +830,16 @@ export function createUsagePage(ctx) {
 				models.renderModels(true);
 			});
 
+			let relayoutPending = false;
 			const relayout = () => {
-				ui.syncAllInks(false);
-				charts.renderMix(false);
+				if (relayoutPending) return;
+				relayoutPending = true;
+				env.requestAnimationFrame(() => {
+					relayoutPending = false;
+					charts.invalidateMixWidth();
+					ui.syncAllInks(false);
+					charts.renderMix(false);
+				});
 			};
 			env.window.addEventListener("resize", relayout);
 			if (env.document.fonts) env.document.fonts.ready.then(relayout);

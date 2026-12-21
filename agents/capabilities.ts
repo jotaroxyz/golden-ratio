@@ -16,23 +16,42 @@ const COMMAND_LAUNCHERS = new Set([
 ]);
 
 export function reservedBashCommand(name: string): string | undefined {
-  const base = name.slice(name.lastIndexOf("/") + 1);
+  const slash = name.lastIndexOf("/");
+  const base = slash === -1 ? name : name.slice(slash + 1);
   if (SHELL_KEYWORDS.has(base)) return `bash keyword is not allowed: ${name}`;
   if (COMMAND_LAUNCHERS.has(base)) return `bash command is not allowed because it launches operands: ${name}`;
   return undefined;
 }
 
+const allowedSets = new WeakMap<readonly string[], Set<string>>();
+
+function allowedSet(allowed: readonly string[]): Set<string> {
+  let set = allowedSets.get(allowed);
+  if (!set) {
+    set = new Set(allowed);
+    allowedSets.set(allowed, set);
+  }
+  return set;
+}
+
+function isWhitespace(char: string): boolean {
+  if (char === " " || char === "\t" || char === "\r" || char === "\n" || char === "\f" || char === "\v") return true;
+  return char.charCodeAt(0) > 127 && /\s/.test(char);
+}
+
 // a deliberately small shell grammar: literal commands, quoted arguments, and lists/pipelines.
 export function checkBash(command: string, allowed: readonly string[]): string | undefined {
+  const allowedCommands = allowedSet(allowed);
   let quote = "";
-  let word: string | null = null;
+  let word: string[] | null = null;
   let position: "empty" | "arguments" | "separator" | "required" = "empty";
   function finishWord(): void {
     if (word === null) return;
+    const value = word.join("");
     if (position !== "arguments") {
-      const reserved = reservedBashCommand(word);
+      const reserved = reservedBashCommand(value);
       if (reserved) throw new Error(reserved);
-      if (!allowed.includes(word)) throw new Error(`bash command is not allowed: ${word || "(empty)"}`);
+      if (!allowedCommands.has(value)) throw new Error(`bash command is not allowed: ${value || "(empty)"}`);
       position = "arguments";
     }
     word = null;
@@ -42,36 +61,40 @@ export function checkBash(command: string, allowed: readonly string[]): string |
     for (let index = 0; index < command.length; index++) {
       const char = command.charAt(index);
       if (char === "\0") return "bash does not accept NUL bytes";
-      if (quote && !(quote === '"' && "\\$`".includes(char))) {
+      if (quote && !(quote === '"' && (char === "\\" || char === "$" || char === "`"))) {
         if (char === quote) quote = "";
-        else word = (word ?? "") + char;
+        else (word ??= []).push(char);
         continue;
       }
       if (char === "\\") {
         const next = command[++index];
         if (next === undefined) return "unfinished bash escape";
         if (next === "\n") continue;
-        word = (word ?? "") + (quote === '"' && !"$`\"\\".includes(next) ? "\\" : "") + next;
+        if (quote === '"' && !(next === "$" || next === "`" || next === '"' || next === "\\")) (word ??= []).push("\\");
+        (word ??= []).push(next);
         continue;
       }
-      if ("$`".includes(char)) return "bash expansions are unavailable with a command allowlist";
+      if (char === "$" || char === "`") return "bash expansions are unavailable with a command allowlist";
       if (char === "'" || char === '"') {
         quote = char;
-        word ??= "";
+        word ??= [];
       } else if (char === "#" && word === null) {
         while (index < command.length && command[index] !== "\n") index++;
         index--;
-      } else if ("\n;|&".includes(char)) {
+      } else if (char === "\n" || char === ";" || char === "|" || char === "&") {
         finishWord();
-        const operator = command[index + 1] === char && "|&".includes(char) ? char + command[++index] : char;
+        const operator = command[index + 1] === char && (char === "|" || char === "&") ? char + command[++index] : char;
         if (operator === "&") return "background bash commands are unavailable with a command allowlist";
         if (position.startsWith("arguments")) position = operator === ";" || operator === "\n" ? "separator" : "required";
         else if (operator !== "\n") return "expected a literal bash command";
-      } else if (/\s/.test(char)) finishWord();
-      else if ("<>(){}".includes(char)) return "bash redirects and control syntax are unavailable with a command allowlist";
-      else {
-        if (!position.startsWith("arguments") && "*?[]~!=".includes(char)) return "bash command names must be literal";
-        word = (word ?? "") + char;
+      } else if (isWhitespace(char)) finishWord();
+      else if (char === "<" || char === ">" || char === "(" || char === ")" || char === "{" || char === "}") {
+        return "bash redirects and control syntax are unavailable with a command allowlist";
+      } else {
+        if (!position.startsWith("arguments") && (char === "*" || char === "?" || char === "[" || char === "]" || char === "~" || char === "!" || char === "=")) {
+          return "bash command names must be literal";
+        }
+        (word ??= []).push(char);
       }
     }
     if (quote) return "unclosed bash quote";

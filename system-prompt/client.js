@@ -110,23 +110,39 @@ const node = (tag, options = {}, ...children) => {
 /** @param {string} text @param {() => unknown} action @param {import('./client.d.ts').ElementOptions<"button">} [options] */
 const button = (text, action, options = {}) => node("button", { type: "button", on: { click: action }, ...options }, text);
 
+/** @param {Element} element @param {string} property @param {unknown} value */
+const setProp = (element, property, value) => {
+	const target = /** @type {any} */ (element);
+	if (target[property] !== value) target[property] = value;
+};
+/** @param {Element} element @param {string} name @param {string} value */
+const setAttr = (element, name, value) => {
+	if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+};
 /** @param {...any} entries */
 const set = (...entries) => {
-	for (let index = 0; index < entries.length; index += 3) /** @type {any} */ (byId(entries[index]))[entries[index + 1]] = entries[index + 2];
+	for (let index = 0; index < entries.length; index += 3) setProp(byId(entries[index]), entries[index + 1], entries[index + 2]);
 };
 
 /** @param {ElementId} id @param {...any} entries */
 const attrs = (id, ...entries) => {
-	for (let index = 0; index < entries.length; index += 2) byId(id).setAttribute(entries[index], entries[index + 1]);
+	const element = byId(id);
+	for (let index = 0; index < entries.length; index += 2) setAttr(element, entries[index], entries[index + 1]);
+};
+/** @param {unknown} a @param {unknown} b @returns {boolean} */
+const sameKey = (a, b) => {
+	if (Object.is(a, b)) return true;
+	if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+	for (let index = 0; index < a.length; index++) if (!sameKey(a[index], b[index])) return false;
+	return true;
 };
 const rendered = new WeakMap();
 
 function renderCached(/** @type {ElementId} */ id, /** @type {unknown} */ value, /** @type {() => void} */ update) {
 	const element = byId(id);
-	const signature = serialized(value);
-	if (rendered.get(element) === signature) return;
+	if (rendered.has(element) && sameKey(rendered.get(element), value)) return;
 	update();
-	rendered.set(element, signature);
+	rendered.set(element, value);
 }
 
 function redact(/** @type {unknown} */ value) {
@@ -176,13 +192,33 @@ let inspection = inspectorViews[0];
 export let composition;
 
 // Inspector and editor UI state (document state lives in model/ops above).
-const ui = { editorKey: "", draggedId: "", dialogAction: /** @type {((value: string) => unknown) | null} */ (null),
+const ui = { editorKey: "", editorText: "", draggedId: "", dialogAction: /** @type {((value: string) => unknown) | null} */ (null),
 	matches: /** @type {number[]} */ ([]), selections: /** @type {Map<string, string | undefined>} */ (new Map()) };
 const activeProfile = () => /** @type {PromptProfile} */ (model.draft.profiles.find((profile) => profile.id === model.draft.active));
 const currentBlock = () => composition?.blocks.find((block) => block.id === ui.selections.get(model.draft.active)) ?? composition?.blocks[0] ?? null;
-const showsComposition = () => model.draft.enabled || model.documentChanged();
+/** @type {{ generation: number; revision: string; loaded: boolean; history: unknown; undo: number; redo: number; conflict: boolean; changed: boolean; dirty: boolean } | null} */
+let dirtyCache = null;
+function dirtyState() {
+	const cache = dirtyCache;
+	if (cache && cache.generation === model.draftGeneration && cache.revision === model.revision && cache.loaded === model.loaded
+		&& cache.history === model.history && cache.undo === model.undoStack.length && cache.redo === model.redoStack.length
+		&& cache.conflict === model.conflict) return cache;
+	const changed = model.documentChanged();
+	dirtyCache = { generation: model.draftGeneration, revision: model.revision, loaded: model.loaded, history: model.history,
+		undo: model.undoStack.length, redo: model.redoStack.length, conflict: model.conflict, changed,
+		dirty: changed || (model.loaded && model.hasPendingVariable()) };
+	return dirtyCache;
+}
+const compositionCache = { generation: -1, snapshot: /** @type {PromptSnapshot | null} */ (null), value: /** @type {Composition | null} */ (null) };
+function currentComposition() {
+	if (compositionCache.value && compositionCache.generation === model.draftGeneration && compositionCache.snapshot === model.snapshot) return compositionCache.value;
+	const value = compose(activeProfile(), model.snapshot);
+	Object.assign(compositionCache, { generation: model.draftGeneration, snapshot: model.snapshot, value });
+	return value;
+}
+const showsComposition = () => model.draft.enabled || dirtyState().changed;
 const displayedPrompt = () => byId("prompt-view").value === "sent" ? model.applied?.prompt ?? "" : showsComposition() ? composition.prompt : model.snapshot.defaultPrompt;
-export const isDirty = () => model.isDirty();
+export const isDirty = () => dirtyState().dirty;
 const narrowScreen = () => win.matchMedia("(max-width: 620px)").matches;
 
 function syncPendingInputs() {
@@ -192,11 +228,12 @@ function syncPendingInputs() {
 	value.value !== model.pendingVariable.value && (value.value = model.pendingVariable.value);
 }
 
-const redraw = () => {
+const redraw = (/** @type {boolean} */ textOnly = false) => {
 	ops.notice = "";
-	render();
+	render(textOnly);
 };
-const changeConfig = (/** @type {(config: PromptConfig) => void} */ update, /** @type {string} */ group = "") => model.mutate(update, group) && redraw();
+const changeConfig = (/** @type {(config: PromptConfig) => void} */ update, /** @type {string} */ group = "", /** @type {boolean} */ textOnly = false) =>
+	model.mutate(update, group) && redraw(textOnly);
 const undoModel = (/** @type {boolean} */ redo = false) => model.undo(redo) && redraw();
 const refreshState = async () => model.loaded && win.document.visibilityState === "visible" && (await ops.refresh());
 
@@ -205,8 +242,8 @@ const materializedBlocks = (/** @type {PromptProfile} */ profile) =>
 const materialize = (/** @type {PromptProfile} */ profile) => (profile.blocks = materializedBlocks(profile));
 const blockFor = (/** @type {string} */ id) => /** @type {PromptBlock} */ (materialize(activeProfile()).find((block) => block.id === id));
 
-const changeBlock = (/** @type {(block: PromptBlock) => void} */ update, /** @type {string} */ group = "") =>
-	currentBlock() && changeConfig(() => update(blockFor(/** @type {PromptBlock} */ (currentBlock()).id)), group);
+const changeBlock = (/** @type {(block: PromptBlock) => void} */ update, /** @type {string} */ group = "", /** @type {boolean} */ textOnly = false) =>
+	currentBlock() && changeConfig(() => update(blockFor(/** @type {PromptBlock} */ (currentBlock()).id)), group, textOnly);
 const whenLoaded = (/** @type {(...args: any[]) => unknown} */ action) => (/** @type {any[]} */ ...args) => model.loaded ? action(...args) : undefined;
 const pushProfile = (/** @type {PromptProfile} */ profile) => Object.assign(model.draft, { profiles: [...model.draft.profiles, profile], active: profile.id });
 
@@ -263,10 +300,14 @@ const confirmDirty = (/** @type {string} */ title, /** @type {string} */ message
 
 function selectBlock(/** @type {string} */ id) {
 	ui.selections.set(model.draft.active, id);
-	activeProfile().mode === "raw" && switchMode("blocks");
+	const modeChanged = activeProfile().mode === "raw" && switchMode("blocks");
 	narrowScreen() && byId("app").classList.remove("nav-open");
 	syncPaneButtons();
-	render();
+	if (!modeChanged) {
+		renderNavigator();
+		renderEditor();
+		renderStats();
+	}
 }
 
 const reorderPlan = (/** @type {PromptProfile} */ profile, /** @type {string} */ id, /** @type {string} */ target, /** @type {boolean} */ after) => {
@@ -305,9 +346,10 @@ const switchMode = (/** @type {PromptProfile["mode"]} */ mode) => (!model.loaded
 function editText() {
 	if (!model.loaded || byId("editor").disabled) return;
 	const text = byId("editor").value;
-	activeProfile().mode === "raw" ? changeConfig(() => Object.assign(activeProfile(), { raw: text }), `text:${ui.editorKey}`)
-		: changeBlock((block) => Object.assign(block, { text }), `text:${ui.editorKey}`);
-	renderCursor();
+	ui.editorText = text;
+	const changed = activeProfile().mode === "raw" ? changeConfig(() => Object.assign(activeProfile(), { raw: text }), `text:${ui.editorKey}`, true)
+		: changeBlock((block) => Object.assign(block, { text }), `text:${ui.editorKey}`, true);
+	!changed && renderCursor();
 }
 
 function replaceRange(/** @type {number} */ start, /** @type {number} */ end, /** @type {string} */ text, /** @type {{ anchor: number; focus: number } | undefined} */ selection = undefined) {
@@ -351,12 +393,47 @@ function openFind(/** @type {boolean} */ show = true) {
 	updateFind();
 }
 
-function updateFind() {
+let lineCache = /** @type {{ text: string | null; starts: number[] }} */ ({ text: null, starts: [0] });
+function lineStartsOf(/** @type {string} */ text) {
+	if (lineCache.text === text) return lineCache.starts;
+	const starts = [0];
+	for (let index = text.indexOf("\n"); index !== -1; index = text.indexOf("\n", index + 1)) starts.push(index + 1);
+	lineCache = { text, starts };
+	return starts;
+}
+function lineIndexAt(/** @type {string} */ text, /** @type {number} */ offset) {
+	const starts = lineStartsOf(text);
+	let low = 0;
+	let high = starts.length - 1;
+	while (low < high) {
+		const middle = (low + high + 1) >> 1;
+		if ((starts[middle] ?? 0) <= offset) low = middle; else high = middle - 1;
+	}
+	return low;
+}
+
+let findCache = { text: /** @type {string | null} */ (null), query: /** @type {string | null} */ (null), sensitive: /** @type {boolean | null} */ (null) };
+function computeMatches() {
+	const text = ui.editorText;
+	const query = byId("find").value;
+	const sensitive = byId("find-case").checked;
+	if (findCache.text === text && findCache.query === query && findCache.sensitive === sensitive) return ui.matches;
+	ui.matches = literalMatches(text, query, sensitive);
+	findCache = { text, query, sensitive };
+	return ui.matches;
+}
+function refreshFindIndex() {
+	if (byId("find-bar").hidden) return;
 	const editor = byId("editor");
-	ui.matches = literalMatches(editor.value, byId("find").value, byId("find-case").checked);
-	const index = ui.matches.indexOf(editor.selectionStart);
-	set("find-count", "textContent", ui.matches.length ? `${index < 0 ? "–" : index + 1}/${ui.matches.length}` : "0",
-		...["find-prev", "find-next", "replace-one", "replace-all"].flatMap((id) => [id, "disabled", !ui.matches.length || editor.disabled]));
+	const matches = ui.matches;
+	const index = matches.indexOf(editor.selectionStart);
+	set("find-count", "textContent", matches.length ? `${index < 0 ? "–" : index + 1}/${matches.length}` : "0",
+		...["find-prev", "find-next", "replace-one", "replace-all"].flatMap((id) => [id, "disabled", !matches.length || editor.disabled]));
+}
+function updateFind() {
+	if (byId("find-bar").hidden) return;
+	computeMatches();
+	refreshFindIndex();
 }
 
 function findNext(/** @type {1 | -1} */ direction) {
@@ -370,9 +447,9 @@ function findNext(/** @type {1 | -1} */ direction) {
 	const position = /** @type {number} */ (ui.matches[index]);
 	editor.focus();
 	editor.setSelectionRange(position, position + byId("find").value.length);
-	!byId("wrap").checked && (editor.scrollTop = Math.max(0, (editor.value.slice(0, position).split("\n").length - 1) * parseFloat(win.getComputedStyle(editor).lineHeight) - editor.clientHeight / 2));
+	!byId("wrap").checked && (editor.scrollTop = Math.max(0, lineIndexAt(ui.editorText, position) * parseFloat(win.getComputedStyle(editor).lineHeight) - editor.clientHeight / 2));
 	syncGutter();
-	updateFind();
+	refreshFindIndex();
 	renderCursor();
 }
 
@@ -383,20 +460,48 @@ function replaceMatch(/** @type {boolean} */ all) {
 	const replacement = byId("replace").value;
 	const length = byId("find").value.length;
 	if (all) {
-		replaceRange(0, editor.value.length, [...ui.matches].reverse().reduce((value, index) => value.slice(0, index) + replacement + value.slice(index + length), editor.value));
+		/** @type {string[]} */
+		const chunks = [];
+		let last = 0;
+		for (const index of ui.matches) {
+			chunks.push(editor.value.slice(last, index), replacement);
+			last = index + length;
+		}
+		chunks.push(editor.value.slice(last));
+		replaceRange(0, editor.value.length, chunks.join(""));
 	} else {
 		const index = ui.matches.find((position) => position >= editor.selectionStart) ?? /** @type {number} */ (ui.matches[0]);
 		replaceRange(index, index + length, replacement);
 		findNext(1);
 	}
 }
-const syncGutter = () => byId("line-numbers").style.transform = `translateY(-${byId("editor").scrollTop}px)`;
+let gutterTransform = "";
+const syncGutter = () => {
+	const transform = `translateY(-${byId("editor").scrollTop}px)`;
+	if (gutterTransform !== transform) {
+		byId("line-numbers").style.transform = transform;
+		gutterTransform = transform;
+	}
+};
 
+let cursorCache = { text: /** @type {string | null} */ (null), start: -1, end: -1 };
 function renderCursor() {
 	const editor = byId("editor");
-	const before = editor.value.slice(0, editor.selectionStart);
-	set("cursor", "textContent", `Ln ${before.split("\n").length}, Col ${before.length - before.lastIndexOf("\n")}`,
-		"selection-count", "textContent", editor.selectionEnd - editor.selectionStart ? `${(editor.selectionEnd - editor.selectionStart).toLocaleString()} selected` : "");
+	const text = ui.editorText;
+	const start = editor.selectionStart;
+	const end = editor.selectionEnd;
+	if (cursorCache.text === text && cursorCache.start === start && cursorCache.end === end) return;
+	cursorCache = { text, start, end };
+	const starts = lineStartsOf(text);
+	let low = 0;
+	let high = starts.length - 1;
+	while (low < high) {
+		const middle = (low + high + 1) >> 1;
+		if ((starts[middle] ?? 0) <= start) low = middle; else high = middle - 1;
+	}
+	const line = low;
+	set("cursor", "textContent", `Ln ${line + 1}, Col ${start - (starts[line] ?? 0) + 1}`,
+		"selection-count", "textContent", end - start ? `${(end - start).toLocaleString()} selected` : "");
 }
 
 function renderChrome() {
@@ -414,7 +519,9 @@ function renderChrome() {
 	set("status", "textContent", statusText, "undo", "disabled", !model.loaded || !model.undoStack.length, "redo", "disabled", !model.loaded || !model.redoStack.length,
 		"profile-delete", "disabled", !model.loaded || model.draft.profiles.length <= 1, "keep-draft", "disabled", !model.remote || saving, "reload-remote", "disabled", saving);
 	attrs("app", "aria-busy", String(!model.loaded || saving), "save", "aria-busy", String(saving), "status", "data-tone", errorText ? "error" : dirty || model.conflict ? "dirty" : "");
-	byId("load-gate").classList.toggle("failed", Boolean(errorText));
+	const gate = byId("load-gate");
+	const failed = Boolean(errorText);
+	if (gate.classList.contains("failed") !== failed) gate.classList.toggle("failed", failed);
 }
 
 function renderProfiles() {
@@ -423,90 +530,159 @@ function renderProfiles() {
 	set("profile", "value", model.draft.active, "profile", "title", model.draft.enabled ? "Custom prompt active" : "Pi default active");
 }
 
+/** @typedef {{ row: HTMLLIElement, checkbox: HTMLInputElement, button: HTMLButtonElement, name: HTMLSpanElement, marker: HTMLSpanElement | null }} BlockRow */
+/** @type {Map<string, BlockRow>} */
+const blockRows = new Map();
+/** @type {Map<string, { name: string; content: string; paths: string; value: string }>} */
+const blockHaystacks = new Map();
+/** @type {string[]} */
+let navigatorOrder = [];
+
+/** @param {Composition["blocks"][number]} block */
+function blockHaystack(block) {
+	const paths = block.paths.join("\n");
+	const cached = blockHaystacks.get(block.id);
+	if (cached && cached.name === block.name && cached.content === block.content && cached.paths === paths) return cached.value;
+	const value = `${block.name}\n${block.content}\n${paths}`.toLowerCase();
+	blockHaystacks.set(block.id, { name: block.name, content: block.content, paths, value });
+	return value;
+}
+
+/** @param {string} id @returns {BlockRow} */
+function createBlockRow(id) {
+	const checkbox = node("input", { type: "checkbox", dataset: { focus: `toggle:${id}` }, on: {
+		change: (event) => changeConfig(() => Object.assign(blockFor(id), { enabled: /** @type {HTMLInputElement} */ (event.target).checked })),
+	} });
+	const name = node("span", {});
+	const button = node("button", { type: "button", className: "block-select", dataset: { focus: `select:${id}` },
+		on: { click: () => selectBlock(id) } }, name);
+	/** @type {HTMLLIElement} */
+	const row = node("li", { draggable: true, dataset: { block: id }, on: {
+		keydown: (event) => {
+			if (event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+				event.preventDefault();
+				moveBlock(id, event.key === "ArrowUp" ? -1 : 1);
+			}
+		},
+		dragstart: (event) => {
+			ui.draggedId = id;
+			event.dataTransfer?.setData("text/plain", id);
+			Object.assign(event.dataTransfer ?? {}, { effectAllowed: "move" });
+			row.classList.add("dragging");
+		},
+		dragend: () => {
+			ui.draggedId = "";
+			row.classList.remove("dragging");
+		},
+		dragover: (event) => {
+			event.preventDefault();
+			Object.assign(event.dataTransfer ?? {}, { dropEffect: "move" });
+			row.classList.add("drop-target");
+		},
+		dragleave: () => row.classList.remove("drop-target"),
+		drop: (event) => {
+			event.preventDefault();
+			const rect = row.getBoundingClientRect();
+			reorder(ui.draggedId || event.dataTransfer?.getData("text/plain") || "", id, event.clientY > rect.top + rect.height / 2);
+			ui.draggedId = "";
+		},
+	} }, checkbox, button);
+	return { row, checkbox, button, name, marker: null };
+}
+
 function renderNavigator() {
 	const profile = activeProfile();
 	const selected = profile.mode === "blocks" ? currentBlock() : null;
 	const query = byId("block-search").value.toLowerCase();
-	const focused = /** @type {HTMLElement | null} */ (win.document.activeElement)?.dataset.focus;
 	const list = byId("block-list");
 	const scroll = list.scrollTop;
-	const rows = composition.blocks.filter((block) => !query || `${block.name}\n${block.content}\n${block.paths.join("\n")}`.toLowerCase().includes(query)).map((block) => {
+	const focused = /** @type {HTMLElement | null} */ (win.document.activeElement)?.dataset.focus;
+	const ids = new Set(composition.blocks.map((block) => block.id));
+	for (const id of blockRows.keys()) if (!ids.has(id)) blockRows.delete(id);
+	for (const id of blockHaystacks.keys()) if (!ids.has(id)) blockHaystacks.delete(id);
+	/** @type {HTMLLIElement[]} */
+	const rows = [];
+	let visible = 0;
+	for (const block of composition.blocks) {
+		let data = blockRows.get(block.id);
+		if (!data) {
+			data = createBlockRow(block.id);
+			blockRows.set(block.id, data);
+		}
 		const state = !block.available && block.live ? "Source unavailable" : block.source !== null && !block.live ? "Edited" : "";
 		const active = selected?.id === block.id;
-		/** @type {HTMLLIElement} */
-		const row = node("li", { className: `block-row${active ? " selected" : ""}${block.enabled ? "" : " is-off"}`, draggable: true, dataset: { block: block.id }, on: {
-			keydown: (event) => {
-				if (event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
-					event.preventDefault();
-					moveBlock(block.id, event.key === "ArrowUp" ? -1 : 1);
-				}
-			},
-			dragstart: (event) => {
-				ui.draggedId = block.id;
-				event.dataTransfer?.setData("text/plain", block.id);
-				Object.assign(event.dataTransfer ?? {}, { effectAllowed: "move" });
-				row.classList.add("dragging");
-			},
-			dragend: () => {
-				ui.draggedId = "";
-				row.classList.remove("dragging");
-			},
-			dragover: (event) => {
-				event.preventDefault();
-				Object.assign(event.dataTransfer ?? {}, { dropEffect: "move" });
-				row.classList.add("drop-target");
-			},
-			dragleave: () => row.classList.remove("drop-target"),
-			drop: (event) => {
-				event.preventDefault();
-				reorder(ui.draggedId || event.dataTransfer?.getData("text/plain") || "", block.id, event.clientY > row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2);
-				ui.draggedId = "";
-			},
-		} },
-			node("input", { type: "checkbox", checked: block.enabled, dataset: { focus: `toggle:${block.id}` },
-				attrs: { "aria-label": `Include ${block.name}` },
-				on: { change: (event) => changeConfig(() => Object.assign(blockFor(block.id), { enabled: /** @type {HTMLInputElement} */ (event.target).checked })) } }),
-			node("button", { type: "button", className: "block-select", title: [block.name, state, ...block.paths, "Alt+↑/↓ to reorder"].filter(Boolean).join("\n"),
-				dataset: { focus: `select:${block.id}` },
-				attrs: { "aria-pressed": String(active), "aria-label": `${block.name}${state ? `, ${state.toLowerCase()}` : ""}${block.enabled ? "" : ", excluded"}` },
-				on: { click: () => selectBlock(block.id) } }, node("span", {}, block.name),
-			...(state ? [node("span", { className: "block-marker", attrs: { "aria-hidden": "true" } }, "·")] : [])),
-		);
-		return row;
-	});
-	list.replaceChildren(...rows);
-	list.scrollTop = scroll;
-	focused && [...list.querySelectorAll("[data-focus]")].map((element) => /** @type {HTMLElement} */ (element)).find((element) => element.dataset.focus === focused)?.focus();
-	set("no-blocks", "hidden", rows.length !== 0, "include-new", "checked", profile.includeNew);
+		const matches = !query || blockHaystack(block).includes(query);
+		matches && visible++;
+		setProp(data.row, "className", `block-row${active ? " selected" : ""}${block.enabled ? "" : " is-off"}`);
+		setProp(data.row, "hidden", !matches);
+		setProp(data.checkbox, "checked", block.enabled);
+		setAttr(data.checkbox, "aria-label", `Include ${block.name}`);
+		setProp(data.button, "title", [block.name, state, ...block.paths, "Alt+↑/↓ to reorder"].filter(Boolean).join("\n"));
+		if (data.name.textContent !== block.name) data.name.textContent = block.name;
+		setAttr(data.button, "aria-pressed", String(active));
+		setAttr(data.button, "aria-label", `${block.name}${state ? `, ${state.toLowerCase()}` : ""}${block.enabled ? "" : ", excluded"}`);
+		if (state && !data.marker) {
+			data.marker = node("span", { className: "block-marker", attrs: { "aria-hidden": "true" } }, "·");
+			data.button.append(data.marker);
+		} else if (!state && data.marker) {
+			data.marker.remove();
+			data.marker = null;
+		}
+		rows.push(data.row);
+	}
+	const order = composition.blocks.map((block) => block.id);
+	const sameOrder = order.length === navigatorOrder.length && order.every((id, index) => id === navigatorOrder[index]);
+	if (!sameOrder) {
+		list.replaceChildren(...rows);
+		navigatorOrder = order;
+		if (list.scrollTop !== scroll) list.scrollTop = scroll;
+		focused && [...list.querySelectorAll("[data-focus]")].map((element) => /** @type {HTMLElement} */ (element)).find((element) => element.dataset.focus === focused)?.focus();
+	}
+	set("no-blocks", "hidden", visible !== 0, "include-new", "checked", profile.includeNew);
 }
 
+let lineNumbersFor = "";
 function renderEditor() {
 	const profile = activeProfile();
 	const block = currentBlock();
 	const raw = profile.mode === "raw";
 	const key = `${profile.id}:${raw ? "raw" : block?.id ?? "empty"}`;
 	const text = raw ? profile.raw : block?.content ?? "";
+	const editor = byId("editor");
 	setTabs(["mode-blocks", "mode-raw"], raw ? 1 : 0);
-	if (ui.editorKey !== key || byId("editor").value !== text) {
-		Object.assign(byId("editor"), { value: text, ...(ui.editorKey !== key ? { scrollTop: 0 } : {}) });
-		ui.editorKey !== key && byId("editor").setSelectionRange(0, 0);
+	if (ui.editorKey !== key || editor.value !== text) {
+		const keyChanged = ui.editorKey !== key;
+		editor.value = text;
+		keyChanged && (editor.scrollTop = 0);
+		keyChanged && editor.setSelectionRange(0, 0);
 	}
 	ui.editorKey = key;
+	ui.editorText = text;
 	attrs("editor", "aria-label", raw ? "Full raw prompt" : `${block?.name ?? "Block"} content`);
 	if (block) {
 		const state = !block.enabled ? "Excluded" : !block.available && block.live ? "Unavailable" : block.source !== null && !block.live ? "Edited" : "";
-		set("block-kind", "textContent", state, "block-kind", "hidden", !state, "block-origin", "textContent", block.paths.join(" · ") || block.source || "",
-			"block-origin", "title", block.paths.join(" · ") || block.source || "", "block-live", "disabled", block.source === null,
+		const origin = block.paths.join(" · ") || block.source || "";
+		const index = composition.blocks.findIndex((item) => item.id === block.id);
+		set("block-kind", "textContent", state, "block-kind", "hidden", !state, "block-origin", "textContent", origin,
+			"block-origin", "title", origin, "block-live", "disabled", block.source === null,
 			"block-off", "textContent", block.enabled ? "Exclude" : "Include", "delete-block", "hidden", block.source !== null,
-			"move-up", "disabled", composition.blocks.findIndex((item) => item.id === block.id) <= 0,
-			"move-down", "disabled", composition.blocks.findIndex((item) => item.id === block.id) >= composition.blocks.length - 1);
+			"move-up", "disabled", index <= 0, "move-down", "disabled", index >= composition.blocks.length - 1);
 		byId("block-name").value !== block.name && (byId("block-name").value = block.name);
 		attrs("block-live", "aria-pressed", String(block.enabled && block.live), "block-edit", "aria-pressed", String(block.enabled && !block.live), "block-off", "aria-pressed", String(!block.enabled));
 	}
+	const showLines = byId("show-lines").checked && !byId("wrap").checked;
 	set("block-heading", "hidden", raw || !block, "block-controls", "hidden", raw || !block, "raw-heading", "hidden", !raw,
 		"editor-empty", "hidden", raw || Boolean(block), "editor", "disabled", !raw && !block, "interpolate", "checked", profile.interpolate,
-		"gutter", "hidden", !byId("show-lines").checked || byId("wrap").checked, "line-numbers", "textContent", Array.from({ length: text.split("\n").length }, (_, index) => index + 1).join("\n"),
-		"editor-size", "textContent", `~${estimateTokens(text).toLocaleString()} tokens · ${text.length.toLocaleString()} chars`, "editor", "wrap", byId("wrap").checked ? "soft" : "off");
+		"gutter", "hidden", !showLines, "editor-size", "textContent", `~${estimateTokens(text).toLocaleString()} tokens · ${text.length.toLocaleString()} chars`,
+		"editor", "wrap", byId("wrap").checked ? "soft" : "off");
+	if (showLines && lineNumbersFor !== text) {
+		const count = lineStartsOf(text).length;
+		/** @type {string[]} */
+		const numbers = new Array(count);
+		for (let index = 0; index < count; index++) numbers[index] = String(index + 1);
+		set("line-numbers", "textContent", numbers.join("\n"));
+		lineNumbersFor = text;
+	}
 	syncGutter();
 	renderCursor();
 	updateFind();
@@ -531,9 +707,14 @@ function renderVariables() {
 			button(`{{${label}}}`, () => insertVariable(key), { title: `Insert {{${key}}}` }))));
 }
 
+let toolsSnapshot = /** @type {PromptSnapshot | null} */ (null);
 function renderTools() {
 	const profile = activeProfile();
 	const disabled = new Set(profile.disabledTools ?? []);
+	if (model.snapshot !== toolsSnapshot) {
+		toolsSnapshot = model.snapshot;
+		model.knownTools = [...new Set([...model.snapshot.tools, ...model.draft.profiles.flatMap((item) => item.disabledTools ?? [])])];
+	}
 	const names = [...new Set([...model.knownTools, ...model.snapshot.tools, ...disabled])];
 	model.knownTools = names;
 	renderCached("disabled-tools", [profile.id, names, [...disabled]], () => byId("disabled-tools").replaceChildren(...(names.length ? names.map((name) =>
@@ -543,17 +724,30 @@ function renderTools() {
 					: (activeProfile().disabledTools ?? []).filter((tool) => tool !== name), }), `tools:${profile.id}`) } }), name)) : [node("span", { className: "muted" }, "No tools")])));
 }
 
+/** @param {string} text */
+function countLines(text) {
+	if (!text) return 0;
+	let lines = 1;
+	for (let index = text.indexOf("\n"); index !== -1; index = text.indexOf("\n", index + 1)) lines++;
+	return lines;
+}
+
 function renderStats() {
-	const prompt = displayedPrompt();
-	const tokens = estimateTokens(prompt);
+	const sent = byId("prompt-view").value === "sent";
+	const live = !sent && showsComposition();
+	const prompt = sent ? model.applied?.prompt ?? "" : live ? composition.prompt : model.snapshot.defaultPrompt;
+	const tokens = live ? composition.stats.tokens : estimateTokens(prompt);
+	const lines = live ? composition.stats.lines : countLines(prompt);
 	const size = model.snapshot.contextWindow;
 	const percent = size > 0 ? tokens / size * 100 : 0;
 	const block = currentBlock();
 	set("token-total", "textContent", `~${tokens.toLocaleString()} tokens`, "context-label", "textContent", size > 0 ? `~${percent.toFixed(1)}% / ${size.toLocaleString()}` : "context unknown",
-		"context-meter", "value", Math.min(percent, 100), "composition-stats", "textContent", `${prompt.length.toLocaleString()} chars · ${(prompt ? prompt.split("\n").length : 0).toLocaleString()} lines`,
-		"contribution", "textContent", byId("prompt-view").value !== "sent" && showsComposition() && activeProfile().mode === "blocks" && block
+		"context-meter", "value", Math.min(percent, 100), "composition-stats", "textContent", `${prompt.length.toLocaleString()} chars · ${lines.toLocaleString()} lines`,
+		"contribution", "textContent", live && activeProfile().mode === "blocks" && block
 			? `${block.enabled ? `~${block.tokens.toLocaleString()}` : "0"} selected · ${tokens && block.enabled ? Math.round(block.tokens / tokens * 100) : 0}%` : "");
-	byId("context-meter").classList.toggle("over", percent >= 90);
+	const meter = byId("context-meter");
+	const over = percent >= 90;
+	if (meter.classList.contains("over") !== over) meter.classList.toggle("over", over);
 	attrs("context-meter", "aria-valuetext", size > 0 ? `Estimated ${percent.toFixed(1)} percent of ${size} context tokens` : "Context window unknown");
 }
 
@@ -562,7 +756,7 @@ function renderPreview() {
 	const prompt = displayedPrompt();
 	const warnings = !sent && showsComposition() ? [composition.unresolved.length ? `Unresolved: ${composition.unresolved.map((name) => `{{${name}}}`).join(", ")}` : "",
 		composition.missing.length && activeProfile().mode === "blocks" ? `Missing live sources: ${composition.missing.join(", ")}` : ""].filter(Boolean) : [];
-	set("view-sent", "disabled", !model.applied, "prompt-state", "textContent", sent ? model.applied ? "" : "Not sent" : model.documentChanged() ? "Draft" : model.draft.enabled ? "Saved" : "Pi default",
+	set("view-sent", "disabled", !model.applied, "prompt-state", "textContent", sent ? model.applied ? "" : "Not sent" : dirtyState().changed ? "Draft" : model.draft.enabled ? "Saved" : "Pi default",
 		"prompt-state", "title", sent ? model.applied?.at ?? "" : "");
 	renderCached("preview-output", prompt, () => byId("preview-output").replaceChildren(
 		node("pre", { className: "preview-raw", innerHTML: highlight(prompt), attrs: { "aria-label": prompt ? "Complete system prompt" : "Empty system prompt" } })));
@@ -572,7 +766,7 @@ function renderPreview() {
 function renderDiff() {
 	const base = byId("diff-base").value;
 	const before = base === "applied" ? model.applied?.prompt ?? "" : model.snapshot.defaultPrompt;
-	renderCached("diff-output", [base, before, composition.prompt, base === "applied" ? model.applied : null], () => {
+	renderCached("diff-output", [base, before, composition.prompt, base === "applied" ? Boolean(model.applied) : false], () => {
 		if (base === "applied" && !model.applied) {
 			set("diff-summary", "textContent", "");
 			byId("diff-output").replaceChildren(node("p", { className: "empty" }, "No prompt has been applied in this session"));
@@ -618,7 +812,7 @@ const formatTime = (/** @type {string} */ value) => Number.isNaN(new Date(value)
 function renderVersions() {
 	const recovering = ops.operation?.task === "Recovery" ? ops.operation.id : "";
 	const saving = ops.operationIs("Save");
-	renderCached("version-list", [model.history, recovering, saving], () => {
+	renderCached("version-list", [model.history.map(({ id, at, name }) => [id, at, name]), recovering, saving], () => {
 		const rows = model.history.map((entry) => node("div", { className: "version-row" }, node("div", {}, node("strong", {}, entry.name), node("time", { dateTime: entry.at }, formatTime(entry.at))),
 			button(recovering === entry.id ? "Loading…" : "Recover",
 				() => confirmDirty("Recover saved revision?", "Replace this draft with the saved revision. You can undo this change.", "Recover", () => void ops.recover(entry.id)),
@@ -633,18 +827,32 @@ function renderInspector() {
 	inspection.render();
 }
 
-function render() {
+function pruneSelections() {
+	const ids = new Set(model.draft.profiles.map((profile) => profile.id));
+	for (const id of ui.selections.keys()) if (!ids.has(id)) ui.selections.delete(id);
+}
+
+function render(/** @type {boolean} */ textOnly = false) {
 	syncPendingInputs();
 	renderChrome();
 	if (!model.loaded) return;
-	composition = compose(activeProfile(), model.snapshot);
+	composition = currentComposition();
+	pruneSelections();
 	composition.blocks.some((block) => block.id === ui.selections.get(model.draft.active)) || ui.selections.set(model.draft.active, composition.blocks[0]?.id);
-	[renderProfiles, renderNavigator, renderEditor, renderVariables, renderTools, renderStats, renderInspector].forEach((draw) => draw());
+	if (!textOnly) renderProfiles();
+	renderNavigator();
+	renderEditor();
+	if (!textOnly) {
+		renderVariables();
+		renderTools();
+	}
+	renderStats();
+	renderInspector();
 }
 
 const setTabs = (/** @type {ElementId[]} */ ids, /** @type {number} */ selected) => ids.forEach((id, index) => {
 	attrs(id, "aria-selected", String(index === selected), "tabindex", index === selected ? "0" : "-1");
-	byId(id).tabIndex = index === selected ? 0 : -1;
+	setProp(byId(id), "tabIndex", index === selected ? 0 : -1);
 });
 
 const wireTabs = (/** @type {ElementId[]} */ ids, /** @type {(index: number) => unknown} */ activate) => ids.forEach((id, index) => {
@@ -834,7 +1042,7 @@ listen("editor", "input", editText);
 
 for (const event of /** @type {const} */ (["click", "keyup", "select"])) listen("editor", event, () => {
 	renderCursor();
-	!byId("find-bar").hidden && updateFind();
+	refreshFindIndex();
 });
 listen("editor", "scroll", syncGutter);
 listen("editor", "keydown", editorKeydown);
@@ -905,7 +1113,25 @@ win.addEventListener("beforeunload", (event) => {
 		event.returnValue = "";
 	}
 });
-win.document.addEventListener("visibilitychange", () => win.document.visibilityState === "visible" && void refreshState());
-win.setInterval(() => void refreshState(), 5000);
+let pollTimer = 0;
+function pollState() {
+	if (win.document.visibilityState === "visible") void refreshState();
+}
+function startPolling() {
+	if (pollTimer || typeof win.setInterval !== "function") return;
+	pollTimer = win.setInterval(pollState, 5000);
+}
+function stopPolling() {
+	if (!pollTimer) return;
+	typeof win.clearInterval === "function" && win.clearInterval(pollTimer);
+	pollTimer = 0;
+}
+win.document.addEventListener("visibilitychange", () => {
+	if (win.document.visibilityState === "visible") {
+		startPolling();
+		void refreshState();
+	} else stopPolling();
+});
+startPolling();
 syncPaneButtons();
 void ops.load();

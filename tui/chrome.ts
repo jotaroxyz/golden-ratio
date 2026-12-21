@@ -7,8 +7,9 @@ export function borderText(theme: Theme, width: number, left = "", right = ""): 
   const available = width - 2;
   const leftReserve = left ? Math.min(visibleWidth(left) + 2, Math.floor(available * 0.6)) + 1 : 0;
   const suffix = right ? truncateToWidth(` ${right} `, Math.max(0, available - leftReserve), "…") : "";
-  const prefix = left ? truncateToWidth(` ${left} `, Math.max(0, available - visibleWidth(suffix) - (suffix ? 1 : 0)), "…") : "";
-  return rule(1) + prefix + rule(available - visibleWidth(prefix) - visibleWidth(suffix)) + suffix + rule(1);
+  const suffixWidth = suffix ? visibleWidth(suffix) : 0;
+  const prefix = left ? truncateToWidth(` ${left} `, Math.max(0, available - suffixWidth - (suffix ? 1 : 0)), "…") : "";
+  return rule(1) + prefix + rule(available - visibleWidth(prefix) - suffixWidth) + suffix + rule(1);
 }
 
 export function sectionLine(label: string, width: number): string {
@@ -17,7 +18,6 @@ export function sectionLine(label: string, width: number): string {
 }
 
 /** Join prefitted cells with dim vertical rules. */
-export function frameRow(theme: Theme, cells: readonly string[]): string {
-  const bar = theme.fg("dim", "│");
+export function frameRow(theme: Theme, cells: readonly string[], bar = theme.fg("dim", "│")): string {
   return bar + cells.join(bar) + bar;
 }

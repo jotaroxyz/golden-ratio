@@ -3,26 +3,49 @@ import { mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { atomicWriteFile, atomicWriteFileSync } from "./fs.ts";
-import { lockToken, releaseLock, tryAcquireLock } from "./lock.ts";
+import { lockToken, releaseLockAsync, tryAcquireLockAsync } from "./lock.ts";
 
 export { withFileMutationQueue as withPathMutationQueue };
 
 // A waiter outlives dead-owner lock recovery so a crashed holder's lock is reclaimed in one call.
 const LOCK_WAIT_MS = 10_000;
+const RETRY_INITIAL_MS = 5;
+const RETRY_MAX_MS = 200;
+const LOAD_CONCURRENCY = 16;
+const ensuredLockDirectories = new Set<string>();
+const isCode = (error: unknown, code: string): boolean => (error as NodeJS.ErrnoException).code === code;
+
+async function ensureLockDirectory(directory: string): Promise<void> {
+  if (ensuredLockDirectories.has(directory)) return;
+  await mkdir(directory, { recursive: true });
+  ensuredLockDirectories.add(directory);
+}
 
 /** Serialize read-merge-write across processes with a token lock file; the in-process queue only covers this process, so every read-merge-write section needs this lock too. */
 export async function withFileLock<T>(lockPath: string, run: () => Promise<T>): Promise<T> {
-  await mkdir(dirname(lockPath), { recursive: true });
+  const directory = dirname(lockPath);
+  await ensureLockDirectory(directory);
   const token = lockToken();
   const deadline = Date.now() + LOCK_WAIT_MS;
-  while (!tryAcquireLock(lockPath, token)) {
+  let retryMs = RETRY_INITIAL_MS;
+  for (;;) {
+    try {
+      if (await tryAcquireLockAsync(lockPath, token)) break;
+    } catch (error) {
+      if (isCode(error, "ENOENT") && ensuredLockDirectories.delete(directory)) {
+        await ensureLockDirectory(directory);
+        continue;
+      }
+      throw error;
+    }
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${lockPath}`);
-    await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 15));
+    await new Promise((resolve) => setTimeout(resolve, retryMs * (0.75 + Math.random() * 0.5)));
+    retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
   }
   try {
     return await run();
   } finally {
-    releaseLock(lockPath, token);
+    await releaseLockAsync(lockPath, token);
   }
 }
 
@@ -132,7 +155,7 @@ export class JsonDirectory {
   private flushScan(): boolean {
     if (!this.scan) return false;
     this.scan = false;
-    for (const name of this.cache.keys()) this.changed.add(name);
+    for (const [name, entry] of this.cache) if (entry.stamp !== undefined) this.changed.add(name);
     return true;
   }
 
@@ -142,11 +165,19 @@ export class JsonDirectory {
     const changed = new Set(this.changed);
     this.changed.clear();
     if (scanned) {
+      const present = new Set<string>();
       for (const entry of await readdir(this.directory, { withFileTypes: true }).catch(() => [])) {
-        if (entry.isFile() && entry.name.endsWith(".json")) changed.add(entry.name);
+        if (entry.isFile() && entry.name.endsWith(".json")) {
+          present.add(entry.name);
+          changed.add(entry.name);
+        }
       }
+      for (const name of this.cache.keys()) if (!present.has(name)) this.cache.delete(name);
     }
-    await Promise.all([...changed].map((name) => this.load(name)));
+    const names = [...changed];
+    for (let index = 0; index < names.length; index += LOAD_CONCURRENCY) {
+      await Promise.all(names.slice(index, index + LOAD_CONCURRENCY).map((name) => this.load(name)));
+    }
     return this.cache;
   }
 
@@ -171,6 +202,8 @@ export class JsonDirectory {
     this.closed = true;
     this.watcher?.close();
     this.watcher = undefined;
+    this.cache.clear();
+    this.changed.clear();
   }
 
   private async signature(path: string): Promise<string | undefined> {
@@ -182,8 +215,12 @@ export class JsonDirectory {
   private async load(name: string): Promise<void> {
     const path = join(this.directory, name);
     const stamp = await this.signature(path);
+    if (stamp === undefined) {
+      this.cache.delete(name);
+      return;
+    }
     if (this.cache.get(name)?.stamp === stamp) return;
-    const value = stamp === undefined ? undefined : await readFile(path, "utf8").then((text) => JSON.parse(text) as unknown).catch(() => undefined);
+    const value = await readFile(path, "utf8").then((text) => JSON.parse(text) as unknown).catch(() => undefined);
     this.cache.set(name, { stamp, value });
   }
 }

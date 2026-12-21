@@ -5,13 +5,13 @@ import {getSupportedThinkingLevels} from "@earendil-works/pi-ai/models";
 import {colorToHex, truncateToWidth, visibleWidth, type RgbColor, type Terminal, type TerminalColors, type TUI} from "@earendil-works/pi-tui";
 import {dockHost, dockSlots} from "../host.ts";
 import {contributeSettings, toggleSetting} from "../settings.ts";
-import {METRICS_ENTRY} from "../session.ts";
+import {entryUsage, METRICS_ENTRY, usageCost} from "../session.ts";
 import type { SessionFactEvents, SessionFacts, SessionGuard } from "../session-facts.ts";
 import {PiutifyConfigStore, parseConversationWidth, type PiutifyConfig} from "./config.ts";
 import {installConversationColumn} from "./conversation.ts";
 import {installCompactDock, sidebarWidth} from "./dock.ts";
 import {SidebarProjects, type SidebarProject, type SidebarSession} from "./projects.ts";
-import {contextLabel, directoryLabel, PiutifySidebar, sidebarContext, sidebarCost, viewSidebarSession, type SidebarAction, type SidebarData} from "./sidebar.ts";
+import {contextLabel, directoryLabel, PiutifySidebar, sidebarContext, viewSidebarSession, type SidebarAction, type SidebarData} from "./sidebar.ts";
 import {installThinCursor, PiutifyEditor} from "./editor.ts";
 import {installThinkingPanels} from "./thinking.ts";
 import {installCollapsedToolImages, registerToolReceipts} from "./tools.ts";
@@ -43,8 +43,14 @@ export function footerLine(left: string, right: string, width: number): string[]
   return visibleWidth(leftText) ? [leftText + " ".repeat(width - visibleWidth(leftText) - visibleWidth(rightText)) + rightText] : [rightText];
 }
 
+let shimmerText: string | undefined;
+let shimmerCells: string[] = [];
 export function footerShimmer(text: string, theme: Theme, frame: number): string {
-  const cells = Array.from(FOOTER_SEGMENTER.segment(text), ({ segment }) => segment);
+  if (shimmerText !== text) {
+    shimmerText = text;
+    shimmerCells = Array.from(FOOTER_SEGMENTER.segment(text), ({ segment }) => segment);
+  }
+  const cells = shimmerCells;
   if (!cells.length) return "";
   const center = frame % cells.length;
   const colorAt = (index: number) => shimmerColors[Math.min(Math.abs(index - center), 3)]!;
@@ -112,7 +118,11 @@ export class PiutifyActions {
 export class TerminalCanvas {
   private applied?: string;
 
-  constructor(private readonly terminal: Terminal, private readonly original: TerminalColors) {}
+  constructor(private readonly terminal: Terminal, private original: TerminalColors) {}
+
+  setOriginal(colors: TerminalColors): void {
+    this.original = colors;
+  }
 
   apply(theme: Theme): void {
     if (theme.name !== "piutify-dark" && theme.name !== "piutify-light") return this.restore();
@@ -176,6 +186,7 @@ const footerView = (active: boolean, sidebarVisible: boolean, idle: boolean, lef
 export class SessionService {
   private readonly config = new PiutifyConfigStore((error) => this.reportError(error));
   private readonly projects = new SidebarProjects();
+  private configLoaded = false;
   private readonly actions: PiutifyActions;
   private readonly editorFactory: EditorFactory = (tui, theme, keys) => new PiutifyEditor(tui, theme, keys, () => this.getRenderTheme());
   private activeTui?: TUI;
@@ -199,16 +210,19 @@ export class SessionService {
   };
   private view = {
     usageKey: undefined as string | undefined,
+    usageBase: "",
+    usageAt: 0,
+    usage: undefined as ReturnType<ExtensionContext["getContextUsage"]>,
     usageLabel: "",
-    sidebarUsageKey: undefined as string | undefined,
-    sidebarUsage: "",
     sidebarSignature: "",
   };
+  private cost = { sessionId: "", initialized: false, count: 0, total: 0, leaf: undefined as object | undefined, seen: new WeakSet<object>() };
   private previousEditor?: { factory: EditorFactory | undefined };
   private sidebar?: PiutifySidebar;
   private project = {
     rows: [] as SidebarProject[],
     signature: "",
+    revision: -1,
     polling: false,
   };
   private sessionEpoch = 0;
@@ -245,15 +259,24 @@ export class SessionService {
     this.offs.push(
       facts.on("session_start", ({ ctx }) => this.start(ctx).catch(this.reportError)),
       facts.on("agent_start", ({ ctx }) => ifTracking(() => {
+        this.ensureAnimation();
         void this.projects.update("running", ctx).catch(this.reportError);
         refresh();
       })),
-      facts.on("turn_start", () => ifTracking(refresh)),
+      facts.on("turn_start", () => ifTracking(() => {
+        this.ensureAnimation();
+        refresh();
+      })),
       ...(["turn_end", "model_select", "thinking_level_select"] as const).map((event) => facts.on(event, () => this.guard(refresh))),
+      ...(["branch_reset", "session_tree"] as const).map((event) => facts.on(event, () => {
+        this.resetAccounting();
+        this.guard(refresh);
+      })),
       facts.on("session_info_changed", ({ ctx }) => ifTracking(() =>
         ctx ? void this.projects.rename(ctx).catch(this.reportError) : undefined)),
       facts.on("agent_settled", ({ outcome, ctx }: SessionFactEvents["agent_settled"]) => (async () => {
         if (!facts.snapshot().tracking) return;
+        this.stopAnimation();
         const epoch = this.sessionEpoch;
         const identity = this.facts.identity();
         await this.projects.update(outcome, ctx).catch(this.reportError);
@@ -269,19 +292,26 @@ export class SessionService {
     this.registerSettings();
   }
 
-  private async installTerminal(theme: Theme): Promise<void> {
-    const colors = this.activeTui ? await this.activeTui.queryTerminalColors({ timeoutMs: 100 }) : {};
-    if (this.activeTui) {
-      this.canvasInstance = new TerminalCanvas(this.activeTui.terminal, colors);
-      const restoreCursor = installThinCursor(this.activeTui);
-      const terminalCanvas = this.canvasInstance;
-      this.restoreTerminal = () => {
-        restoreCursor();
-        terminalCanvas.restore();
-      };
-      process.once("exit", this.restoreTerminal);
-    }
-    this.canvasInstance?.apply(theme);
+  private installTerminal(theme: Theme): void {
+    if (!this.activeTui) return;
+    this.canvasInstance = new TerminalCanvas(this.activeTui.terminal, {});
+    const restoreCursor = installThinCursor(this.activeTui);
+    const terminalCanvas = this.canvasInstance;
+    this.restoreTerminal = () => {
+      restoreCursor();
+      terminalCanvas.restore();
+    };
+    process.once("exit", this.restoreTerminal);
+    terminalCanvas.apply(theme);
+  }
+
+  private async queryTerminalColors(theme: Theme): Promise<void> {
+    const tui = this.activeTui;
+    if (!tui) return;
+    const colors = await tui.queryTerminalColors({timeoutMs: 100});
+    if (this.activeTui !== tui || !this.canvasInstance) return;
+    this.canvasInstance.setOriginal(colors);
+    this.canvasInstance.apply(theme);
   }
 
   private cleanupTerminal(): void {
@@ -333,7 +363,10 @@ export class SessionService {
     Object.assign(this, { reportedError: "", currentContext: ctx, renderTheme: attempt(() => ctx.ui.theme, this.renderTheme) });
     this.resetViewCaches();
     try {
-      await this.config.load();
+      if (!this.configLoaded) {
+        await this.config.load();
+        this.configLoaded = true;
+      }
       this.projects.reopen();
       await this.projects.enter(ctx).catch(this.reportError);
       if (ctx.mode !== "tui") return;
@@ -351,7 +384,7 @@ export class SessionService {
         this.footerState.data = footerData;
         return (this.footerState.footer = this.createFooter(tui, theme, footerData));
       });
-      await this.installTerminal(ctx.ui.theme);
+      this.installTerminal(ctx.ui.theme);
       this.applyEditor(this.config.cached().minimalPrompt);
       const tui = this.activeTui;
       if (tui) {
@@ -366,6 +399,7 @@ export class SessionService {
       }
       this.syncSidebar();
       this.startAnimation();
+      await this.queryTerminalColors(ctx.ui.theme);
       ctx.ui.setWorkingVisible(false);
       ctx.ui.setHiddenThinkingLabel("Thought");
     } catch (error) {
@@ -379,7 +413,7 @@ export class SessionService {
     rescue(() => this.pi.appendEntry(METRICS_ENTRY, { elapsed: snapshot.elapsedMs, turns: snapshot.turns }), this.reportError);
   };
 
-  private applyEditor(minimalPrompt = this.config.get().minimalPrompt): void {
+  private applyEditor(minimalPrompt = this.config.cached().minimalPrompt): void {
     const ctx = this.currentContext;
     if (!ctx) return;
     const current = ctx.ui.getEditorComponent();
@@ -392,24 +426,35 @@ export class SessionService {
     }
   }
 
-  /** Start or stop the sidebar refresh cadence using the current configuration. */
-  private syncSidebar(): void {
+  private stopSidebarCadence(): void {
     clearInterval(this.timer.cadence);
     Object.assign(this.timer, { cadence: undefined, ticks: 0 });
-    if (!this.config.get().sidebar || !this.currentContext) this.unfocusSidebar();
-    else {
-      this.guard(() => this.refreshSidebarView());
-      void this.pollProjects().catch(this.reportError);
-      this.timer.cadence = setInterval(() => this.guard(() => {
-        if (!this.sidebarVisible()) return;
-        if (this.facts.snapshot().working) {
-          this.refreshSidebarView();
-          this.requestRender();
-        }
-        if (++this.timer.ticks % 2 === 0) void this.pollProjects().catch(this.reportError);
-      }), 1000);
-      this.timer.cadence.unref();
-    }
+  }
+
+  private startSidebarCadence(): void {
+    if (this.timer.cadence || !this.sidebarVisible()) return;
+    this.guard(() => this.refreshSidebarView());
+    void this.pollProjects().catch(this.reportError);
+    this.timer.ticks = 0;
+    this.timer.cadence = setInterval(() => this.guard(() => {
+      if (!this.sidebarVisible()) {
+        this.stopSidebarCadence();
+        return;
+      }
+      if (this.facts.snapshot().working) {
+        this.refreshSidebarView();
+        this.requestRender();
+      }
+      if (++this.timer.ticks % 2 === 0) void this.pollProjects().catch(this.reportError);
+    }), 1000);
+    this.timer.cadence.unref();
+  }
+
+  /** Start or stop the sidebar refresh cadence using the current configuration. */
+  private syncSidebar(): void {
+    this.stopSidebarCadence();
+    if (!this.config.cached().sidebar || !this.currentContext) this.unfocusSidebar();
+    else this.startSidebarCadence();
     this.invalidateTerminal();
     this.requestRender();
   }
@@ -426,7 +471,7 @@ export class SessionService {
     const pendingPoll = this.pollTask;
     this.pollTask = undefined;
     this.sessionEpoch++;
-    Object.assign(this.project, { rows: [], signature: "", polling: false });
+    Object.assign(this.project, { rows: [], signature: "", revision: -1, polling: false });
     for (const timer of [this.timer.cadence, this.timer.animation]) clearInterval(timer);
     Object.assign(this.timer, { cadence: undefined, animation: undefined, ticks: 0 });
     bestEfforts(this.trackerOffs.splice(0)); // teardown must still release every other resource.
@@ -464,16 +509,16 @@ export class SessionService {
     };
     const setWidth = async (value: string): Promise<void> => setConversation({ conversationWidth: parseConversationWidth(value) });
     const toggle = (id: string, key: BoolKey, label: (on: boolean) => string, set?: (enabled: boolean) => Promise<void>) =>
-      toggleSetting({ id, label, get: () => config.get()[key], set: set ?? ((enabled) => config.set({ [key]: enabled })) });
+      toggleSetting({ id, label, get: () => config.cached()[key], set: set ?? ((enabled) => config.set({ [key]: enabled })) });
     contributeSettings(pi, () => [
       toggle("piutify.sidebar", "sidebar", (on) => on ? `sidebar on${this.tooNarrow() ? " · needs 100+ columns" : ""}` : "sidebar off", setSidebar),
       toggle("piutify.center", "centerConversation", (on) => `center conversation ${on ? "on" : "off"}`, (enabled) => setConversation({ centerConversation: enabled })),
       {
         id: "piutify.width",
-        label: `conversation width ${config.get().conversationWidth}`,
+        label: `conversation width ${config.cached().conversationWidth}`,
         run: (args) => setWidth(args),
         open: async (ctx) => {
-          await ctx.ui.input("conversation width", String(config.get().conversationWidth))
+          await ctx.ui.input("conversation width", String(config.cached().conversationWidth))
             .then((value) => value !== undefined ? setWidth(value) : undefined);
         },
       },
@@ -495,7 +540,7 @@ export class SessionService {
         const { currentContext: ctx, sidebar: component, activeTui: tui } = this;
         if (!ctx || !component || tui?.hasOverlay()) return;
         if (component.focused) return this.unfocusSidebar();
-        if (!config.get().sidebar) await setSidebar(true);
+        if (!config.cached().sidebar) await setSidebar(true);
         if (!this.sidebarVisible()) return;
         tui?.setFocus(component);
         tui?.requestRender();
@@ -503,14 +548,17 @@ export class SessionService {
     });
   }
 
+  private resetCost(): void {
+    this.cost = { sessionId: "", initialized: false, count: 0, total: 0, leaf: undefined, seen: new WeakSet<object>() };
+  }
+
+  private readonly resetAccounting = (): void => {
+    this.resetCost();
+    Object.assign(this.view, { usageKey: undefined, usageBase: "", usageAt: 0, usage: undefined, usageLabel: "", sidebarSignature: "" });
+  };
+
   private readonly resetViewCaches = (): void => {
-    this.view = {
-      usageKey: undefined,
-      usageLabel: "",
-      sidebarUsageKey: undefined,
-      sidebarUsage: "",
-      sidebarSignature: "",
-    };
+    this.resetAccounting();
   };
 
   private readonly statusText = (): string => [...(this.footerState.data?.getExtensionStatuses().values() ?? [])].filter(Boolean).join(" · ");
@@ -541,9 +589,9 @@ export class SessionService {
     this.project.polling = true;
     const task = this.projects.read().then((rows) => {
       if (epoch !== this.sessionEpoch || !this.facts.isCurrent(identity) || !this.sidebarVisible()) return;
-      const signature = JSON.stringify(rows);
-      if (signature === this.project.signature) return;
-      Object.assign(this.project, { signature, rows });
+      const revision = this.projects.revision;
+      if (revision === this.project.revision) return;
+      Object.assign(this.project, { revision, signature: `rev:${revision}`, rows });
       this.refreshSidebarView();
       this.requestRender();
     }).finally(() => {
@@ -553,18 +601,86 @@ export class SessionService {
     try { await task; } finally { if (this.pollTask === task) this.pollTask = undefined; }
   }
 
+  private usageContext(ctx: ExtensionContext, usage: ReturnType<ExtensionContext["getContextUsage"]>): ExtensionContext {
+    return { getContextUsage: () => usage, model: ctx.model } as unknown as ExtensionContext;
+  }
+
+  private usageSnapshot(ctx: ExtensionContext, leafKey: string | null | undefined, modelKey: string, working: boolean): ReturnType<ExtensionContext["getContextUsage"]> {
+    const sessionId = ctx.sessionManager.getSessionId();
+    const base = `${sessionId}:${modelKey}`;
+    const key = `${base}:${leafKey ?? ""}`;
+    const view = this.view;
+    if (view.usageKey === key) return view.usage;
+    const now = Date.now();
+    if (view.usageKey !== undefined && view.usageBase === base && working && now - view.usageAt < 1000) return view.usage;
+    const usage = ctx.getContextUsage();
+    Object.assign(view, {
+      usageKey: key,
+      usageBase: base,
+      usageAt: now,
+      usage,
+      usageLabel: contextLabel(this.usageContext(ctx, usage)),
+    });
+    return usage;
+  }
+
+  private transcriptCost(ctx: ExtensionContext): number {
+    const manager = ctx.sessionManager;
+    const sessionId = manager.getSessionId();
+    if (sessionId !== this.cost.sessionId) {
+      this.resetCost();
+      this.cost.sessionId = sessionId;
+    }
+    const extended = manager as Partial<ExtensionContext["sessionManager"]> & { getEntryCount?: () => number };
+    const count = typeof extended.getEntryCount === "function" ? extended.getEntryCount() : undefined;
+    if (typeof extended.getLeafEntry !== "function" || typeof extended.getEntry !== "function" || count === undefined) {
+      return this.rebuildCost(ctx.sessionManager.getEntries(), undefined);
+    }
+    const leaf = extended.getLeafEntry();
+    if (this.cost.initialized && count === this.cost.count && leaf === this.cost.leaf) return this.cost.total;
+    if (!this.cost.initialized || count < this.cost.count) return this.rebuildCost(ctx.sessionManager.getEntries(), leaf);
+    const fresh: object[] = [];
+    let cursor = leaf;
+    while (cursor && !this.cost.seen.has(cursor)) {
+      fresh.push(cursor);
+      if (!cursor.parentId) break;
+      cursor = extended.getEntry(cursor.parentId);
+    }
+    if (fresh.length !== count - this.cost.count) return this.rebuildCost(ctx.sessionManager.getEntries(), leaf);
+    for (const entry of fresh) {
+      this.cost.seen.add(entry);
+      const found = entryUsage(entry);
+      if (found) this.cost.total += usageCost(found.usage);
+    }
+    this.cost.count += fresh.length;
+    this.cost.leaf = leaf;
+    this.cost.initialized = true;
+    return this.cost.total;
+  }
+
+  private rebuildCost(entries: readonly unknown[], leaf: object | undefined): number {
+    let total = 0;
+    const seen = new WeakSet<object>();
+    for (const entry of entries) {
+      if (typeof entry === "object" && entry !== null) seen.add(entry);
+      const found = entryUsage(entry);
+      if (found) total += usageCost(found.usage);
+    }
+    this.cost = { sessionId: this.cost.sessionId, initialized: true, count: entries.length, total, leaf, seen };
+    return total;
+  }
+
   private refreshSidebarView(): void {
     const ctx = this.currentContext;
     if (!ctx || !this.sidebarVisible()) return;
     const { model, working, elapsedMs, turns, thinking } = this.facts.snapshot();
-    const key = `${ctx.sessionManager.getLeafId()}:${model?.provider}/${model?.id}`;
-    if (key !== this.view.sidebarUsageKey) {
-      Object.assign(this.view, { sidebarUsageKey: key, sidebarUsage: sidebarContext(ctx, sidebarCost(ctx.sessionManager.getEntries())) });
-    }
+    const modelKey = `${model?.provider}/${model?.id}`;
+    this.usageSnapshot(ctx, ctx.sessionManager.getLeafId(), modelKey, working || !ctx.isIdle());
+    const sidebarUsage = sidebarContext(this.usageContext(ctx, this.view.usage), this.transcriptCost(ctx));
     const modelLabel = model?.name ?? model?.id ?? "no model";
     const statuses = this.statusText();
     const signature = JSON.stringify([
-      working, Math.floor(elapsedMs / 1000), turns, modelLabel, thinking, this.view.sidebarUsage, statuses, this.project.signature,
+      working, Math.floor(elapsedMs / 1000), turns, modelLabel, thinking, sidebarUsage, statuses, this.project.signature,
     ]);
     if (signature === this.view.sidebarSignature) return;
     this.view.sidebarSignature = signature;
@@ -575,7 +691,7 @@ export class SessionService {
       turns,
       model: modelLabel,
       thinking,
-      context: this.view.sidebarUsage,
+      context: sidebarUsage,
       statuses,
       projects: this.project.rows,
     } satisfies SidebarData);
@@ -584,28 +700,46 @@ export class SessionService {
   private footerView(): FooterView {
     const ctx = this.currentContext;
     if (!ctx) return footerView(false, false, true);
-    if (this.sidebarVisible()) return footerView(true, true, ctx.isIdle());
+    if (this.sidebarVisible()) {
+      this.startSidebarCadence();
+      return footerView(true, true, ctx.isIdle());
+    }
+    this.stopSidebarCadence();
     this.unfocusSidebar();
     const statuses = this.statusText();
     const { model, thinking: level } = this.facts.snapshot();
-    const key = `${ctx.sessionManager.getSessionId()}:${ctx.sessionManager.getLeafId()}:${model?.provider}/${model?.id}`;
-    if (key !== this.view.usageKey) Object.assign(this.view, { usageKey: key, usageLabel: contextLabel(ctx) });
     const idle = ctx.isIdle();
+    const modelKey = `${model?.provider}/${model?.id}`;
+    this.usageSnapshot(ctx, ctx.sessionManager.getLeafId(), modelKey, !idle);
     const left = [directoryLabel(ctx.cwd), this.footerState.data?.getGitBranch(), statuses].filter(Boolean).join(" · ");
     const right = [model?.name ?? model?.id ?? "no model", level === "off" ? "" : level, this.view.usageLabel].filter(Boolean).join(" · ");
     return footerView(true, false, idle, left, right);
   }
 
-  private startAnimation(): void {
+  private stopAnimation(): void {
     clearInterval(this.timer.animation);
+    this.timer.animation = undefined;
+  }
+
+  private ensureAnimation(): void {
+    if (this.timer.animation || !this.activeTui || !this.currentContext || this.currentContext.mode !== "tui") return;
+    this.startAnimation();
+  }
+
+  private startAnimation(): void {
+    this.stopAnimation();
     this.timer.refreshAt = 0;
     this.timer.animation = setInterval(() => this.guard(() => {
+      const ctx = this.currentContext;
+      if (!ctx || ctx.isIdle()) {
+        this.stopAnimation();
+        return;
+      }
       const now = Date.now();
       if (now - this.timer.refreshAt >= 1000) {
         this.timer.refreshAt = now;
         this.config.get();
       }
-      if (!this.currentContext || this.currentContext.isIdle()) return;
       if (this.sidebarVisible()) this.sidebar?.animate();
       else this.footerState.footer?.tick();
     }), 80);

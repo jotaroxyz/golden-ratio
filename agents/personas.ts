@@ -1,4 +1,4 @@
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../util.ts";
@@ -62,13 +62,28 @@ function parseStrictFrontmatter(source: string): { frontmatter: unknown; body: s
   if (!text.startsWith("---")) return { frontmatter: {}, body: text };
   if (text === "---") throw new Error("unclosed frontmatter");
   if (!text.startsWith("---\n")) throw new Error("frontmatter opening must be an exact --- line");
-  const lines = text.slice(4).split("\n");
-  const closing = lines.findIndex((line) => line === "---");
-  if (closing === -1) throw new Error("unclosed frontmatter");
-  const yamlLines = lines.slice(0, closing);
-  if (yamlLines.some((line) => line.startsWith("---"))) throw new Error("invalid frontmatter closing fence");
-  const yaml = yamlLines.join("\n");
-  const body = lines.slice(closing + 1).join("\n");
+  const yamlStart = 4;
+  let closingStart = -1;
+  let closingEnd = -1;
+  let sawFencePrefix = false;
+  let lineStart = yamlStart;
+  while (lineStart <= text.length) {
+    const newline = text.indexOf("\n", lineStart);
+    const lineEnd = newline === -1 ? text.length : newline;
+    const line = text.slice(lineStart, lineEnd);
+    if (line === "---") {
+      closingStart = lineStart;
+      closingEnd = lineEnd;
+      break;
+    }
+    if (line.startsWith("---")) sawFencePrefix = true;
+    if (newline === -1) break;
+    lineStart = newline + 1;
+  }
+  if (closingStart === -1) throw new Error("unclosed frontmatter");
+  if (sawFencePrefix) throw new Error("invalid frontmatter closing fence");
+  const yaml = closingStart === yamlStart ? "" : text.slice(yamlStart, closingStart - 1);
+  const body = closingEnd < text.length ? text.slice(closingEnd + 1) : "";
   const { frontmatter } = parseFrontmatter(`---\n${yaml}\n---\n`);
   return { frontmatter, body };
 }
@@ -95,6 +110,9 @@ export function parsePersona(name: string, source: string): Persona {
   };
 }
 
+type CachedPersonaFile = { signature: string; persona?: Persona; error?: string };
+const personaDirectoryCache = new Map<string, Map<string, CachedPersonaFile>>();
+
 export async function loadPersonas(directory: string): Promise<{ personas: Persona[]; errors: string[] }> {
   const personas: Persona[] = [];
   const errors: string[] = [];
@@ -102,10 +120,34 @@ export async function loadPersonas(directory: string): Promise<{ personas: Perso
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   })).filter((file) => /\.md$/i.test(file.name) && (file.isFile() || file.isSymbolicLink()));
-  await Promise.all(files.map((file) =>
-    readFile(join(directory, file.name), "utf8")
-      .then((source) => personas.push(parsePersona(basename(file.name, file.name.slice(-3)), source)))
-      .catch((error: unknown) => errors.push(`${file.name}: ${error instanceof Error ? error.message : String(error)}`))));
+  const previous = personaDirectoryCache.get(directory);
+  const cache = new Map<string, CachedPersonaFile>();
+  personaDirectoryCache.set(directory, cache);
+  await Promise.all(files.map(async (file) => {
+    const path = join(directory, file.name);
+    let signature: string | undefined;
+    try {
+      const info = await stat(path, { bigint: true });
+      signature = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+    } catch {}
+    const cached = signature === undefined ? undefined : previous?.get(file.name);
+    if (cached && cached.signature === signature) {
+      cache.set(file.name, cached);
+      if (cached.persona) personas.push(cached.persona);
+      else if (cached.error !== undefined) errors.push(`${file.name}: ${cached.error}`);
+      return;
+    }
+    try {
+      const source = await readFile(path, "utf8");
+      const persona = parsePersona(basename(file.name, file.name.slice(-3)), source);
+      personas.push(persona);
+      if (signature !== undefined) cache.set(file.name, { signature, persona });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(`${file.name}: ${message}`);
+      if (signature !== undefined) cache.set(file.name, { signature, error: message });
+    }
+  }));
   personas.sort((a, b) => a.name.localeCompare(b.name));
   return { personas, errors: errors.sort() };
 }

@@ -1,16 +1,34 @@
+import type { ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import { buildPage, htmlHeaders, idleShutdown, json, listenPanel, readBody, staticModuleAssets, type PanelRoute } from "../../web.ts";
+import { buildPage, htmlHeaders, idleShutdown, listenPanel, readBody, staticModuleAssets, type PanelRoute } from "../../web.ts";
 
 const PAGE = fileURLToPath(new URL("./page.html", import.meta.url));
 const STYLE = fileURLToPath(new URL("./styles.css", import.meta.url));
 const MAIN = fileURLToPath(new URL("./client/main.js", import.meta.url));
 type PageBundle = ReturnType<typeof buildPage>;
-let cachedPage: PageBundle | undefined;
-const pageBundle = (): PageBundle => cachedPage ??= buildPage({
-	html: PAGE,
-	assets: [{ url: "/assets/flex/styles.css", file: STYLE }, ...staticModuleAssets({ url: "/assets/flex/main.js", file: MAIN })],
-	replace: { __PAGE_STYLE__: "/assets/flex/styles.css", __PAGE_SCRIPT__: "/assets/flex/main.js" },
-});
+type PageResponse = { page: PageBundle; headers: Record<string, string> };
+let cachedPage: PageResponse | undefined;
+const pageResponse = (): PageResponse => cachedPage ??= (() => {
+	const page = buildPage({
+		html: PAGE,
+		assets: [{ url: "/assets/flex/styles.css", file: STYLE }, ...staticModuleAssets({ url: "/assets/flex/main.js", file: MAIN })],
+		replace: { __PAGE_STYLE__: "/assets/flex/styles.css", __PAGE_SCRIPT__: "/assets/flex/main.js" },
+	});
+	return { page, headers: { ...htmlHeaders(), "content-length": String(Buffer.byteLength(page.html)) } };
+})();
+
+const JSON_HEADERS = {
+	"cache-control": "no-store",
+	"content-type": "application/json; charset=utf-8",
+	"x-content-type-options": "nosniff",
+	"referrer-policy": "no-referrer",
+	"x-frame-options": "DENY",
+};
+function json(res: ServerResponse, status: number, body: unknown): void {
+	const text = JSON.stringify(body ?? null);
+	res.writeHead(status, { ...JSON_HEADERS, "content-length": String(Buffer.byteLength(text)) });
+	res.end(text);
+}
 
 type ActionResponse = { ok: boolean; error?: string };
 export type PanelDeps = {
@@ -24,9 +42,9 @@ export type PanelDeps = {
 export type Panel = { url: string; close: () => void; closed: () => boolean };
 
 export async function startPanel(deps: PanelDeps): Promise<Panel> {
-	const page = pageBundle();
+	const { page, headers: pageHeaders } = pageResponse();
 	const pageRoute: PanelRoute = (_req, res) => {
-		res.writeHead(200, htmlHeaders());
+		res.writeHead(200, pageHeaders);
 		res.end(page.html);
 	};
 	const routes: Record<string, PanelRoute> = {

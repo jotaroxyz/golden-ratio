@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, SourceInfo } from "@earendil-works/pi-coding-agent";
@@ -17,14 +17,18 @@ export const SUBAGENT_NOTE = "you are a subagent. complete the assigned task wit
 const ownDir = dirname(fileURLToPath(import.meta.url));
 const ownRoot = resolve(ownDir, "..");
 
+const canonicalPaths = new Map<string, string>();
+
 function canonicalPath(path: string): string {
   const absolute = resolve(path);
-  if (!existsSync(absolute)) return absolute;
+  const cached = canonicalPaths.get(absolute);
+  if (cached !== undefined) return cached;
+  let canonical = absolute;
   try {
-    return realpathSync(absolute);
-  } catch {
-    return absolute;
-  }
+    canonical = realpathSync(absolute);
+  } catch { /* missing paths are compared by their resolved location */ }
+  canonicalPaths.set(absolute, canonical);
+  return canonical;
 }
 
 const ownPackageRoot = canonicalPath(ownRoot);
@@ -39,11 +43,22 @@ function realPath(path: string | undefined, baseDir?: string): string | undefine
   return canonicalPath(isAbsolute(path) ? path : resolve(baseDir ?? process.cwd(), path));
 }
 
+const ownExtensions = new Map<string, boolean>();
+
 /** True for any golden-ratio entry module that a child session must not load again. */
 export function isOwnExtension(resolvedPath: string, sourceInfo?: Pick<SourceInfo, "path" | "baseDir">): boolean {
   const baseDir = sourceInfo?.baseDir;
-  const paths = [realPath(resolvedPath, baseDir), realPath(sourceInfo?.path, baseDir), realPath(baseDir)];
-  return paths.some((path) => path !== undefined && pathWithin(ownPackageRoot, path));
+  const key = `${resolvedPath}\0${sourceInfo?.path ?? "\0"}\0${baseDir ?? "\0"}`;
+  const cached = ownExtensions.get(key);
+  if (cached !== undefined) return cached;
+  const paths = new Set([
+    realPath(resolvedPath, baseDir),
+    realPath(sourceInfo?.path, baseDir),
+    realPath(baseDir),
+  ]);
+  const own = [...paths].some((path) => path !== undefined && pathWithin(ownPackageRoot, path));
+  ownExtensions.set(key, own);
+  return own;
 }
 
 export function isSubagentTool(name: string): boolean {

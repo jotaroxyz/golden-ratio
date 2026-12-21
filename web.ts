@@ -58,20 +58,55 @@ export function readBody(req: IncomingMessage, limit = BODY_LIMIT): Promise<unkn
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    req.on("data", (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > limit) reject(new HttpError(413, "request body too large"));
-      else chunks.push(chunk);
-    });
-    req.on("end", () => {
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-      } catch {
-        reject(new HttpError(400, "invalid JSON"));
+    let settled = false;
+    function cleanup(): void {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("error", onError);
+      req.removeListener("aborted", onAborted);
+    }
+    function fail(error: Error, drain = false): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (drain) {
+        chunks.length = 0;
+        req.resume();
       }
-    });
-    req.on("error", reject);
-    req.on("aborted", () => reject(new HttpError(400, "request aborted")));
+      reject(error);
+    }
+    function onData(chunk: Buffer): void {
+      size += chunk.length;
+      if (size > limit) fail(new HttpError(413, "request body too large"), true);
+      else chunks.push(chunk);
+    }
+    function onEnd(): void {
+      let value: unknown;
+      try {
+        value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        fail(new HttpError(400, "invalid JSON"));
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(value);
+    }
+    function onError(error: Error): void {
+      fail(error);
+    }
+    function onAborted(): void {
+      fail(new HttpError(400, "request aborted"));
+    }
+    const contentLength = req.headers["content-length"];
+    if (contentLength !== undefined && Number(contentLength) > limit) {
+      fail(new HttpError(413, "request body too large"), true);
+      return;
+    }
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
   });
 }
 
@@ -208,9 +243,9 @@ export async function listenPanel(options: LoopbackPanelOptions) {
   function close() {
     if (closed) return;
     closed = true;
-    options.onClose?.();
     server.close();
     server.closeAllConnections();
+    options.onClose?.();
   }
   return {
     url: `http://127.0.0.1:${await listenLoopback(server)}/#token=${encodeURIComponent(token)}`,

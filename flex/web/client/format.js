@@ -8,8 +8,9 @@ export const num = (value) => {
 	return Number.isFinite(n) ? Math.max(0, n) : 0;
 };
 
+const fullTokensFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 /** @param {number} value */
-export const fullTokens = (value) => value.toLocaleString("en-US", { maximumFractionDigits: 0 });
+export const fullTokens = (value) => fullTokensFormat.format(value);
 /** @param {unknown} value */
 export const full = (value) => fullTokens(Math.round(num(value)));
 /** @param {unknown} value */
@@ -27,21 +28,25 @@ export const compactTokens = (value) => {
 /** @param {unknown} value */
 export const compact = (value) => compactTokens(num(value));
 
+const costLargeFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+const costTinyFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 6 });
+const costNormalFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 /** @param {number} value */
 export const formatCost = (value) => {
 	if (!value) return "$0";
 	const magnitude = Math.abs(value);
-	const minimumFractionDigits = magnitude >= 1000 || magnitude < 0.01 ? 0 : 2;
-	const maximumFractionDigits = magnitude >= 1000 ? 0 : magnitude < 0.01 ? 6 : 2;
-	return `$${value.toLocaleString("en-US", { minimumFractionDigits, maximumFractionDigits })}`;
+	const format = magnitude >= 1000 ? costLargeFormat : magnitude < 0.01 ? costTinyFormat : costNormalFormat;
+	return `$${format.format(value)}`;
 };
 /** @param {unknown} value */
 export const cost = (value) => formatCost(num(value));
+const centsFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 /** @param {unknown} value */
-export const cents = (value) => `${(num(value) * 100).toLocaleString("en-US", { maximumFractionDigits: 2 })}¢`;
+export const cents = (value) => `${centsFormat.format(num(value) * 100)}¢`;
 
+const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 /** @param {Date} date */
-export const clockTime = (date) => date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+export const clockTime = (date) => clockFormat.format(date);
 /** @param {number} timestamp */
 export const clock = (timestamp) => clockTime(new Date(timestamp));
 

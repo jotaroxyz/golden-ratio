@@ -1,5 +1,6 @@
+import { readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import {
   getAgentDir, truncateHead,
   type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext,
@@ -12,7 +13,7 @@ import { usePromptPipeline, type PersonaPromptInput, type PromptPipeline } from 
 import { contributeSettings } from "../settings.ts";
 import { isRecord } from "../util.ts";
 import { PERSONA_STATE, isPersonaState, lastCustomEntryData, type PersonaState } from "../session.ts";
-import { childPersonas, loadPersonas, mainPersonas, type Persona } from "./personas.ts";
+import { childPersonas, mainPersonas, parsePersona, type Persona } from "./personas.ts";
 import { autoResumeEnabled } from "../qol/auto-resume.ts";
 import { blockedToolReason } from "./policy.ts";
 import { Subagents, type ChildResult } from "./subagents.ts";
@@ -46,6 +47,64 @@ export const agentsConfigSchema: ConfigSection<AgentsConfig> = {
 };
 defineConfigSection("agents", agentsConfigSchema);
 
+interface CachedPersonaFile {
+  stamp: string;
+  persona?: Persona;
+  error?: string;
+}
+
+interface PersonaCatalog {
+  directory: string;
+  files: Map<string, CachedPersonaFile>;
+  personas: Persona[];
+  errors: string[];
+}
+
+let catalog: PersonaCatalog | undefined;
+
+async function loadPersonasCached(directory: string): Promise<{ personas: Persona[]; errors: string[] }> {
+  const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  });
+  const files = new Map<string, CachedPersonaFile>();
+  const previous = catalog?.directory === directory ? catalog.files : undefined;
+  let changed = !catalog || catalog.directory !== directory || (previous?.size ?? 0) !== entries.filter((file) => /\.md$/i.test(file.name) && (file.isFile() || file.isSymbolicLink())).length;
+  await Promise.all(entries.filter((file) => /\.md$/i.test(file.name) && (file.isFile() || file.isSymbolicLink())).map(async (file) => {
+    const path = join(directory, file.name);
+    let stamp: string;
+    try {
+      const info = await stat(path);
+      stamp = `${info.mtimeMs}:${info.size}:${info.ino}`;
+    } catch (error) {
+      stamp = `error:${error instanceof Error ? error.message : String(error)}`;
+    }
+    const cached = previous?.get(file.name);
+    if (cached && cached.stamp === stamp) {
+      files.set(file.name, cached);
+      return;
+    }
+    changed = true;
+    try {
+      const source = await readFile(path, "utf8");
+      files.set(file.name, { stamp, persona: parsePersona(basename(file.name, file.name.slice(-3)), source) });
+    } catch (error) {
+      files.set(file.name, { stamp, error: `${file.name}: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  }));
+  if (!changed && catalog) return { personas: catalog.personas, errors: catalog.errors };
+  const personas: Persona[] = [];
+  const errors: string[] = [];
+  for (const file of files.values()) {
+    if (file.persona) personas.push(file.persona);
+    if (file.error) errors.push(file.error);
+  }
+  personas.sort((a, b) => a.name.localeCompare(b.name));
+  errors.sort();
+  catalog = { directory, files, personas, errors };
+  return { personas, errors };
+}
+
 export default function agents(pi: ExtensionAPI): void {
   installAgents(pi, usePromptPipeline(pi));
 }
@@ -54,6 +113,8 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   let context: ExtensionContext;
   let unavailableNotified = "";
   let personas: Persona[] = [];
+  let availableSource: Persona[] | undefined;
+  let availablePersonas: Persona[] = [];
   let state: PersonaState = {};
   let config: AgentsConfig = {};
   const subagents = new Subagents(pi, () => context, autoResumeEnabled);
@@ -91,8 +152,12 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   }
 
   async function discover(ctx: ExtensionContext): Promise<void> {
-    const loaded = await loadPersonas(directory());
+    const loaded = await loadPersonasCached(directory());
     personas = loaded.personas;
+    if (availableSource !== personas) {
+      availableSource = personas;
+      availablePersonas = childPersonas(personas);
+    }
     applyState(state, ctx);
     loaded.errors.forEach((error) => ctx.ui.notify(error, "error"));
   }
@@ -173,8 +238,9 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
         details: { results: [...results.values()] },
       });
       progress();
+      const available = availablePersonas;
       const completed = await Promise.all(params.tasks.map(async (task): Promise<ChildResult> => {
-        const result = await subagents.delegate(task, childPersonas(personas), signal).catch((error: unknown): ChildResult => ({
+        const result = await subagents.delegate(task, available, signal).catch((error: unknown): ChildResult => ({
           id: task.id, persona: task.persona ?? "", status: "error", output: error instanceof Error ? error.message : String(error), sessionFile: "",
         }));
         results.set(task.id, result);
@@ -218,7 +284,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
     }
   });
 
-  pipeline.setPersona((): PersonaPromptInput => ({ persona: currentPersona(), available: childPersonas(personas) }));
+  pipeline.setPersona((): PersonaPromptInput => ({ persona: currentPersona(), available: availablePersonas }));
   pi.on("before_agent_start", (_event, ctx) => { context = ctx; });
 
   pi.on("tool_call", (event) => {
@@ -227,8 +293,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
     return reason ? { block: true, reason } : undefined;
   });
 
-  pi.on("session_tree", async (_event, ctx) => {
-    await subagents.close();
+  pi.on("session_tree", (_event, ctx) => {
     context = ctx;
     pipeline.reset();
     restoreStored(ctx);

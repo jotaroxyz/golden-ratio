@@ -95,8 +95,11 @@ export class FlexCoordinator {
 	private self?: ProcessInfo;
 	private presenceEpoch = 0;
 	private pendingTotals?: UsageTotals;
-	private totalsCache?: { manager: unknown; key: string; count: number; parentFile?: string; children: string; totals: UsageTotals };
+	private totalsCache?: { manager: unknown; key: string; count: number; parentFile?: string; children: string; childrenAt: number; totals: UsageTotals };
 	private readonly childSessionCache = new Map<string, CachedChildSession>();
+	private branchCache?: { cwd: string; branch: string; at: number };
+	private publishedSelf?: { signature: string; at: number };
+	private selectionCache?: FlexSelection;
 	private timers: NodeJS.Timeout[] = [];
 	private updateTimer?: NodeJS.Timeout;
 	private widgetServer?: WidgetServer;
@@ -151,6 +154,21 @@ export class FlexCoordinator {
 		this.scheduleUpdate(delay);
 	}
 
+	private branchFor(cwd: string): string {
+		const now = Date.now();
+		if (this.branchCache?.cwd === cwd && now - this.branchCache.at < 5000) return this.branchCache.branch;
+		const branch = gitBranch(cwd);
+		this.branchCache = { cwd, branch, at: now };
+		return branch;
+	}
+
+	private effectivePresenceFor({ chosen, local }: FlexSelection): { state: PresenceState; error: string; local: boolean } {
+		if (local) return { state: this.presence.state, error: this.presence.error ?? "", local: true };
+		const profile = this.configValue.presence;
+		if (!profile.enabled || !isValidClientId(profile.clientId)) return { state: "off", error: "", local: false };
+		return { state: chosen?.presence ?? "off", error: chosen?.presenceError ?? "", local: false };
+	}
+
 	private async refreshRunState(): Promise<void> {
 		if (!this.deps.facts.snapshot().interactive) return;
 		clearTimeout(this.updateTimer);
@@ -162,13 +180,7 @@ export class FlexCoordinator {
 
 	config = (): FlexConfig => this.configValue;
 	presencePublicState = (): PresenceState => this.presence.state;
-	effectivePresence = (): { state: PresenceState; error: string; local: boolean } => {
-		const { chosen, local } = this.selection();
-		if (local) return { state: this.presence.state, error: this.presence.error ?? "", local: true };
-		const profile = this.configValue.presence;
-		if (!profile.enabled || !isValidClientId(profile.clientId)) return { state: "off", error: "", local: false };
-		return { state: chosen?.presence ?? "off", error: chosen?.presenceError ?? "", local: false };
-	};
+	effectivePresence = (): { state: PresenceState; error: string; local: boolean } => this.effectivePresenceFor(this.selection());
 	effectivePresenceState = (): PresenceState => this.effectivePresence().state;
 	activeProcesses = (): ProcessInfo[] => listProcesses(Date.now(), this.self);
 	warmUsage = (): void => void this.store.get().catch(() => {});
@@ -211,7 +223,7 @@ export class FlexCoordinator {
 			session: totals,
 			context: contextUsage ? { tokens: contextUsage.tokens, percent: contextUsage.percent, window: contextUsage.contextWindow } : undefined,
 			thinking: info?.thinking || snapshot.thinking,
-			gitBranch: info?.branch ?? gitBranch(snapshot.cwd),
+			gitBranch: info?.branch ?? this.branchFor(snapshot.cwd),
 			processes,
 			startedAt: snapshot.startedAt,
 		};
@@ -268,20 +280,32 @@ export class FlexCoordinator {
 		const key = `${identity.key}:${identity.generation}`;
 		const count = typeof manager.getEntryCount === "function" ? manager.getEntryCount() : undefined;
 		const parentFile = typeof manager.getSessionFile === "function" ? manager.getSessionFile() : this.deps.facts.snapshot().sessionFile;
-		const children = this.childTotals(parentFile);
 		const cached = this.totalsCache;
+		const now = Date.now();
 		if (count !== undefined && cached?.manager === manager && cached.key === key && cached.count === count
-			&& cached.parentFile === parentFile && cached.children === children.revision) return cached.totals;
+			&& cached.parentFile === parentFile && now - cached.childrenAt < 5000) return cached.totals;
+		const children = this.childTotals(parentFile);
+		if (count !== undefined && cached?.manager === manager && cached.key === key && cached.count === count
+			&& cached.parentFile === parentFile && cached.children === children.revision) {
+			cached.childrenAt = now;
+			return cached.totals;
+		}
 		const totals = transcriptTotals(manager.getEntries());
 		addTotals(totals, children.totals);
-		if (count !== undefined) this.totalsCache = { manager, key, count, parentFile, children: children.revision, totals };
+		if (count !== undefined) this.totalsCache = { manager, key, count, parentFile, children: children.revision, childrenAt: now, totals };
 		return totals;
 	}
 
 	selection(): FlexSelection {
+		if (this.selectionCache) return this.selectionCache;
 		const processes = this.activeProcesses();
 		const chosen = selectProcess(processes, this.configValue.source);
-		return { processes, chosen, local: !chosen || chosen.pid === process.pid };
+		const value: FlexSelection = { processes, chosen, local: !chosen || chosen.pid === process.pid };
+		this.selectionCache = value;
+		queueMicrotask(() => {
+			if (this.selectionCache === value) this.selectionCache = undefined;
+		});
+		return value;
 	}
 
 	widgetStatusText(): string {
@@ -330,8 +354,10 @@ export class FlexCoordinator {
 
 	private async tick(push: boolean, refreshWidget?: boolean): Promise<void> {
 		this.reloadConfig();
-		await this.syncPresence(push);
-		await this.syncWidget(refreshWidget === false ? { refresh: false } : undefined);
+		const presenceActive = this.configValue.presence.enabled && isValidClientId(this.configValue.presence.clientId);
+		const processes = presenceActive || this.configValue.widget.enabled ? this.activeProcesses() : undefined;
+		await this.syncPresence(push, processes);
+		await this.syncWidget(refreshWidget === false ? { refresh: false, processes } : { processes });
 	}
 
 	private startTimers(): void {
@@ -363,6 +389,7 @@ export class FlexCoordinator {
 		if (!snapshot || snapshot.stamp === this.configStamp) return;
 		const intervalChanged = snapshot.config.presence.updateIntervalSec !== this.configValue.presence.updateIntervalSec;
 		Object.assign(this, { configValue: snapshot.config, configStamp: snapshot.stamp });
+		this.selectionCache = undefined;
 		this.deps.clearError();
 		if (intervalChanged && this.deps.facts.snapshot().interactive) this.startTimers();
 	}
@@ -380,6 +407,9 @@ export class FlexCoordinator {
 		this.stopPresence();
 		this.self = undefined;
 		this.totalsCache = undefined;
+		this.branchCache = undefined;
+		this.publishedSelf = undefined;
+		this.selectionCache = undefined;
 		this.childSessionCache.clear();
 		this.widgetStop();
 		this.closePanel();
@@ -416,7 +446,7 @@ export class FlexCoordinator {
 			const snapshot = this.deps.facts.snapshot();
 			if (!snapshot.interactive || this.stopped || !ctx) return;
 			const sessionTotals = totals ?? this.pendingTotals ?? this.sessionTotals(ctx);
-			this.self = {
+			const info: ProcessInfo = {
 				pid: process.pid,
 				sessionId: snapshot.sessionId,
 				sessionName: snapshot.sessionName,
@@ -424,7 +454,7 @@ export class FlexCoordinator {
 				provider: snapshot.model?.provider ?? "",
 				project: basename(snapshot.cwd),
 				cwd: snapshot.cwd,
-				branch: gitBranch(snapshot.cwd),
+				branch: this.branchFor(snapshot.cwd),
 				thinking: snapshot.thinking,
 				contextPercent: ctx.getContextUsage()?.percent ?? null,
 				sessionTokens: sessionTotals.total,
@@ -436,7 +466,11 @@ export class FlexCoordinator {
 				presence: this.presence.state,
 				presenceError: this.presence.error ?? "",
 			};
-			publish(this.self);
+			this.self = info;
+			const signature = JSON.stringify({ ...info, updatedAt: 0 });
+			if (this.publishedSelf?.signature === signature && info.updatedAt - this.publishedSelf.at < 10_000) return;
+			publish(info);
+			this.publishedSelf = { signature, at: info.updatedAt };
 		} catch (error) {
 			this.deps.reportError(error);
 		}
@@ -462,18 +496,18 @@ export class FlexCoordinator {
 		}
 	}
 
-	async syncPresence(push: boolean): Promise<void> {
+	async syncPresence(push: boolean, processes?: ProcessInfo[]): Promise<void> {
 		const ctx = this.deps.facts.context();
 		if (this.stopped || !this.deps.facts.snapshot().interactive || !ctx) return;
 		const config = this.configValue;
 		if (!config.presence.enabled || !isValidClientId(config.presence.clientId)) return this.stopPresence();
-		const processes = this.activeProcesses();
+		const active = processes ?? this.activeProcesses();
 		// Another process owns presence; a previous owner must stop pushing.
-		if (selectProcess(processes, config.source)?.pid !== process.pid || !this.lock.claim()) return this.stopPresence();
-		if (this.presence.state === "off" || push) await this.pushActivity(ctx, processes.length, ++this.presenceEpoch, this.deps.facts.identity());
+		if (selectProcess(active, config.source)?.pid !== process.pid || !this.lock.claim()) return this.stopPresence();
+		if (this.presence.state === "off" || push) await this.pushActivity(ctx, active.length, ++this.presenceEpoch, this.deps.facts.identity());
 	}
 
-	private async reconcileWidget(options: { refresh?: boolean } = {}): Promise<void> {
+	private async reconcileWidget(options: { refresh?: boolean; processes?: ProcessInfo[] } = {}): Promise<void> {
 		const ctx = this.deps.facts.context();
 		const session = this.deps.facts.identity();
 		if (this.stopped || !this.deps.facts.snapshot().interactive || !ctx) return;
@@ -484,7 +518,7 @@ export class FlexCoordinator {
 			widget = this.configValue.widget;
 			if (!widget.enabled) return this.widgetStop();
 		}
-		const processes = this.activeProcesses();
+		const processes = options.processes ?? this.activeProcesses();
 		const chosen = selectProcess(processes, this.configValue.source);
 		if (chosen && chosen.pid !== process.pid) return this.widgetStop();
 		let needsSnapshot = options.refresh !== false;
@@ -526,7 +560,7 @@ export class FlexCoordinator {
 		this.widgetSnapshotAt = Date.now();
 	}
 
-	async syncWidget(options: { refresh?: boolean } = {}): Promise<void> {
+	async syncWidget(options: { refresh?: boolean; processes?: ProcessInfo[] } = {}): Promise<void> {
 		const previous = this.widgetRun;
 		const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() => this.reconcileWidget(options));
 		this.widgetRun = run;
@@ -541,6 +575,7 @@ export class FlexCoordinator {
 		const snapshot = loadConfigSnapshot();
 		this.configValue = JSON.stringify(snapshot.config) === JSON.stringify(committed) ? committed : snapshot.config;
 		this.configStamp = snapshot.stamp;
+		this.selectionCache = undefined;
 		this.deps.clearError();
 		if (!this.stopped && this.deps.facts.snapshot().interactive) this.startTimers();
 		this.publishSelfProcess();
@@ -618,8 +653,10 @@ export class FlexCoordinator {
 		this.reloadConfig();
 		const stats = await this.store.get();
 		const ctx = this.deps.facts.context();
-		const { processes, chosen, local } = this.selection();
-		const localContext = local && ctx ? await this.variableContext(ctx, processes.length, 5000, stats).catch(() => undefined) : undefined;
+		const selection = this.selection();
+		const { processes, chosen, local } = selection;
+		const totals = local && ctx ? this.sessionTotals(ctx) : undefined;
+		const localContext = local && ctx ? await this.variableContext(ctx, processes.length, 5000, stats, false, totals).catch(() => undefined) : undefined;
 		return buildPanelState({
 			config: this.configValue,
 			stats,
@@ -630,7 +667,7 @@ export class FlexCoordinator {
 			cwd: ctx?.cwd,
 			presenceState: this.presence.state,
 			presenceError: this.presence.error,
-			effectivePresence: this.effectivePresence(),
+			effectivePresence: this.effectivePresenceFor(selection),
 			widgetStatus: {
 				running: this.widgetServer !== undefined,
 				error: this.widgetError || undefined,

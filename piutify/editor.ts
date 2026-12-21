@@ -7,6 +7,22 @@ const topBorder = "\x1b_piutify:top\x07";
 const bottomBorder = "\x1b_piutify:bottom\x07";
 const promptWidth = (width: number) => Math.min(2, Math.max(0, width - 2));
 
+interface EditorRenderCache {
+  width: number;
+  rows: number | undefined;
+  focused: boolean;
+  theme: Theme | undefined;
+  editorTheme: unknown;
+  paddingX: unknown;
+  scrollOffset: unknown;
+  autocompleteState: unknown;
+  autocompleteList: unknown;
+  text: string;
+  cursorLine: number;
+  cursorCol: number;
+  lines: string[];
+}
+
 export function installThinCursor(tui: TUI): () => void {
   const previous = tui.getShowHardwareCursor();
   attempt(() => tui.setShowHardwareCursor(true), undefined); // keep the native cursor if the host rejects cursor updates.
@@ -22,6 +38,7 @@ export function installThinCursor(tui: TUI): () => void {
 
 export class PiutifyEditor extends CustomEditor {
   private contentRows = 1;
+  private cache?: EditorRenderCache;
 
   constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager, private readonly getTheme: () => Theme) {
     super(tui, theme, keybindings, { paddingX: 0 });
@@ -31,22 +48,74 @@ export class PiutifyEditor extends CustomEditor {
   protected override renderTopBorder(): string { return topBorder; }
   protected override renderBottomBorder(): string { return bottomBorder; }
 
+  private matchesCache(width: number, theme: Theme | undefined, text: string, cursorLine: number, cursorCol: number): boolean {
+    const cache = this.cache;
+    return cache !== undefined
+      && cache.width === width
+      && cache.rows === this.tui.terminal.rows
+      && cache.focused === this.focused
+      && cache.theme === theme
+      && cache.editorTheme === Reflect.get(this, "theme")
+      && cache.paddingX === Reflect.get(this, "paddingX")
+      && cache.scrollOffset === Reflect.get(this, "scrollOffset")
+      && cache.autocompleteState === Reflect.get(this, "autocompleteState")
+      && cache.autocompleteList === Reflect.get(this, "autocompleteList")
+      && cache.text === text
+      && cache.cursorLine === cursorLine
+      && cache.cursorCol === cursorCol;
+  }
+
+  override invalidate(): void {
+    this.cache = undefined;
+    super.invalidate();
+  }
+
+  override handleInput(data: string): void {
+    this.cache = undefined;
+    try {
+      super.handleInput(data);
+    } finally {
+      this.cache = undefined;
+    }
+  }
+
   override render(width: number): string[] {
     width = columns(width);
     if (!width) return [];
     const prefixWidth = promptWidth(width);
+    const theme = attempt(() => this.getTheme(), undefined);
+    const text = this.getText();
+    const cursor = this.getCursor();
+    const cache = this.cache;
+    if (cache && this.matchesCache(width, theme, text, cursor.line, cursor.col)) return cache.lines;
     const lines = attempt(() => super.render(width - prefixWidth), []);
     const bottom = lines.indexOf(bottomBorder);
     if (bottom > 0) this.contentRows = bottom - 1;
     const content = bottom > 0 ? lines.slice(1, bottom) : lines;
-    return attempt(() => {
-      const theme = this.getTheme();
-      return [...content.map((line) => {
+    const rendered = theme === undefined ? content : attempt(() => [
+      ...content.map((line) => {
         const active = line.includes(CURSOR_MARKER) || line.includes(fakeCursorStart);
         const marker = prefixWidth ? theme.fg(active ? "success" : "dim", (active ? ">" : "|") + " ".repeat(prefixWidth - 1)) : "";
         return truncateToWidth(marker + theme.fg("text", line), width, "");
-      }), ...(bottom > 0 ? lines.slice(bottom + 1) : [])];
-    }, content);
+      }),
+      ...(bottom > 0 ? lines.slice(bottom + 1) : []),
+    ], content);
+    this.cache = {
+      width,
+      rows: this.tui.terminal.rows,
+      focused: this.focused,
+      theme,
+      editorTheme: Reflect.get(this, "theme"),
+      paddingX: Reflect.get(this, "paddingX"),
+      scrollOffset: Reflect.get(this, "scrollOffset"),
+      autocompleteState: Reflect.get(this, "autocompleteState"),
+      autocompleteList: Reflect.get(this, "autocompleteList"),
+      text,
+      cursorLine: cursor.line,
+      cursorCol: cursor.col,
+      lines: rendered,
+    };
+    return rendered;
   }
 
   override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -54,6 +123,7 @@ export class PiutifyEditor extends CustomEditor {
       const eventWidth = Math.max(1, columns(event.width));
       const prefixWidth = promptWidth(eventWidth);
       const row = event.y < this.contentRows ? 1 : 2;
+      this.cache = undefined;
       return super.handleMouse({
         ...event,
         x: event.y < this.contentRows ? Math.max(0, event.x - prefixWidth) : event.x,

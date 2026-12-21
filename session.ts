@@ -32,16 +32,17 @@ export const TOOL_RESULT_ROLE = "toolResult";
 
 const COUNT_KEYS = ["total", "cost", "messages"] as const;
 const USAGE_KEYS = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
+const TOTAL_KEYS = [...USAGE_KEYS, ...COUNT_KEYS];
 
 const finiteAmount = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 const amount = (value: unknown): number => finiteAmount(value) ?? 0;
 const isArray = (value: unknown): value is readonly unknown[] => Array.isArray(value);
-const zeroed = <K extends string>(keys: readonly K[]): Record<K, number> =>
-  Object.fromEntries(keys.map((key) => [key, 0])) as Record<K, number>;
 
-export const emptyCount = (): UsageCount => zeroed(COUNT_KEYS);
-export const emptyTotals = (): UsageTotals => zeroed([...USAGE_KEYS, ...COUNT_KEYS]);
+export const emptyCount = (): UsageCount => ({ total: 0, cost: 0, messages: 0 });
+export const emptyTotals = (): UsageTotals => ({
+  input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0, cost: 0, messages: 0,
+});
 
 export function addCount(target: UsageCount, source: UsageCount): void {
   for (const key of COUNT_KEYS) target[key] += source[key];
@@ -55,7 +56,7 @@ export const addTotals = (target: UsageTotals, source: UsageTotals): void => {
 export const isUsageCount = (value: unknown): value is UsageCount =>
   isRecord(value) && COUNT_KEYS.every((key) => typeof value[key] === "number");
 export const isUsageTotals = (value: unknown): value is UsageTotals =>
-  isRecord(value) && [...USAGE_KEYS, ...COUNT_KEYS].every((key) => typeof value[key] === "number");
+  isRecord(value) && TOTAL_KEYS.every((key) => typeof value[key] === "number");
 export const usageTotal = (usage: UsageValues): number =>
   finiteAmount(usage.totalTokens) ?? amount(usage.input) + amount(usage.output) + amount(usage.cacheRead) + amount(usage.cacheWrite);
 export const usageCost = (usage: UsageValues): number => amount(isRecord(usage.cost) ? usage.cost.total : undefined);
@@ -177,11 +178,33 @@ export function entryUsage(entry: unknown): UsageRecord | undefined {
   };
 }
 
+type TotalsCache = { length: number; last: unknown; totals: UsageTotals };
+const totalsCache = new WeakMap<object, TotalsCache>();
+
 export function transcriptTotals(entries: Iterable<unknown>): UsageTotals {
+  if (!isArray(entries)) {
+    const totals = emptyTotals();
+    for (const entry of entries) {
+      const found = entryUsage(entry);
+      if (found) addUsage(totals, found.usage, found.turn);
+    }
+    return totals;
+  }
+  const first = entries[0];
+  const last = entries[entries.length - 1];
+  const cached = typeof first === "object" && first !== null ? totalsCache.get(first) : undefined;
   const totals = emptyTotals();
-  for (const entry of entries) {
-    const found = entryUsage(entry);
+  let start = 0;
+  if (cached && cached.length <= entries.length && cached.last === entries[cached.length - 1]) {
+    Object.assign(totals, cached.totals);
+    start = cached.length;
+  }
+  for (let index = start; index < entries.length; index++) {
+    const found = entryUsage(entries[index]);
     if (found) addUsage(totals, found.usage, found.turn);
+  }
+  if (typeof first === "object" && first !== null && entries.length > 0 && typeof last === "object" && last !== null) {
+    totalsCache.set(first, { length: entries.length, last, totals: { ...totals } });
   }
   return totals;
 }
@@ -200,19 +223,62 @@ export const isSessionMetrics = (value: unknown): value is SessionMetrics =>
   && Number.isSafeInteger(value.turns)
   && (value.turns as number) >= 0;
 
+type SessionMetricsCache = {
+  length: number;
+  last: unknown;
+  elapsed: number;
+  turns: number;
+  tools: Map<string, { end: number }>;
+};
+const sessionMetricsCache = new WeakMap<object, SessionMetricsCache>();
+
+const metricsDataOf = (entry: unknown): SessionMetrics | undefined => {
+  if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== METRICS_ENTRY) return undefined;
+  const data = entry.data;
+  return isSessionMetrics(data) ? data : undefined;
+};
+
 export function sessionMetrics(entries: readonly unknown[]): SessionMetrics {
-  const checkpoint = entries.findLastIndex((entry) => isSessionMetrics(customEntryOf(entry, METRICS_ENTRY)?.data));
-  const data = customEntryOf(entries[checkpoint], METRICS_ENTRY)?.data;
-  let elapsed = isSessionMetrics(data) ? data.elapsed : 0;
-  let turns = isSessionMetrics(data) ? data.turns : 0;
+  const first = entries[0];
+  const last = entries[entries.length - 1];
+  const cached = typeof first === "object" && first !== null ? sessionMetricsCache.get(first) : undefined;
+  let elapsed = 0;
+  let turns = 0;
   const tools = new Map<string, { end: number }>();
-  for (const entry of entries.slice(checkpoint + 1)) {
+  let start: number;
+  if (cached && cached.length <= entries.length && cached.last === entries[cached.length - 1]) {
+    elapsed = cached.elapsed;
+    turns = cached.turns;
+    for (const [id, window] of cached.tools) tools.set(id, { end: window.end });
+    start = cached.length;
+  } else {
+    let checkpoint = -1;
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const data = metricsDataOf(entries[index]);
+      if (data) {
+        elapsed = data.elapsed;
+        turns = data.turns;
+        checkpoint = index;
+        break;
+      }
+    }
+    start = checkpoint + 1;
+  }
+  for (let index = start; index < entries.length; index++) {
+    const entry = entries[index];
+    const data = metricsDataOf(entry);
+    if (data) {
+      elapsed = data.elapsed;
+      turns = data.turns;
+      tools.clear();
+    }
     const message = messageOf(entry);
     if (!message) continue;
     if (message.role === ASSISTANT_ROLE) {
       turns++;
       if (typeof message.timestamp !== "number" || !Number.isFinite(message.timestamp)) continue;
-      const end = Number.isFinite(entryTimestamp(entry)) ? Math.max(message.timestamp, entryTimestamp(entry)) : message.timestamp;
+      const timestamp = entryTimestamp(entry);
+      const end = Number.isFinite(timestamp) ? Math.max(message.timestamp, timestamp) : message.timestamp;
       const window = { end };
       elapsed += end - message.timestamp;
       for (const part of isArray(message.content) ? message.content : []) {
@@ -226,6 +292,9 @@ export function sessionMetrics(entries: readonly unknown[]): SessionMetrics {
         window.end = timestamp;
       }
     }
+  }
+  if (typeof first === "object" && first !== null && entries.length > 0 && typeof last === "object" && last !== null) {
+    sessionMetricsCache.set(first, { length: entries.length, last, elapsed, turns, tools });
   }
   return { elapsed, turns };
 }

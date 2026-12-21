@@ -4,27 +4,56 @@ import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 
+const ensuredDirectories = new Set<string>();
+const isCode = (error: unknown, code: string): boolean => (error as NodeJS.ErrnoException).code === code;
+
 export async function atomicWriteFile(path: string, content: string | Uint8Array): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
+  const directory = dirname(path);
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporary, content, { mode: 0o600 });
+    if (!ensuredDirectories.has(directory)) {
+      await mkdir(directory, { recursive: true });
+      ensuredDirectories.add(directory);
+    }
+    try {
+      await writeFile(temporary, content, { mode: 0o600 });
+    } catch (error) {
+      if (!isCode(error, "ENOENT")) throw error;
+      ensuredDirectories.delete(directory);
+      await mkdir(directory, { recursive: true });
+      ensuredDirectories.add(directory);
+      await writeFile(temporary, content, { mode: 0o600 });
+    }
     await rename(temporary, path);
-  } finally {
+  } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});
+    throw error;
   }
 }
 
 export function atomicWriteFileSync(path: string, content: string | Uint8Array): void {
-  mkdirSync(dirname(path), { recursive: true });
+  const directory = dirname(path);
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(temporary, content, { mode: 0o600 });
+    if (!ensuredDirectories.has(directory)) {
+      mkdirSync(directory, { recursive: true });
+      ensuredDirectories.add(directory);
+    }
+    try {
+      writeFileSync(temporary, content, { mode: 0o600 });
+    } catch (error) {
+      if (!isCode(error, "ENOENT")) throw error;
+      ensuredDirectories.delete(directory);
+      mkdirSync(directory, { recursive: true });
+      ensuredDirectories.add(directory);
+      writeFileSync(temporary, content, { mode: 0o600 });
+    }
     renameSync(temporary, path);
-  } finally {
+  } catch (error) {
     try {
       rmSync(temporary, { force: true });
     } catch {}
+    throw error;
   }
 }
 
@@ -38,6 +67,8 @@ export function isAlive(pid: number): boolean {
   }
 }
 
+const isLinux = process.platform === "linux";
+
 const readProcText = (path: string): string | undefined => {
   try {
     return readFileSync(path, "utf8");
@@ -48,6 +79,7 @@ const readProcText = (path: string): string | undefined => {
 
 // `/proc/<pid>/stat` field 22 is starttime in clock ticks since boot; parse after the parenthesized comm.
 const startTicks = (pid: number): string => {
+  if (!isLinux) return "-";
   const text = readProcText(`/proc/${pid}/stat`);
   const end = text?.lastIndexOf(")") ?? -1;
   if (text === undefined || end < 0) return "-";
@@ -57,11 +89,13 @@ const startTicks = (pid: number): string => {
 let localEnvironment: { boot: string; namespace: string } | undefined;
 const environmentIdentity = (): { boot: string; namespace: string } => {
   if (localEnvironment !== undefined) return localEnvironment;
-  const boot = readProcText("/proc/sys/kernel/random/boot_id")?.trim().replace(/[^A-Za-z0-9._-]/g, "");
+  const boot = isLinux ? readProcText("/proc/sys/kernel/random/boot_id")?.trim().replace(/[^A-Za-z0-9._-]/g, "") : undefined;
   let namespace = "-";
-  try {
-    namespace = String(statSync("/proc/self/ns/pid").ino);
-  } catch {}
+  if (isLinux) {
+    try {
+      namespace = String(statSync("/proc/self/ns/pid").ino);
+    } catch {}
+  }
   localEnvironment = { boot: boot || `host-${encodeURIComponent(hostname())}`, namespace };
   return localEnvironment;
 };

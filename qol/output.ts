@@ -9,23 +9,38 @@ function createLineStream(
   complete: (out: string[], line: string, terminated: boolean) => void,
 ) {
   const state = { current: "", pendingCR: false };
+  const append = (text: string) => {
+    if (state.pendingCR) {
+      // A carriage return followed by text overwrites the current line.
+      state.current = text;
+      state.pendingCR = false;
+    } else {
+      state.current += text;
+    }
+  };
   return {
     push(text: string): string {
       const out: string[] = [];
-      for (const char of text) {
-        if (char === "\n") {
+      let index = 0;
+      while (index < text.length) {
+        const newline = text.indexOf("\n", index);
+        const carriage = carriageReturns ? text.indexOf("\r", index) : -1;
+        if (carriage !== -1 && (newline === -1 || carriage < newline)) {
+          const span = text.slice(index, carriage);
+          if (span) append(span);
+          if (state.pendingCR) state.current = "";
+          state.pendingCR = true;
+          index = carriage + 1;
+        } else if (newline !== -1) {
+          const span = text.slice(index, newline);
+          if (span) append(span);
           complete(out, state.current, true);
           state.current = "";
           state.pendingCR = false;
-        } else if (carriageReturns && char === "\r") {
-          if (state.pendingCR) state.current = "";
-          state.pendingCR = true;
-        } else if (state.pendingCR) {
-          // A carriage return followed by text overwrites the current line.
-          state.current = char;
-          state.pendingCR = false;
+          index = newline + 1;
         } else {
-          state.current += char;
+          append(text.slice(index));
+          break;
         }
       }
       return out.join("");
@@ -44,15 +59,21 @@ function createLineStream(
 // before a carriage return on a line is overwritten, and runs of look-alike progress lines keep
 // only their final state.
 const PROGRESS = /\d+(?:[.,]\d+)?\s*%|(?<![\d/])\d+(?:\.\d+)?\s*\/\s*\d+(?:\.\d+)?(?![\d/])|[█▓▒░▏▎▍▌▋▊▉]{2,}|\[[=#> .-]{3,}\]|[\u2800-\u28FF]|\d+(?:\.\d+)?\s*(?:[kKMGT]i?B|B)\b/;
-const NORMALIZE: [RegExp, string][] = [
-  [/\[[=#> .-]{3,}\]/g, "[#]"],
-  [/[█▓▒░▏▎▍▌▋▊▉]+/g, "#"],
-  [/[\u2800-\u28FF]+/g, "#"],
-  [/[=#>-]{3,}/g, "#"],
-  [/(?:\d{1,3}(?:,\d{3})+|\d+)(?:[.,]\d+)?/g, "#"],
-  [/\[[\s#=#>.-]*\]/g, "[#]"],
-  [/\s+/g, " "],
-];
+const TOKEN_NORMALIZE = /([█▓▒░▏▎▍▌▋▊▉]+)|([\u2800-\u28FF]+)|([=#>-]{3,})|((?:\d{1,3}(?:,\d{3})+|\d+)(?:[.,]\d+)?)|(\s+)/g;
+const NORMALIZE =
+  /(\[[^[\]]*\])|([█▓▒░▏▎▍▌▋▊▉]+)|([\u2800-\u28FF]+)|([=#>-]{3,})|((?:\d{1,3}(?:,\d{3})+|\d+)(?:[.,]\d+)?)|(\s+)/g;
+
+function normalizeBracket(bracket: string): string {
+  const inner = bracket.slice(1, -1).replace(TOKEN_NORMALIZE, (
+    _match: string,
+    _block: string | undefined,
+    _braille: string | undefined,
+    _markers: string | undefined,
+    _number: string | undefined,
+    space: string | undefined,
+  ) => space !== undefined ? " " : "#");
+  return /^[\s#=#>.-]*$/.test(inner) ? "[#]" : `[${inner}]`;
+}
 
 export function createProgressCleaner() {
   const held = { line: "", signature: "", terminated: false };
@@ -65,7 +86,15 @@ export function createProgressCleaner() {
     const trimmed = line.trim();
     /** Shape of a progress update, with changing values blanked so equivalent lines match. */
     const signature = trimmed && PROGRESS.test(trimmed)
-      ? NORMALIZE.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), trimmed).trim()
+      ? trimmed.replace(NORMALIZE, (
+        _match: string,
+        bracket: string | undefined,
+        _block: string | undefined,
+        _braille: string | undefined,
+        _markers: string | undefined,
+        _number: string | undefined,
+        space: string | undefined,
+      ) => bracket !== undefined ? normalizeBracket(bracket) : space !== undefined ? " " : "#").trim()
       : undefined;
     if (signature === undefined) {
       flushHeld(out);
@@ -99,13 +128,14 @@ export function createRepeatFolder() {
     held.text = "";
   };
   const stream = createLineStream(false, (out, line, terminated) => {
-    if (line.trim() !== "" && held.text === line) {
+    const blank = line.trim() === "";
+    if (!blank && held.text === line) {
       held.count++;
       held.terminated = terminated;
       return;
     }
     emitHeld(out);
-    if (line.trim() === "") out.push(terminated ? `${line}\n` : line);
+    if (blank) out.push(terminated ? `${line}\n` : line);
     else Object.assign(held, { text: line, count: 1, terminated });
   });
   const flush = () => {

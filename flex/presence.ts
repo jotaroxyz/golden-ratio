@@ -77,7 +77,7 @@ function pipePaths(): string[] {
 	const dirs = new Set(
 		bases.flatMap((base) => ["", "/snap.discord", "/app/com.discordapp.Discord"].map((suffix) => base.replace(/\/$/, "") + suffix)),
 	);
-	return [...dirs].filter((dir) => existsSync(dir)).flatMap((dir) => pipes(`${dir}/`));
+	return [...dirs].filter((dir) => existsSync(dir)).flatMap((dir) => pipes(`${dir}/`)).filter((path) => existsSync(path));
 }
 
 /** An explicit protocol rejection: trying the other pipes cannot help. */
@@ -204,7 +204,7 @@ export class DiscordPresence {
 				socket.destroy();
 				reject(error);
 			};
-			const timer = setTimeout(() => finish(new Error("Discord handshake timed out")), 5000);
+			const timer = setTimeout(() => finish(new Error("Discord handshake timed out")), 5000).unref();
 			socket.on("data", (chunk: Buffer) => {
 				const parsed = remainingFrames(Buffer.concat([buffer, chunk]));
 				buffer = parsed.rest;

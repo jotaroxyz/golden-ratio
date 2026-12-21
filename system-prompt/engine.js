@@ -1,5 +1,5 @@
 // @ts-check
-/** @import { DiffLine, PromptBlock, PromptProfile, PromptConfig, PromptSnapshot, PromptDocument, EditorState, RevisionSummary } from './model.ts' */
+/** @import { DiffLine, PromptBlock, PromptProfile, PromptConfig, PromptSnapshot, PromptSource, PromptDocument, EditorState, RevisionSummary } from './model.ts' */
 /** @import { Task, DocumentTask } from './client.js' */
 
 export class PromptValidationError extends Error {}
@@ -94,41 +94,50 @@ function effectiveSnapshot(profile, snapshot) {
   const disabled = new Set((profile.disabledTools ?? []).filter((name) => snapshot.tools.includes(name)));
   if (disabled.size === 0) return { snapshot, tools: snapshot.tools };
   const tools = snapshot.tools.filter((name) => !disabled.has(name));
+  let changed = false;
+  /** @param {PromptSource} source @param {string} text */
+  const mapped = (source, text) => {
+    if (text !== source.text) changed = true;
+    return [{ ...source, text }];
+  };
   const sources = snapshot.sources.flatMap((source) => {
-    if (source.id === "golden_ratio_subagents" && disabled.has("delegate")) return [];
+    if (source.id === "golden_ratio_subagents" && disabled.has("delegate")) {
+      changed = true;
+      return [];
+    }
     if (source.id === "tools") {
       const snippets = snapshot.toolSnippets;
       if (snippets) {
         const visible = tools.filter((name) => Boolean(snippets[name]));
         const body = visible.length > 0 ? visible.map((name) => `- ${name}: ${snippets[name]}`).join("\n") : "(none)";
-        return [{ ...source, text: `<tools>\n${body}\n\nAdditional tools may be available.\n</tools>` }];
+        return mapped(source, `<tools>\n${body}\n\nAdditional tools may be available.\n</tools>`);
       }
-      if (/^tools:\s*[^\n]*$/.test(source.text)) return [{ ...source, text: tools.length > 0 ? `tools: ${tools.join(", ")}` : "" }];
+      if (/^tools:\s*[^\n]*$/.test(source.text)) return mapped(source, tools.length > 0 ? `tools: ${tools.join(", ")}` : "");
       const text = source.text.split("\n").filter((line) => {
         const match = /^- ([^:]+): /.exec(line);
         return !match?.[1] || !disabled.has(match[1]);
       }).join("\n");
-      return [{ ...source, text }];
+      return mapped(source, text);
     }
     if (source.id === "rules" && snapshot.toolGuidelines) {
-      return [{ ...source, text: `<rules>\n${buildRules(tools, snapshot.toolGuidelines, snapshot.promptGuidelines ?? [])}\n</rules>` }];
+      return mapped(source, `<rules>\n${buildRules(tools, snapshot.toolGuidelines, snapshot.promptGuidelines ?? [])}\n</rules>`);
     }
     if (source.id === "skills") {
       const reader = tools.includes("read") ? "Use the read tool to load a skill's file when the task matches its description."
         : tools.includes("bash") ? "Use bash to load a skill's file when the task matches its description."
           : "Load a skill's file when the task matches its description.";
-      return [{ ...source, text: source.text.replace(skillUsage, reader) }];
+      return mapped(source, source.text.replace(skillUsage, reader));
     }
     return [source];
   });
   const joinSections = (/** @type {PromptSnapshot["sources"]} */ items) =>
     items.map((source) => source.text).filter((text) => text.length > 0).join("\n\n");
-  const defaultPrompt = snapshot.defaultPrompt === joinSections(snapshot.sources) ? joinSections(sources) : snapshot.defaultPrompt;
+  const defaultPrompt = changed && snapshot.defaultPrompt === joinSections(snapshot.sources) ? joinSections(sources) : snapshot.defaultPrompt;
   return { snapshot: { ...snapshot, sources, defaultPrompt }, tools };
 }
 
-export function resolveBlocks(/** @type {PromptProfile} */ profile, /** @type {PromptSnapshot} */ snapshot) {
-  const current = effectiveSnapshot(profile, snapshot).snapshot;
+/** @param {PromptProfile} profile @param {PromptSnapshot} current */
+function resolveBlocksFromEffective(profile, current) {
   const sources = new Map(current.sources.map((source) => [source.id, source]));
   const used = new Set(profile.blocks.map((block) => block.source));
   const ids = new Set(profile.blocks.map((block) => block.id));
@@ -146,11 +155,22 @@ export function resolveBlocks(/** @type {PromptProfile} */ profile, /** @type {P
   });
 }
 
+export function resolveBlocks(/** @type {PromptProfile} */ profile, /** @type {PromptSnapshot} */ snapshot) {
+  return resolveBlocksFromEffective(profile, effectiveSnapshot(profile, snapshot).snapshot);
+}
+
+const lineCount = (/** @type {string} */ text) => {
+  if (!text) return 0;
+  let lines = 1;
+  for (let index = text.indexOf("\n"); index !== -1; index = text.indexOf("\n", index + 1)) lines++;
+  return lines;
+};
+
 export function compose(/** @type {PromptProfile} */ profile, /** @type {PromptSnapshot} */ snapshot) {
   const effective = effectiveSnapshot(profile, snapshot);
   const current = effective.snapshot;
-  const values = /** @type {Record<string, string>} */ (Object.fromEntries([...Object.entries(current.variables), ["pi", current.defaultPrompt],
-    ...current.sources.map((source) => [`section:${source.id}`, source.text]), ...Object.entries(profile.variables)]));
+  const values = /** @type {Record<string, string>} */ (profile.interpolate ? Object.fromEntries([...Object.entries(current.variables), ["pi", current.defaultPrompt],
+    ...current.sources.map((source) => [`section:${source.id}`, source.text]), ...Object.entries(profile.variables)]) : {});
   const unresolved = /** @type {Set<string>} */ (new Set());
   // Intentionally stricter than the flex template helper: namespaced keys only, no fallback syntax,
   // and unknown placeholders are preserved so warning diagnostics can point at them.
@@ -160,22 +180,28 @@ export function compose(/** @type {PromptProfile} */ profile, /** @type {PromptS
     collect && unresolved.add(key);
     return match;
   });
-  const blocks = resolveBlocks(profile, current).map((block) => {
+  const blocks = resolveBlocksFromEffective(profile, current).map((block) => {
     const rendered = block.live ? block.content : expand(block.content, profile.mode === "blocks" && block.enabled);
     return { ...block, rendered, tokens: estimateTokens(rendered) };
   });
   const prompt = profile.mode === "raw" ? expand(profile.raw) : blocks.filter((block) => block.enabled && block.rendered !== "").map((block) => block.rendered).join("\n\n");
+  /** @type {{ tokens: number; characters: number; lines: number; enabled: number; total: number } | undefined} */
+  let stats;
   return { prompt, blocks, tools: effective.tools, unresolved: [...unresolved],
     missing: profile.mode === "raw" ? [] : blocks.filter((block) => block.enabled && block.live && !block.available).map((block) => block.name),
-    stats: { tokens: estimateTokens(prompt), characters: prompt.length, lines: prompt ? prompt.split("\n").length : 0, enabled: blocks.filter((block) => block.enabled).length,
-      total: blocks.length } };
+    get stats() {
+      const value = (stats ??= { tokens: estimateTokens(prompt), characters: prompt.length, lines: lineCount(prompt),
+        enabled: blocks.filter((block) => block.enabled).length, total: blocks.length });
+      return value;
+    } };
 }
 
 const HTML_ENTITIES = /** @type {Record<string, string>} */ ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" });
 export const escapeHtml = (/** @type {string} */ value) => value.replace(/[&<>"']/g, (character) => HTML_ENTITIES[character] ?? character);
-export const highlight = (/** @type {string} */ text) => text.split("\n").map((line) => /^#{1,6}\s/.test(line) ? `<span class="syntax-heading">${escapeHtml(line)}</span>`
+const highlightLine = (/** @type {string} */ line) => /^#{1,6}\s/.test(line) ? `<span class="syntax-heading">${escapeHtml(line)}</span>`
   : escapeHtml(line).replace(/(&lt;\/?[\w-]+(?:\s[^&]*?)?&gt;)|(\{\{[^{}\n]+\}\})|(`[^`\n]+`)/g, (match, /** @type {string | undefined} */ tag, /** @type {string | undefined} */ variable) =>
-    `<span class="${tag ? "syntax-tag" : variable ? "syntax-variable" : "syntax-code"}">${match}</span>`)).join("\n");
+    `<span class="${tag ? "syntax-tag" : variable ? "syntax-variable" : "syntax-code"}">${match}</span>`);
+export const highlight = (/** @type {string} */ text) => text.includes("\n") ? text.split("\n").map(highlightLine).join("\n") : highlightLine(text);
 const diffOf = (/** @type {DiffLine["type"]} */ type, /** @type {string[]} */ items) => items.map((text) => ({ type, text }));
 
 export function diffLines(/** @type {string} */ before, /** @type {string} */ after) {
@@ -191,21 +217,38 @@ export function diffLines(/** @type {string} */ before, /** @type {string} */ af
   const n = endA - start;
   const m = endB - start;
   // bound work for unrelated large prompts; common prefixes and suffixes still survive.
-  if (n * m <= 1_000_000) {
+  if (n > 0 && m > 0 && n * m <= 1_000_000) {
     const width = m + 1;
-    const table = new Uint32Array((n + 1) * width);
-    // indexes stay within the allocated matrix and trimmed line ranges.
+    let below = new Uint32Array(width);
+    let row = new Uint32Array(width);
+    const choices = new Uint8Array(Math.ceil((n * m) / 8));
+    // indexes stay within the allocated rows and choice bitset for the trimmed line ranges.
     for (let i = n - 1; i >= 0; i--) {
-      for (let j = m - 1; j >= 0; j--) table[i * width + j] = a[start + i] === b[start + j]
-        ? (table[(i + 1) * width + j + 1] ?? 0) + 1 : Math.max(table[(i + 1) * width + j] ?? 0, table[i * width + j + 1] ?? 0);
+      row[m] = 0;
+      for (let j = m - 1; j >= 0; j--) {
+        if (a[start + i] === b[start + j]) row[j] = (below[j + 1] ?? 0) + 1;
+        else {
+          const down = below[j] ?? 0;
+          const right = row[j + 1] ?? 0;
+          if (down >= right) {
+            row[j] = down;
+            const cell = i * m + j;
+            choices[cell >> 3] = (choices[cell >> 3] ?? 0) | (1 << (cell & 7));
+          } else row[j] = right;
+        }
+      }
+      [below, row] = [row, below];
     }
     let [i, j] = [0, 0];
     while (i < n && j < m) {
       if (a[start + i] === b[start + j]) {
         result.push({ type: "same", text: /** @type {string} */ (a[start + i++]) });
         j++;
-      } else if ((table[(i + 1) * width + j] ?? 0) >= (table[i * width + j + 1] ?? 0)) result.push({ type: "remove", text: /** @type {string} */ (a[start + i++]) });
-      else result.push({ type: "add", text: /** @type {string} */ (b[start + j++]) });
+      } else {
+        const cell = i * m + j;
+        if (((choices[cell >> 3] ?? 0) & (1 << (cell & 7))) !== 0) result.push({ type: "remove", text: /** @type {string} */ (a[start + i++]) });
+        else result.push({ type: "add", text: /** @type {string} */ (b[start + j++]) });
+      }
     }
     result.push(...diffOf("remove", a.slice(start + i, endA)), ...diffOf("add", b.slice(start + j, endB)));
   } else {
@@ -216,6 +259,8 @@ export function diffLines(/** @type {string} */ before, /** @type {string} */ af
 }
 const serializedValue = (/** @type {unknown} */ value) => JSON.stringify(value);
 const copyValue = (/** @type {any} */ value) => structuredClone(value);
+const UNDO_LIMIT = 80;
+const UNDO_BUDGET = 4 * 1024 * 1024;
 
 export class RequestError extends Error {
   status = 0;
@@ -228,6 +273,8 @@ export class RequestError extends Error {
 export class PromptDocumentModel {
   _draft = /** @type {PromptConfig | null} */ (null);
   _saved = /** @type {PromptConfig | null} */ (null);
+  _draftText = "";
+  _savedText = "";
   _snapshot = /** @type {PromptSnapshot | null} */ (null);
   applied = /** @type {EditorState["applied"]} */ (null);
   remote = /** @type {EditorState | null} */ (null);
@@ -237,6 +284,8 @@ export class PromptDocumentModel {
   history = /** @type {RevisionSummary[]} */ ([]);
   undoStack = /** @type {PromptConfig[]} */ ([]);
   redoStack = /** @type {PromptConfig[]} */ ([]);
+  _undoTexts = /** @type {string[]} */ ([]);
+  _redoTexts = /** @type {string[]} */ ([]);
   knownTools = /** @type {string[]} */ ([]);
   editGroup = "";
   editTime = 0;
@@ -269,15 +318,17 @@ export class PromptDocumentModel {
 
   noteDraftChange() { this.draftGeneration++; }
 
-  differs() { return this._draft !== null && this._saved !== null && serializedValue(this._draft) !== serializedValue(this._saved); }
+  differs() { return this._draft !== null && this._saved !== null && this._draftText !== this._savedText; }
 
   isDirty() { return this.loaded && (this.differs() || (this._draft !== null && this._saved !== null && this.hasPendingVariable())); }
 
   documentChanged() { return this.loaded && this.differs(); }
 
   reset(/** @type {EditorState} */ state) {
-    Object.assign(this, { _draft: copyValue(state.config), _saved: copyValue(state.config), _snapshot: state.snapshot, revision: state.revision,
-      history: state.history, applied: state.applied, undoStack: [], redoStack: [], editGroup: "", editTime: 0, conflict: false, remote: null, loaded: true,
+    const draft = copyValue(state.config);
+    const text = serializedValue(draft);
+    Object.assign(this, { _draft: draft, _saved: copyValue(state.config), _draftText: text, _savedText: text, _snapshot: state.snapshot, revision: state.revision,
+      history: state.history, applied: state.applied, undoStack: [], redoStack: [], _undoTexts: [], _redoTexts: [], editGroup: "", editTime: 0, conflict: false, remote: null, loaded: true,
       knownTools: [...new Set([...state.snapshot.tools, ...state.config.profiles.flatMap((profile) => profile.disabledTools ?? [])])] });
     this.noteDraftChange();
   }
@@ -293,53 +344,109 @@ export class PromptDocumentModel {
   }
 
   applySave(/** @type {PromptDocument} */ result, /** @type {boolean} */ unchanged) {
-    Object.assign(this, { _saved: copyValue(result.config), revision: result.revision, history: result.history, ...(unchanged ? { _draft: copyValue(result.config) } : {}) });
+    const saved = copyValue(result.config);
+    const text = serializedValue(saved);
+    if (unchanged) {
+      Object.assign(this, { _saved: saved, _savedText: text, _draft: copyValue(result.config), _draftText: text, revision: result.revision, history: result.history });
+    } else {
+      Object.assign(this, { _saved: saved, _savedText: text, revision: result.revision, history: result.history });
+    }
   }
 
   keepDraft() {
     if (!this.remote) return false;
-    Object.assign(this, { _saved: copyValue(this.remote.config), revision: this.remote.revision, history: this.remote.history, remote: null, conflict: false, editGroup: "" });
+    const saved = copyValue(this.remote.config);
+    Object.assign(this, { _saved: saved, _savedText: serializedValue(saved), revision: this.remote.revision, history: this.remote.history, remote: null, conflict: false, editGroup: "" });
     return true;
+  }
+
+  _pushHistory(/** @type {PromptConfig[]} */ stack, /** @type {string[]} */ texts, /** @type {PromptConfig} */ entry, /** @type {string} */ text) {
+    stack.push(entry);
+    texts.push(text);
+    let bytes = texts.reduce((total, item) => total + item.length, 0);
+    while (stack.length > UNDO_LIMIT || (stack.length > 1 && bytes > UNDO_BUDGET)) {
+      stack.shift();
+      bytes -= (texts.shift()?.length ?? 0);
+    }
+  }
+
+  _commit(/** @type {PromptConfig | null} */ previous, /** @type {string} */ previousText, /** @type {string} */ group,
+    /** @type {string} */ nextText, /** @type {number} */ now) {
+    if (previous !== null) this._pushHistory(this.undoStack, this._undoTexts, previous, previousText);
+    Object.assign(this, { editGroup: group, editTime: now, redoStack: [], _redoTexts: [] });
+    if (this.undoStack.length > 0 && this._undoTexts[this._undoTexts.length - 1] === nextText) {
+      this.undoStack.pop();
+      this._undoTexts.pop();
+      this.editGroup = "";
+    }
+    this._draftText = nextText;
+    this.noteDraftChange();
   }
 
   recordHistory(/** @type {PromptConfig} */ previous, /** @type {string} */ group) {
     const now = this.clock();
-    if (!group || group !== this.editGroup || now - this.editTime > 800) this.undoStack = [...this.undoStack, previous].slice(-80);
-    Object.assign(this, { editGroup: group, editTime: now, redoStack: [] });
-    if (this.undoStack.length > 0 && serializedValue(this.undoStack[this.undoStack.length - 1]) === serializedValue(this._draft)) {
-      this.undoStack.pop();
-      this.editGroup = "";
-    }
-    this.noteDraftChange();
+    const push = !group || group !== this.editGroup || now - this.editTime > 800;
+    const nextText = serializedValue(this._draft);
+    this._draftText = nextText;
+    this._commit(push ? previous : null, push ? serializedValue(previous) : "", group, nextText, now);
   }
 
   recordMutation(/** @type {PromptConfig} */ previous, /** @type {string} */ group) {
-    if (serializedValue(previous) === serializedValue(this._draft)) return false;
-    this.recordHistory(previous, group);
+    const now = this.clock();
+    const previousText = serializedValue(previous);
+    const nextText = serializedValue(this._draft);
+    if (previousText === nextText) return false;
+    const push = !group || group !== this.editGroup || now - this.editTime > 800;
+    this._commit(push ? previous : null, previousText, group, nextText, now);
     return true;
   }
 
   mutate(/** @type {(config: PromptConfig) => void} */ update, /** @type {string} */ group = "") {
     if (!this.loaded || !this._draft) return false;
-    const previous = copyValue(this._draft);
-    update(this._draft);
-    return this.recordMutation(previous, group);
+    const now = this.clock();
+    const previousText = this._draftText;
+    const push = !group || group !== this.editGroup || now - this.editTime > 800;
+    const previous = push ? copyValue(this._draft) : null;
+    try {
+      update(this._draft);
+    } catch (error) {
+      this._draftText = serializedValue(this._draft);
+      throw error;
+    }
+    const nextText = serializedValue(this._draft);
+    if (nextText === previousText) return false;
+    this._commit(previous, previousText, group, nextText, now);
+    return true;
   }
 
   replaceDraft(/** @type {PromptConfig} */ next, /** @type {string} */ group = "") {
     if (!this.loaded || !this._draft) return false;
-    const previous = copyValue(this._draft);
-    this._draft = copyValue(next);
-    return this.recordMutation(previous, group);
+    const nextDraft = copyValue(next);
+    const nextText = serializedValue(nextDraft);
+    if (nextText === this._draftText) {
+      this._draft = nextDraft;
+      return false;
+    }
+    const now = this.clock();
+    const previousText = this._draftText;
+    const push = !group || group !== this.editGroup || now - this.editTime > 800;
+    const previous = push ? copyValue(this._draft) : null;
+    this._draft = nextDraft;
+    this._commit(previous, previousText, group, nextText, now);
+    return true;
   }
 
   undo(/** @type {boolean} */ redo = false) {
     if (!this.loaded || !this._draft) return false;
     const from = redo ? this.redoStack : this.undoStack;
+    const fromTexts = redo ? this._redoTexts : this._undoTexts;
     const next = from.pop();
     if (!next) return false;
-    (redo ? this.undoStack : this.redoStack).push(copyValue(this._draft));
-    Object.assign(this, { _draft: next, editGroup: "" });
+    const nextText = fromTexts.pop() ?? serializedValue(next);
+    const to = redo ? this.undoStack : this.redoStack;
+    const toTexts = redo ? this._undoTexts : this._redoTexts;
+    this._pushHistory(to, toTexts, copyValue(this._draft), this._draftText);
+    Object.assign(this, { _draft: next, _draftText: nextText, editGroup: "" });
     this.noteDraftChange();
     return true;
   }
@@ -451,7 +558,7 @@ export class DocumentOperations {
     if (!this.model.loaded) return;
     await this.run("Recovery", () => this.transport.history(id), (recovered) => {
       this.model.clearPendingVariable();
-      this.model.replaceDraft(copyValue(recovered));
+      this.model.replaceDraft(recovered);
       Object.assign(this, { notice: "Revision recovered to draft", failure: null });
     }, () => this.recover(id), id);
   }

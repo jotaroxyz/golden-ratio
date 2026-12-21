@@ -1,6 +1,6 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { constants as fsConstants, readdirSync, readFileSync } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
@@ -42,8 +42,16 @@ function readProc(path: string): string | undefined {
   } catch {}
 }
 
-export function readProcessStat(pid: number) {
-  const text = readProc(`/proc/${pid}/stat`);
+type ProcessStat = {
+  state: string;
+  pgrp: number;
+  session: number;
+  tpgid: number;
+  startTime: string;
+};
+type ProcessEntry = { pid: number; stat: ProcessStat };
+
+function parseProcessStat(text: string | undefined): ProcessStat | undefined {
   const fields = text?.slice(text.lastIndexOf(")") + 2).split(" ");
   return fields !== undefined && Number.isInteger(Number(fields[2])) && fields[0] !== undefined && fields[19] !== undefined
     ? {
@@ -53,6 +61,10 @@ export function readProcessStat(pid: number) {
         tpgid: Number(fields[5]),
         startTime: fields[19],
       } : undefined;
+}
+
+export function readProcessStat(pid: number): ProcessStat | undefined {
+  return parseProcessStat(readProc(`/proc/${pid}/stat`));
 }
 
 function processList() {
@@ -72,12 +84,37 @@ export function processGroupMembers(groupPid: number) {
   return processList().filter(({ stat }) => stat.pgrp === groupPid);
 }
 
-function processSessionMembers(sessionId: number) {
-  return processList().filter(({ stat }) => stat.session === sessionId);
+async function readProcAsync(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch {}
+}
+
+async function readProcessStatAsync(pid: number): Promise<ProcessStat | undefined> {
+  return parseProcessStat(await readProcAsync(`/proc/${pid}/stat`));
+}
+
+async function processListAsync(): Promise<ProcessEntry[]> {
+  let names: string[];
+  try {
+    names = await readdir("/proc");
+  } catch {
+    return [];
+  }
+  const pids = names.filter((entry) => /^\d+$/.test(entry)).map(Number);
+  const stats = await Promise.all(pids.map(async (pid) => ({ pid, stat: await readProcessStatAsync(pid) })));
+  const entries: ProcessEntry[] = [];
+  for (const { pid, stat } of stats) if (stat !== undefined) entries.push({ pid, stat });
+  return entries;
 }
 
 export function isSameLiveProcess(pid: number, pgrp: number, startTime: string): boolean {
   const stat = readProcessStat(pid);
+  return stat !== undefined && stat.pgrp === pgrp && stat.startTime === startTime && stat.state !== "Z";
+}
+
+async function isSameLiveProcessAsync(pid: number, pgrp: number, startTime: string): Promise<boolean> {
+  const stat = await readProcessStatAsync(pid);
   return stat !== undefined && stat.pgrp === pgrp && stat.startTime === startTime && stat.state !== "Z";
 }
 
@@ -94,6 +131,12 @@ export function killQuietly(pid: number, signal: NodeJS.Signals): boolean {
 function readCommand(pid: number): string | undefined {
   return readProc(`/proc/${pid}/cmdline`)?.replace(/\0+/g, " ").replace(/\s+/g, " ").trim() ||
     readProc(`/proc/${pid}/comm`)?.trim() || undefined;
+}
+
+async function readCommandAsync(pid: number): Promise<string | undefined> {
+  const cmdline = await readProcAsync(`/proc/${pid}/cmdline`);
+  return cmdline?.replace(/\0+/g, " ").replace(/\s+/g, " ").trim() ||
+    (await readProcAsync(`/proc/${pid}/comm`))?.trim() || undefined;
 }
 
 interface Anchor {
@@ -118,10 +161,11 @@ function isLive(state: string): boolean {
   return state !== "Z" && state !== "X";
 }
 
-function liveGroupMap(): Map<number, { pid: number; stat: NonNullable<ReturnType<typeof readProcessStat>> }[]> {
-  const groups = new Map<number, { pid: number; stat: NonNullable<ReturnType<typeof readProcessStat>> }[]>();
-  for (const { pid, stat } of processList()) {
-    if (!isLive(stat.state) || stat.pgrp <= 0) continue;
+function liveGroupMap(pgids: ReadonlySet<number>): Map<number, ProcessEntry[]> {
+  const groups = new Map<number, ProcessEntry[]>();
+  for (const entry of processList()) {
+    const { pid, stat } = entry;
+    if (!isLive(stat.state) || stat.pgrp <= 0 || !pgids.has(stat.pgrp)) continue;
     const members = groups.get(stat.pgrp) ?? [];
     members.push({ pid, stat });
     groups.set(stat.pgrp, members);
@@ -149,7 +193,7 @@ export function createBackgroundJobs(): BackgroundJobs {
       : { pid: job.pgid, startTime: undefined };
   };
 
-  const scanJob = (job: TrackedJob, groups: ReturnType<typeof liveGroupMap>) => {
+  const scanJob = (job: TrackedJob, groups: ReturnType<typeof liveGroupMap>, loadCommands: boolean) => {
     if (!Number.isSafeInteger(job.pgid) || job.pgid <= 0) return undefined;
     const group = groups.get(job.pgid) ?? [];
     const liveByPid = new Map(group.map(({ pid, stat }) => [pid, stat]));
@@ -168,7 +212,7 @@ export function createBackgroundJobs(): BackgroundJobs {
     for (const member of job.members) knownCommands.set(`${member.pid}:${member.startTime}`, member.command);
     const live: LiveMember[] = group.map(({ pid, stat }) => {
       const key = `${pid}:${stat.startTime}`;
-      const command = knownCommands.get(key) ?? readCommand(pid);
+      const command = knownCommands.get(key) ?? (loadCommands ? readCommand(pid) : undefined);
       return { pid, startTime: stat.startTime, ...(command === undefined ? {} : { command }) };
     });
     const leader = job.anchors.find((anchor) => anchor.pid === job.pgid) ?? { pid: job.pgid, startTime: undefined };
@@ -185,11 +229,12 @@ export function createBackgroundJobs(): BackgroundJobs {
     return live;
   };
 
-  const prune = () => {
-    const groups = liveGroupMap();
+  const prune = (loadCommands: boolean): { job: TrackedJob; members: LiveMember[] }[] => {
+    if (jobs.size === 0) return [];
+    const groups = liveGroupMap(new Set(jobs.keys()));
     const liveJobs: { job: TrackedJob; members: LiveMember[] }[] = [];
     for (const [pgid, job] of jobs) {
-      const live = scanJob(job, groups);
+      const live = scanJob(job, groups, loadCommands);
       if (live === undefined) jobs.delete(pgid);
       else liveJobs.push({ job, members: live });
     }
@@ -198,15 +243,13 @@ export function createBackgroundJobs(): BackgroundJobs {
 
   const killJob = (pgid: number, live: readonly LiveMember[]): number => {
     killQuietly(-pgid, "SIGKILL");
-    for (const member of live) {
-      if (isSameLiveProcess(member.pid, pgid, member.startTime)) killQuietly(member.pid, "SIGKILL");
-    }
+    for (const member of live) killQuietly(member.pid, "SIGKILL");
     return live.length;
   };
 
   return {
     add(job) {
-      prune();
+      prune(false);
       const existing = jobs.get(job.pgid);
       const incoming = job.members.map(anchorFor);
       const anchorMap = new Map<string, Anchor>();
@@ -222,16 +265,16 @@ export function createBackgroundJobs(): BackgroundJobs {
       jobs.set(job.pgid, merged);
     },
     list() {
-      return prune().map(({ job, members }) => ({ pgid: job.pgid, command: job.command, members: members.map((member) => ({ ...member })) }));
+      return prune(true).map(({ job, members }) => ({ pgid: job.pgid, command: job.command, members: members.map((member) => ({ ...member })) }));
     },
     killAll() {
-      const liveJobs = prune();
+      const liveJobs = prune(false);
       const killed = liveJobs.reduce((total, { job, members }) => total + killJob(job.pgid, members), 0);
       jobs.clear();
       return killed;
     },
     kill(pid) {
-      for (const { job, members } of prune()) {
+      for (const { job, members } of prune(false)) {
         if (!members.some((member) => member.pid === pid)) continue;
         const killed = killJob(job.pgid, members);
         jobs.delete(job.pgid);
@@ -278,14 +321,14 @@ export function registerJobsCommand(pi: ExtensionAPI, jobs: BackgroundJobs): voi
   });
 }
 
-function ignoresSigint(pid: number): boolean {
-  const mask = /^SigIgn:\s*([0-9a-fA-F]+)/m.exec(readProc(`/proc/${pid}/status`) ?? "")?.[1];
+async function ignoresSigint(pid: number): Promise<boolean> {
+  const mask = /^SigIgn:\s*([0-9a-fA-F]+)/m.exec(await readProcAsync(`/proc/${pid}/status`) ?? "")?.[1];
   return mask !== undefined && (BigInt(`0x${mask}`) & 2n) !== 0n;
 }
 
-function foregroundGroup(sessionId: number): number | undefined {
-  for (const { stat } of processSessionMembers(sessionId)) {
-    if (isLive(stat.state) && stat.tpgid > 0) return stat.tpgid;
+function foregroundGroup(entries: readonly ProcessEntry[], sessionId: number): number | undefined {
+  for (const { stat } of entries) {
+    if (stat.session === sessionId && isLive(stat.state) && stat.tpgid > 0) return stat.tpgid;
   }
 }
 
@@ -296,52 +339,65 @@ async function terminateForeground(sessionId: number, spawnGroupPid: number, job
     if (!killQuietly(-spawnGroupPid, "SIGKILL")) killQuietly(spawnGroupPid, "SIGKILL");
     return killedGroups;
   }
-  const foreground = foregroundGroup(sessionId);
-  const initialForeground = foreground ?? sessionId;
+  const initialForeground = foregroundGroup(await processListAsync(), sessionId) ?? sessionId;
   killQuietly(-initialForeground, "SIGINT");
   killQuietly(-sessionId, "SIGINT");
   const deadline = Date.now() + TIMING.sigintGraceMs;
   let interval: number = TIMING.pollIntervalMs;
+  let snapshot: ProcessEntry[];
   while (true) {
-    const currentForeground = foregroundGroup(sessionId) ?? initialForeground;
-    const liveTargets = processSessionMembers(sessionId).filter(({ pid, stat }) => {
-      if (!isLive(stat.state)) return false;
+    snapshot = await processListAsync();
+    const currentForeground = foregroundGroup(snapshot, sessionId) ?? initialForeground;
+    const liveTargets = snapshot.filter(({ pid, stat }) => {
+      if (stat.session !== sessionId || !isLive(stat.state)) return false;
       if (pid === sessionId) return true;
       return stat.pgrp === initialForeground || stat.pgrp === currentForeground;
     });
     if (liveTargets.length === 0) break;
-    if (liveTargets.every(({ pid }) => ignoresSigint(pid))) break;
+    const ignored = await Promise.all(liveTargets.map(({ pid }) => ignoresSigint(pid)));
+    if (ignored.every(Boolean)) break;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await sleep(Math.min(interval, remaining));
     interval = Math.min(interval * 2, TIMING.maxPollIntervalMs);
   }
-  const currentForeground = foregroundGroup(sessionId) ?? initialForeground;
+  const currentForeground = foregroundGroup(snapshot, sessionId) ?? initialForeground;
   for (const group of new Set([initialForeground, currentForeground, sessionId])) {
     if (group <= 0) continue;
     killedGroups.add(group);
     killQuietly(-group, "SIGKILL");
   }
-  for (const { pid, stat } of processSessionMembers(sessionId)) {
-    if (killedGroups.has(stat.pgrp) && isSameLiveProcess(pid, stat.pgrp, stat.startTime)) {
-      killQuietly(pid, "SIGKILL");
-    }
-  }
+  const candidates = snapshot.filter(({ stat }) => stat.session === sessionId && killedGroups.has(stat.pgrp));
+  const verified = await Promise.all(candidates.map(async ({ pid, stat }) =>
+    await isSameLiveProcessAsync(pid, stat.pgrp, stat.startTime) ? pid : undefined));
+  for (const pid of verified) if (pid !== undefined) killQuietly(pid, "SIGKILL");
   return killedGroups;
 }
 
-let scriptChecked: boolean | undefined;
-function hasJobControlTerminal(): boolean {
+let scriptChecked: Promise<boolean> | undefined;
+function hasJobControlTerminal(): Promise<boolean> {
   if (scriptChecked !== undefined) return scriptChecked;
-  try {
-    scriptChecked = spawnSync("script", ["-q", "-e", "-c", ":", "/dev/null"], {
-      stdio: "ignore",
-      timeout: 2000,
-      windowsHide: true,
-    }).status === 0;
-  } catch {
-    scriptChecked = false;
-  }
+  scriptChecked = new Promise<boolean>((resolve) => {
+    let child: ReturnType<typeof spawn> | undefined;
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => {
+      try { child?.kill("SIGKILL"); } catch {}
+      finish(false);
+    }, 2000);
+    try {
+      child = spawn("script", ["-q", "-e", "-c", ":", "/dev/null"], { stdio: "ignore", windowsHide: true });
+      child.once("error", () => finish(false));
+      child.once("close", (code) => finish(code === 0));
+    } catch {
+      finish(false);
+    }
+  });
   return scriptChecked;
 }
 
@@ -397,7 +453,7 @@ export function createBashqolOperations(
       }
       const shell = getShellConfig(options.shellPath);
       const targetEnv = env ?? process.env;
-      const jobControl = process.platform === "linux" && hasJobControlTerminal();
+      const jobControl = process.platform === "linux" && await hasJobControlTerminal();
       const session = { shellPid: undefined as number | undefined };
       let resolvePid!: (pid: number | undefined) => void;
       const pidReady = new Promise<number | undefined>((resolve) => { resolvePid = resolve; });
@@ -510,13 +566,18 @@ export function createBashqolOperations(
       const onAbort = () => {
         const shellPid = session.shellPid;
         if (shellPid !== undefined) {
-          const groups = new Set<number>();
-          for (const { stat } of processSessionMembers(shellPid)) if (isLive(stat.state) && stat.pgrp > 0) groups.add(stat.pgrp);
-          groups.add(shellPid);
-          for (const group of groups) killQuietly(-group, "SIGKILL");
-          for (const { pid, stat } of processSessionMembers(shellPid)) {
-            if (isLive(stat.state) && groups.has(stat.pgrp)) killQuietly(pid, "SIGKILL");
-          }
+          void (async () => {
+            const snapshot = await processListAsync();
+            const groups = new Set<number>();
+            for (const { stat } of snapshot) {
+              if (stat.session === shellPid && isLive(stat.state) && stat.pgrp > 0) groups.add(stat.pgrp);
+            }
+            groups.add(shellPid);
+            for (const group of groups) killQuietly(-group, "SIGKILL");
+            for (const { pid, stat } of snapshot) {
+              if (stat.session === shellPid && isLive(stat.state) && groups.has(stat.pgrp)) killQuietly(pid, "SIGKILL");
+            }
+          })();
         } else if (spawnPid !== undefined) {
           if (!killQuietly(-spawnPid, "SIGKILL")) killQuietly(spawnPid, "SIGKILL");
         }
@@ -534,11 +595,15 @@ export function createBashqolOperations(
           process.platform === "linux" &&
           session.shellPid !== undefined
         ) {
+          const shellPid = session.shellPid;
+          const snapshot = await processListAsync();
+          const survivors = snapshot.filter(({ stat }) =>
+            stat.session === shellPid && isLive(stat.state) && stat.pgrp > 0 && !killedGroups.has(stat.pgrp) && stat.pgrp !== shellPid);
+          const commands = await Promise.all(survivors.map(({ pid }) => readCommandAsync(pid)));
           const groups = new Map<number, BackgroundJob["members"][number][]>();
-          for (const { pid, stat } of processSessionMembers(session.shellPid)) {
-            if (!isLive(stat.state) || stat.pgrp <= 0 || killedGroups.has(stat.pgrp) || stat.pgrp === session.shellPid) continue;
+          for (const [index, { pid, stat }] of survivors.entries()) {
+            const commandText = commands[index];
             const members = groups.get(stat.pgrp) ?? [];
-            const commandText = readCommand(pid);
             members.push({
               pid,
               startTime: stat.startTime,

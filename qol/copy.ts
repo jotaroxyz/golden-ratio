@@ -32,6 +32,13 @@ const IGNORED_KEYS = [
   "app.tree.toggleLabelTimestamp",
 ] as const;
 
+interface CopyableSource {
+  role: CopyableRole;
+  content: unknown;
+}
+
+const NON_WHITESPACE = /\S/;
+
 function messageText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -42,10 +49,26 @@ function messageText(content: unknown): string {
     .join("\n");
 }
 
+function hasMessageText(content: unknown): boolean {
+  if (typeof content === "string") return NON_WHITESPACE.test(content);
+  if (!Array.isArray(content)) return false;
+  for (const part of content) {
+    if (isRecord(part) && part.type === "text" && typeof part.text === "string" && NON_WHITESPACE.test(part.text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function copyableMessageOf(entry: { role?: unknown; content?: unknown }): CopyableMessage | undefined {
   if (entry.role !== "user" && entry.role !== "assistant") return undefined;
   const text = messageText(entry.content);
   return text.trim() ? { role: entry.role, text } : undefined;
+}
+
+function copyableSourceOf(entry: { role?: unknown; content?: unknown }): CopyableSource | undefined {
+  if (entry.role !== "user" && entry.role !== "assistant") return undefined;
+  return hasMessageText(entry.content) ? { role: entry.role, content: entry.content } : undefined;
 }
 
 export function copyableMessages(entries: Iterable<unknown>): CopyableMessage[] {
@@ -58,17 +81,17 @@ export function copyableMessages(entries: Iterable<unknown>): CopyableMessage[] 
   return messages;
 }
 
-export function copyableBranch(entries: Iterable<unknown>): {
-  tree: SessionTreeNode[];
-  messages: Map<string, CopyableMessage>;
-} {
-  const messages = new Map<string, CopyableMessage>();
+function branchOf<T>(
+  entries: Iterable<unknown>,
+  messageOf: (entry: { role?: unknown; content?: unknown }) => T | undefined,
+): { tree: SessionTreeNode[]; messages: Map<string, T> } {
+  const messages = new Map<string, T>();
   let root: SessionTreeNode | undefined;
   let tail: SessionTreeNode | undefined;
   let parentId: string | null = null;
   for (const entry of entries) {
     if (!isMessageEntry(entry)) continue;
-    const message = copyableMessageOf(entry.message);
+    const message = messageOf(entry.message);
     if (message === undefined) continue;
     const kept: SessionTreeNode = { entry: { ...entry, parentId }, children: [] };
     messages.set(entry.id, message);
@@ -78,6 +101,13 @@ export function copyableBranch(entries: Iterable<unknown>): {
     parentId = entry.id;
   }
   return { tree: root ? [root] : [], messages };
+}
+
+export function copyableBranch(entries: Iterable<unknown>): {
+  tree: SessionTreeNode[];
+  messages: Map<string, CopyableMessage>;
+} {
+  return branchOf(entries, copyableMessageOf);
 }
 
 function keyLabel(keys: KeybindingsManager, binding: "tui.select.up" | "tui.select.down" | "tui.editor.cursorLeft" | "tui.editor.cursorRight" | "tui.select.confirm" | "tui.select.cancel"): string {
@@ -119,15 +149,15 @@ export async function openCopyMenu(
   ctx: ExtensionContext,
   copy: (text: string) => Promise<void> = copyToClipboard,
 ): Promise<void> {
-  const { tree, messages } = copyableBranch(ctx.sessionManager.getBranch());
+  const { tree, messages } = branchOf(ctx.sessionManager.getBranch(), copyableSourceOf);
   if (messages.size === 0) {
     ctx.ui.notify("no messages to copy", "warning");
     return;
   }
 
-  const copyMessage = async (message: CopyableMessage): Promise<void> => {
+  const copyMessage = async (message: CopyableSource): Promise<void> => {
     try {
-      await copy(message.text);
+      await copy(messageText(message.content));
       ctx.ui.notify(`copied ${message.role} message`, "info");
     } catch (error) {
       ctx.ui.notify(`copy failed: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -136,7 +166,7 @@ export async function openCopyMenu(
 
   let pendingCopy = Promise.resolve();
   await ctx.ui.custom<void>((tui, theme, keys, done) => {
-    const finish = (message: CopyableMessage | undefined) => {
+    const finish = (message: CopyableSource | undefined) => {
       done();
       if (message === undefined) {
         ctx.ui.notify("selected message has no text", "warning");

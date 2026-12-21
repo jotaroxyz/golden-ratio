@@ -85,8 +85,16 @@ export async function showUsage(
 	await ctx.ui.custom<undefined>(
 		(_tui, theme, _keybindings, done) => {
 			const lines = usageLines(stats, config, presence, theme);
+			let lastWidth = -1;
+			let rendered: string[] = [];
 			return {
-				render: (width: number) => lines.map((line) => truncateToWidth(line, width)),
+				render: (width: number) => {
+					if (width !== lastWidth) {
+						lastWidth = width;
+						rendered = lines.map((line) => truncateToWidth(line, width));
+					}
+					return rendered;
+				},
 				invalidate: () => {},
 				handleInput: (data: string) => {
 					if (matchesKey(data, "escape") || matchesKey(data, "return")) done(undefined);

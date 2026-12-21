@@ -45,6 +45,10 @@ export function createPromptProfileAdapter(options: PromptProfileAdapterOptions 
       const config = activeConfig(ctx);
       if (!config || !live(token)) return undefined;
       const disabled = disabledToolsOf(config);
+      if (!config.enabled) {
+        options.onApplied?.({ at: new Date().toISOString(), profile: null, prompt: externalForce ?? getCurrentSystemPrompt(messages) });
+        return { disabledTools: disabled };
+      }
       const profile = config.profiles.find((candidate) => candidate.id === config.active)!;
       const hiddenTools = disabled.length ? [...new Set([...(inputs.hiddenTools ?? []), ...disabled])] : inputs.hiddenTools;
       const masked = hiddenTools === inputs.hiddenTools ? inputs : { ...inputs, hiddenTools };
@@ -52,13 +56,9 @@ export function createPromptProfileAdapter(options: PromptProfileAdapterOptions 
       const snapshot = await capturePrompt(externalForce === undefined ? { ...masked, forceSystemPrompt: undefined } : masked, { model: ctx.model },
         externalForce === undefined ? undefined : { upstream: externalForce });
       if (!live(token)) return undefined;
-      if (config.enabled) {
-        const prompt = compose(profile, snapshot).prompt;
-        options.onApplied?.({ at: new Date().toISOString(), profile: profile.name, prompt });
-        return { forcePrompt: prompt, disabledTools: disabled };
-      }
-      options.onApplied?.({ at: new Date().toISOString(), profile: null, prompt: externalForce ?? getCurrentSystemPrompt(messages) });
-      return { disabledTools: disabled };
+      const prompt = compose(profile, snapshot).prompt;
+      options.onApplied?.({ at: new Date().toISOString(), profile: profile.name, prompt });
+      return { forcePrompt: prompt, disabledTools: disabled };
     },
   };
 }

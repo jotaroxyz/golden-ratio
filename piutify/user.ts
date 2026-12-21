@@ -54,6 +54,7 @@ export function withUserPromptIterations<T>(iterations: Iterable<number>, render
 // pi exposes no user-message renderer; retain its Markdown transforms and terminal zones.
 export function installUserPrompts(getTheme: () => Theme, getBranch: () => readonly SessionEntry[]): () => void {
   const iterations = new WeakMap<UserMessageComponent, number>();
+  let branchIterations = new Map<string, number>();
   return patchUserMessageRebuild((component, original) => {
     original();
     // leave the last component state rather than crashing the host.
@@ -65,10 +66,27 @@ export function installUserPrompts(getTheme: () => Theme, getBranch: () => reado
         iteration = scopedIterations.at(-1)?.();
         if (iteration === undefined) {
           const messageId = userMessageId(component);
-          const prompts = getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user");
-          const index = messageId === undefined ? -1 : prompts.findIndex((entry) => entry.id === messageId);
-          // live user components are constructed at message_start, before persistence at message_end.
-          iteration = index < 0 ? prompts.length + 1 : index + 1;
+          if (messageId !== undefined) {
+            const cached = branchIterations.get(messageId);
+            if (cached !== undefined) iteration = cached;
+            else {
+              const map = new Map<string, number>();
+              let prompts = 0;
+              for (const entry of getBranch()) {
+                if (entry.type !== "message" || entry.message.role !== "user") continue;
+                prompts++;
+                map.set(entry.id, prompts);
+              }
+              branchIterations = map;
+              iteration = map.get(messageId) ?? prompts + 1;
+            }
+          } else {
+            let prompts = 0;
+            for (const entry of getBranch()) {
+              if (entry.type === "message" && entry.message.role === "user") prompts++;
+            }
+            iteration = prompts + 1;
+          }
         }
         iterations.set(component, iteration);
       }

@@ -182,7 +182,7 @@ export class SessionFacts implements SessionGuard {
       }),
       pi.on("session_info_changed", (event, ctx?: ExtensionContext) => {
         if (ctx !== undefined) this.syncContext(ctx);
-        this.sessionName = event.name ?? this.sessionName;
+        this.sessionName = event.name ?? (ctx === undefined ? this.sessionName : "");
         return this.emit("session_info_changed", { name: event.name, ctx });
       }),
       pi.on("agent_settled", (event, ctx) => {
@@ -276,6 +276,7 @@ export class SessionFacts implements SessionGuard {
   }
 
   private syncContext(ctx: ExtensionContext): this {
+    if (ctx === this.currentContext && this.active) return this;
     const key = this.active ? sessionKey(ctx) : this.sessionKeyValue;
     this.sessionGeneration += key === this.sessionKeyValue ? 0 : 1;
     this.sessionKeyValue = key;
@@ -298,6 +299,7 @@ export class SessionFacts implements SessionGuard {
   }
 
   private emitBranch(event: SessionBranchResetEvent): void | Promise<void> {
+    if (!this.listeners.branch_reset?.size && !this.listeners.session_tree?.size) return;
     const failures: unknown[] = [];
     const pending: Promise<void>[] = [];
     for (const type of ["branch_reset", "session_tree"] as const) this.dispatch(type, event, failures, pending);
@@ -305,6 +307,7 @@ export class SessionFacts implements SessionGuard {
   }
 
   private emit<K extends keyof SessionFactEvents>(type: K, event: SessionFactEvents[K]): void | Promise<void> {
+    if (!this.listeners[type]?.size) return;
     const failures: unknown[] = [];
     const pending: Promise<void>[] = [];
     this.dispatch(type, event, failures, pending);
@@ -312,7 +315,9 @@ export class SessionFacts implements SessionGuard {
   }
 
   private dispatch(type: keyof SessionFactEvents, event: unknown, failures: unknown[], pending: Promise<void>[]): void {
-    for (const listener of [...(this.listeners[type] ?? [])]) {
+    const listeners = this.listeners[type];
+    if (!listeners?.size) return;
+    for (const listener of [...listeners]) {
       try {
         const result = (listener as (value: unknown) => void | Promise<void>)(event);
         if (result instanceof Promise) {

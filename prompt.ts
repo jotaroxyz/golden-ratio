@@ -25,6 +25,23 @@ export interface PromptStages {
   profile?: ProfilePromptInput;
 }
 
+type PersonaSectionCache = { agent?: string; subagent?: string };
+const personaSections = new WeakMap<Persona, PersonaSectionCache>();
+
+function personaSection(persona: Persona, subagent: boolean): string {
+  let cached = personaSections.get(persona);
+  if (!cached) {
+    cached = {};
+    personaSections.set(persona, cached);
+  }
+  const key = subagent ? "subagent" : "agent";
+  const existing = cached[key];
+  if (existing !== undefined) return existing;
+  const section = personaPromptSection(persona, subagent ? SUBAGENT_NOTE : undefined);
+  cached[key] = section;
+  return section;
+}
+
 /** Single prompt-assembly pipeline; stages run in order: persona section/tools, profile filter, selected/active tool reconciliation. */
 export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromptOptions, stages: PromptStages = {}) {
   const inputs = options as PromptOptionsInput;
@@ -32,9 +49,9 @@ export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromp
   const { persona, profile } = stages;
   let personaTools: string[] | undefined;
   if (persona) {
-    const active = persona.persona;
-    personaTools = active ? personaToolSelection(active, persona.subagent) : undefined;
-    const agent = active ? personaPromptSection(active, persona.subagent ? SUBAGENT_NOTE : undefined) : undefined;
+    const activePersona = persona.persona;
+    personaTools = activePersona ? personaToolSelection(activePersona, persona.subagent) : undefined;
+    const agent = activePersona ? personaSection(activePersona, Boolean(persona.subagent)) : undefined;
     if (agent === undefined) delete inputs.sections[PERSONA_SECTION];
     else inputs.sections[PERSONA_SECTION] = agent;
   }
@@ -50,7 +67,8 @@ export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromp
     if (available === undefined) delete inputs.sections[SUBAGENTS_SECTION];
     else inputs.sections[SUBAGENTS_SECTION] = available;
   }
-  const activeTools = !sameTools(desired, pi.getActiveTools()) ? [...desired] : undefined;
+  const activeToolList = pi.getActiveTools();
+  const activeTools = sameTools(desired, activeToolList) ? undefined : [...desired];
   return {
     options: inputs as PromptInputs,
     activeTools,
@@ -61,21 +79,28 @@ export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromp
 export type AssemblyResult = ReturnType<typeof assemblePromptInputs>;
 
 /** The only place active tools are pushed to the host. */
-function applyActiveTools(pi: ExtensionAPI, tools: readonly string[] | undefined): void {
-  if (tools !== undefined && !sameTools(pi.getActiveTools(), tools)) pi.setActiveTools([...tools]);
+function applyActiveTools(pi: ExtensionAPI, tools: readonly string[] | undefined, knownChanged = false): void {
+  if (tools !== undefined && (knownChanged || !sameTools(pi.getActiveTools(), tools))) pi.setActiveTools([...tools]);
 }
 
 function retainUpstream(current: unknown, base: unknown, incoming: unknown): unknown {
-  if (isDeepStrictEqual(base, incoming)) return current;
-  if (isDeepStrictEqual(current, base)) return incoming;
-  if (!isRecord(current) || !isRecord(base) || !isRecord(incoming)) return current;
-  const result = { ...current };
+  if (current === incoming || base === incoming) return current;
+  if (current === base) return incoming;
+  if (!isRecord(current) || !isRecord(base) || !isRecord(incoming)) {
+    if (isDeepStrictEqual(base, incoming)) return current;
+    if (isDeepStrictEqual(current, base)) return incoming;
+    return current;
+  }
+  let result: Record<string, unknown> | undefined;
   for (const key of new Set([...Object.keys(base), ...Object.keys(incoming)])) {
-    const value = retainUpstream(current[key], base[key], incoming[key]);
+    const previous = current[key];
+    const value = retainUpstream(previous, base[key], incoming[key]);
+    if (value === previous) continue;
+    result ??= { ...current };
     if (value === undefined) delete result[key];
     else result[key] = value;
   }
-  return result;
+  return result ?? current;
 }
 
 export interface ProfileFinalizeRequest {
@@ -111,6 +136,7 @@ interface RunState {
   upstreamForce?: string;
   ownPrompt?: string;
   disabledTools: readonly string[];
+  disabledSet: ReadonlySet<string>;
 }
 
 interface PipelineState {
@@ -145,8 +171,16 @@ function stateFor(pi: ExtensionAPI): PipelineState {
 const trackDisposer = (off: unknown): () => void => typeof off === "function" ? off as () => void : () => {};
 
 function cloneOptions(options: BuildSystemPromptOptions): PromptInputs {
-  const copy = structuredClone(options) as PromptOptionsInput;
-  copy.sections ??= {};
+  const copy: PromptOptionsInput = { ...options, sections: { ...(options.sections ?? {}) } };
+  if (options.selectedTools) copy.selectedTools = [...options.selectedTools];
+  if (options.hiddenTools) copy.hiddenTools = [...options.hiddenTools];
+  if (options.promptGuidelines) copy.promptGuidelines = [...options.promptGuidelines];
+  if (options.toolSnippets) copy.toolSnippets = { ...options.toolSnippets };
+  if (options.toolGuidelines) {
+    copy.toolGuidelines = Object.fromEntries(Object.entries(options.toolGuidelines).map(([name, guidelines]) => [name, [...guidelines]]));
+  }
+  if (options.contextFiles) copy.contextFiles = options.contextFiles.map((file) => ({ ...file }));
+  if (options.skills) copy.skills = [...options.skills];
   delete copy.forceSystemPrompt;
   const record = copy as unknown as Record<string, unknown>;
   for (const key of Object.keys(record)) if (record[key] === undefined) delete record[key];
@@ -165,18 +199,20 @@ function installBeforeAgentStart(pi: ExtensionAPI, state: PipelineState): () => 
     const baseline = captureBaseline(state.profileAdapter, options);
     const upstreamForce = options.forceSystemPrompt;
     function finish(profile: ProfilePromptInput | undefined): void {
+      const disabledTools = [...(profile?.disabledTools ?? [])];
       const run: RunState = {
         options: options as PromptInputs,
         base: baseline,
-        inputs: cloneOptions(options),
+        inputs: options as PromptInputs,
         upstreamForce,
-        disabledTools: [...(profile?.disabledTools ?? [])],
+        disabledTools,
+        disabledSet: new Set(disabledTools),
       };
       state.run = run;
       applyActiveTools(pi, assemblePromptInputs(pi, options, {
         persona: state.personaProvider?.(),
         profile,
-      }).activeTools);
+      }).activeTools, true);
       run.inputs = cloneOptions(options);
     }
     return state.profileAdapter ? Promise.resolve(state.profileAdapter.load(ctx)).then(finish) : void finish(undefined);
@@ -191,22 +227,26 @@ interface SystemLike {
 
 function maskMessages(messages: ContextWithSystemEvent["messages"], disabled: ReadonlySet<string>): ContextWithSystemEvent["messages"] {
   if (disabled.size === 0) return messages;
-  const masked = messages.map((message) => {
-    if (message.role !== "system") return message;
+  let masked: ContextWithSystemEvent["messages"] | undefined;
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    if (!message || message.role !== "system") continue;
     const system = message as unknown as SystemLike;
+    if (!system.toolsAdded?.length && !system.toolsRemoved?.length) continue;
     const added = system.toolsAdded?.filter((tool) => !disabled.has(tool.name));
     const removed = system.toolsRemoved?.filter((tool) => !disabled.has(tool.name));
-    if ((added?.length ?? 0) === (system.toolsAdded?.length ?? 0) && (removed?.length ?? 0) === (system.toolsRemoved?.length ?? 0)) return message;
+    if ((added?.length ?? 0) === (system.toolsAdded?.length ?? 0) && (removed?.length ?? 0) === (system.toolsRemoved?.length ?? 0)) continue;
+    masked ??= messages.slice();
     const rest: Record<string, unknown> = { ...system };
     delete rest.toolsAdded;
     delete rest.toolsRemoved;
-    return {
+    masked[index] = {
       ...rest,
       ...(added?.length ? { toolsAdded: added } : {}),
       ...(removed?.length ? { toolsRemoved: removed } : {}),
     } as unknown as ContextWithSystemEvent["messages"][number];
-  });
-  return masked.every((message, index) => message === messages[index]) ? messages : masked;
+  }
+  return masked ?? messages;
 }
 
 function forcePromptMessages(messages: ContextWithSystemEvent["messages"], prompt: string): ContextWithSystemEvent["messages"] {
@@ -228,7 +268,6 @@ function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): () =>
     const currentForce = options.forceSystemPrompt;
     if (currentForce !== undefined && currentForce !== run.ownPrompt) run.upstreamForce = currentForce;
     const upstreamForce = run.upstreamForce;
-    run.inputs = cloneOptions(options);
     let result: ProfileFinalizeResult | undefined;
     if (adapter.finalize) {
       result = await adapter.finalize({
@@ -238,16 +277,22 @@ function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): () =>
         messages: event.messages,
       });
       if (!result) {
+        run.inputs = cloneOptions(options);
         if (options.forceSystemPrompt !== undefined) delete options.forceSystemPrompt;
         if (upstreamForce !== undefined) return { messages: forcePromptMessages(event.messages, upstreamForce) };
         return;
       }
       delete options.forceSystemPrompt;
       run.ownPrompt = result.forcePrompt;
-      run.disabledTools = result.disabledTools ?? run.disabledTools;
+      if (result.disabledTools !== undefined) {
+        run.disabledTools = result.disabledTools;
+        run.disabledSet = new Set(result.disabledTools);
+      }
+      run.inputs = cloneOptions(options);
+    } else {
       run.inputs = cloneOptions(options);
     }
-    const masked = maskMessages(event.messages, new Set(run.disabledTools));
+    const masked = maskMessages(event.messages, run.disabledSet);
     const effectivePrompt = result?.forcePrompt ?? upstreamForce;
     if (effectivePrompt !== undefined) return { messages: forcePromptMessages(masked, effectivePrompt) };
     return masked === event.messages ? undefined : { messages: masked };
@@ -256,23 +301,20 @@ function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): () =>
 
 function installToolGuard(pi: ExtensionAPI, state: PipelineState): () => void {
   return trackDisposer(pi.on("tool_call", (event) => {
-    if (!state.run?.disabledTools.includes(event.toolName)) return;
+    if (!state.run?.disabledSet.has(event.toolName)) return;
     return { block: true, reason: `tool disabled by the active system prompt profile: ${event.toolName}` };
   }));
 }
 
 function previewFromState(pi: ExtensionAPI, state: PipelineState, base: BuildSystemPromptOptions, options: PromptPreviewOptions): PromptInputs {
-  const hostBase = structuredClone(base) as PromptOptionsInput;
-  hostBase.sections ??= {};
-  const hostForce = hostBase.forceSystemPrompt;
+  const hostForce = base.forceSystemPrompt;
+  const hostBase = cloneOptions(base);
   const upstream = state.run;
   const retained = upstream
     ? retainUpstream(hostBase, upstream.base, upstream.inputs) as BuildSystemPromptOptions
     : hostBase;
-  const input: BuildSystemPromptOptions = {
-    ...structuredClone(retained),
-    selectedTools: [...new Set([...(hostBase.selectedTools ?? []), ...pi.getActiveTools()])],
-  };
+  const input: BuildSystemPromptOptions = retained === hostBase ? hostBase : cloneOptions(retained);
+  input.selectedTools = [...new Set([...(hostBase.selectedTools ?? []), ...pi.getActiveTools()])];
   const assembled = assemblePromptInputs(pi, input, {
     persona: state.personaProvider?.(),
     profile: options.profile,
@@ -280,7 +322,7 @@ function previewFromState(pi: ExtensionAPI, state: PipelineState, base: BuildSys
   const structured = cloneOptions(assembled);
   const disabled = options.profile?.disabledTools ?? [];
   if (disabled.length) assembled.hiddenTools = [...new Set([...(assembled.hiddenTools ?? []), ...disabled])];
-  if (upstream?.upstreamForce !== undefined && isDeepStrictEqual(structured, cloneOptions(upstream.inputs))) {
+  if (upstream?.upstreamForce !== undefined && isDeepStrictEqual(structured, upstream.inputs)) {
     assembled.forceSystemPrompt = upstream.upstreamForce;
   } else if (hostForce !== undefined) {
     assembled.forceSystemPrompt = hostForce;

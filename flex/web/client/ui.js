@@ -58,6 +58,8 @@ export function createUi(env, store) {
 	let pageTabs = /** @type {HTMLButtonElement[]} */ ([]);
 	let pageViews = /** @type {HTMLElement[]} */ ([]);
 	let pages = /** @type {DashboardPage[]} */ ([]);
+	/** @type {(index: number) => void} */
+	let onPageActivate = () => {};
 	const reducedMotion = env.window.matchMedia("(prefers-reduced-motion: reduce)");
 	for (const radio of chartTypeRadios) radio.checked = radio.value === store.chartType;
 	store.lastTarget = $("details");
@@ -98,15 +100,34 @@ export function createUi(env, store) {
 		return row;
 	};
 
+	/** @type {WeakMap<HTMLElement, { card: HTMLElement; label: HTMLElement; val: HTMLElement; sub: HTMLElement; labelText: string; valueText: string; subText: string; tone: string }[]>} */
+	const recCardCache = new WeakMap();
 	/** @param {HTMLElement} box @param {readonly { label: string; val: string; sub: string; tone?: string }[]} items */
 	const recCards = (box, items) => {
-		box.replaceChildren(...items.map(({ label, val, sub, tone }) => {
-			const card = el("div", "rec");
-			card.append(el("span", "rec-label", label), el("span", `rec-val${tone ? ` ${tone}` : ""}`, val), el("span", "rec-sub", sub));
-			return card;
-		}));
+		let entries = recCardCache.get(box);
+		if (!entries) {
+			entries = [];
+			recCardCache.set(box, entries);
+		}
+		while (entries.length > items.length) entries.pop()?.card.remove();
+		while (entries.length < items.length) {
+			const [card, label, val, sub] = [el("div", "rec"), el("span", "rec-label"), el("span", "rec-val"), el("span", "rec-sub")];
+			card.append(label, val, sub);
+			box.append(card);
+			entries.push({ card, label, val, sub, labelText: "", valueText: "", subText: "", tone: "" });
+		}
+		items.forEach(({ label, val, sub, tone = "" }, index) => {
+			const entry = entries[index];
+			if (!entry) return;
+			if (entry.labelText !== label) { entry.label.textContent = label; entry.labelText = label; }
+			if (entry.valueText !== val) { entry.val.textContent = val; entry.valueText = val; }
+			if (entry.tone !== tone) { entry.val.className = `rec-val${tone ? ` ${tone}` : ""}`; entry.tone = tone; }
+			if (entry.subText !== sub) { entry.sub.textContent = sub; entry.subText = sub; }
+		});
 	};
 
+	/** @type {WeakMap<HTMLElement, { value: HTMLElement; cost: HTMLElement; meta: HTMLElement; active?: string; valueText?: string; valueTitle?: string; costText?: string; costHidden?: boolean; metaText?: string }>} */
+	const periodParts = new WeakMap();
 	/**
 	 * @template {string} K
 	 * @param {"period" | "scope"} datasetKey @param {K} key @param {string} label @param {string} meta
@@ -114,18 +135,27 @@ export function createUi(env, store) {
 	 */
 	const periodCard = (datasetKey, key, label, meta, onSelect) => {
 		const [btn, row] = [Object.assign(el("button", "period"), { type: "button" }), el("div", "p-row")];
-		row.append(el("span", "p-value", "0"), el("span", "p-cost", ""));
-		btn.append(el("span", "p-label", label), row, el("span", "p-meta", meta));
+		const [value, costNode, metaNode] = [el("span", "p-value", "0"), el("span", "p-cost", ""), el("span", "p-meta", meta)];
+		row.append(value, costNode);
+		btn.append(el("span", "p-label", label), row, metaNode);
 		btn.dataset[datasetKey] = key;
 		btn.addEventListener("click", () => onSelect(btn, key));
+		periodParts.set(btn, { value, cost: costNode, meta: metaNode });
 		return btn;
 	};
 	/** @param {HTMLElement} btn @param {{ active: boolean; value: string; title: string; cost: string | null; meta: string }} state */
 	const paintPeriod = (btn, { active, value, title, cost: costText, meta }) => {
-		btn.dataset.active = String(active);
-		Object.assign(node(btn, ".p-value"), { textContent: value, title });
-		Object.assign(node(btn, ".p-cost"), { textContent: costText ?? "", hidden: costText == null });
-		node(btn, ".p-meta").textContent = meta;
+		const parts = periodParts.get(btn);
+		if (!parts) return;
+		const activeText = String(active);
+		if (parts.active !== activeText) { btn.dataset.active = activeText; parts.active = activeText; }
+		if (parts.valueText !== value) { parts.value.textContent = value; parts.valueText = value; }
+		if (parts.valueTitle !== title) { parts.value.title = title; parts.valueTitle = title; }
+		const hidden = costText == null;
+		if (parts.costHidden !== hidden) { parts.cost.hidden = hidden; parts.costHidden = hidden; }
+		const costValue = costText ?? "";
+		if (parts.costText !== costValue) { parts.cost.textContent = costValue; parts.costText = costValue; }
+		if (parts.metaText !== meta) { parts.meta.textContent = meta; parts.metaText = meta; }
 	};
 
 	/** @param {HTMLElement} bar @param {HTMLElement} legend @param {string} segClass @param {readonly SegmentItem[]} items */
@@ -140,42 +170,97 @@ export function createUi(env, store) {
 		}
 	};
 
-	/** @param {Element | null} container @param {Element | null} target @param {boolean} [animate] */
-	const syncInk = (container, target, animate = true) => {
-		if (!container) return;
-		let ink = /** @type {HTMLElement | null} */ (container.querySelector(":scope > .slide-ink"));
+	/** @type {WeakMap<Element, HTMLElement>} */
+	const inkCache = new WeakMap();
+	/** @type {WeakSet<HTMLElement>} */
+	const pendingReady = new WeakSet();
+	/** @param {Element} container */
+	const ensureInk = (container) => {
+		let ink = inkCache.get(container);
 		if (!ink) {
 			ink = el("span", "slide-ink");
 			ink.setAttribute("aria-hidden", "true");
 			container.append(ink);
+			inkCache.set(container, ink);
 		}
-		if (!target) return void (ink.style.opacity = "0");
-		const [cRect, tRect] = [container.getBoundingClientRect(), target.getBoundingClientRect()];
-		if (cRect.width === 0 || tRect.width === 0) return;
-		const nextTransform = `translate3d(${(tRect.left - cRect.left).toFixed(2)}px, ${(tRect.bottom - cRect.top - 1).toFixed(2)}px, 0) scaleX(${tRect.width.toFixed(2)})`;
-		if (ink.style.transform === nextTransform && ink.style.opacity === "1") return;
-		const shouldAnimate = animate && !reducedMotion.matches && ink.classList.contains("ready");
-		if (!shouldAnimate) ink.classList.remove("ready");
-		Object.assign(ink.style, { opacity: "1", transform: nextTransform });
-		if (!shouldAnimate) flush(ink, "ready");
+		return ink;
 	};
+	/** @param {HTMLElement} ink */
+	const armReady = (ink) => {
+		if (ink.classList.contains("ready") || pendingReady.has(ink)) return;
+		pendingReady.add(ink);
+		env.requestAnimationFrame(() => {
+			pendingReady.delete(ink);
+			ink.classList.add("ready");
+		});
+	};
+	/** @typedef {{ ink: HTMLElement; hide: true } | { ink: HTMLElement; hide: false; animate: boolean; opacity: string; transform: string }} InkPlan */
+	/** @param {Element | null} container @param {Element | null} target @param {boolean} animate @returns {InkPlan | null} */
+	const planInk = (container, target, animate) => {
+		if (!container) return null;
+		const ink = ensureInk(container);
+		if (!target) return ink.style.opacity === "0" ? null : { ink, hide: true };
+		const [cRect, tRect] = [container.getBoundingClientRect(), target.getBoundingClientRect()];
+		if (cRect.width === 0 || tRect.width === 0) return null;
+		const nextTransform = `translate3d(${(tRect.left - cRect.left).toFixed(2)}px, ${(tRect.bottom - cRect.top - 1).toFixed(2)}px, 0) scaleX(${tRect.width.toFixed(2)})`;
+		if (ink.style.transform === nextTransform && ink.style.opacity === "1") return null;
+		const shouldAnimate = animate && !reducedMotion.matches && ink.classList.contains("ready");
+		return { ink, hide: false, animate: shouldAnimate, opacity: "1", transform: nextTransform };
+	};
+	/** @param {InkPlan | null} plan */
+	const applyInk = (plan) => {
+		if (!plan) return;
+		if (plan.hide) return void (plan.ink.style.opacity = "0");
+		if (!plan.animate) plan.ink.classList.remove("ready");
+		Object.assign(plan.ink.style, { opacity: plan.opacity, transform: plan.transform });
+		if (!plan.animate) armReady(plan.ink);
+	};
+	/** @param {Array<[Element | null, Element | null]>} entries @param {boolean} animate */
+	const syncInks = (entries, animate) => {
+		for (const [container] of entries) if (container) ensureInk(container);
+		const plans = [];
+		for (const [container, target] of entries) {
+			const plan = planInk(container, target, animate);
+			if (plan) plans.push(plan);
+		}
+		for (const plan of plans) applyInk(plan);
+	};
+	/** @param {Element | null} container @param {Element | null} target @param {boolean} [animate] */
+	const syncInk = (container, target, animate = true) => syncInks([[container, target]], animate);
 	/** @param {Element | null} seg @param {boolean} [animate] */
 	const syncSegInk = (seg, animate = true) => {
 		if (!seg) return;
 		const checked = seg.querySelector("input:checked");
 		syncInk(seg, checked ? checked.closest("label") : null, animate);
 	};
-
+	/** @returns {Array<[Element | null, Element | null]>} */
+	const activeInkEntries = () => {
+		const activeView = pageViews[store.currentPage] ?? null;
+		/** @type {Array<[Element | null, Element | null]>} */
+		const entries = [];
+		for (const box of [$("periods"), $("session-periods"), $("session-counts")]) {
+			if (!box || (activeView && !activeView.contains(box))) continue;
+			entries.push([box, box.querySelector('.period[data-active="true"]')]);
+		}
+		if (activeView) {
+			for (const seg of activeView.querySelectorAll(".seg")) {
+				const checked = seg.querySelector("input:checked");
+				entries.push([seg, checked ? checked.closest("label") : null]);
+			}
+		}
+		return entries;
+	};
+	/** @param {boolean} [animate] */
+	const syncPageInks = (animate = false) => syncInks(activeInkEntries(), animate);
 	/** @param {boolean} [animate] */
 	const syncAllInks = (animate = false) => {
-		syncInk(pageTabsNav, pageTabs.find((tab) => Number(tab.dataset.pageTab) === store.currentPage) ?? null, animate);
-		for (const box of [$("periods"), $("session-periods"), $("session-counts")]) if (box) syncInk(box, box.querySelector('.period[data-active="true"]'), animate);
-		for (const seg of doc.querySelectorAll(".seg")) syncSegInk(seg, animate);
+		const entries = activeInkEntries();
+		entries.unshift([pageTabsNav, pageTabs.find((tab) => Number(tab.dataset.pageTab) === store.currentPage) ?? null]);
+		syncInks(entries, animate);
 	};
 
-	/** Forces a style flush before adding the class that enables transitions. @param {HTMLElement} target @param {string} cls */
+	/** Adds the class that enables transitions without forcing a synchronous layout. @param {HTMLElement} target @param {string} cls */
 	const flush = (target, cls) => {
-		void target.offsetWidth;
 		target.classList.add(cls);
 	};
 
@@ -213,17 +298,22 @@ export function createUi(env, store) {
 		updateEdgeNav("nav-prev", pages[store.currentPage - 1]);
 		updateEdgeNav("nav-next", pages[store.currentPage + 1]);
 		for (const [idx, view] of pageViews.entries()) {
-			view.inert = idx !== store.currentPage;
-			view.setAttribute("aria-hidden", String(idx !== store.currentPage));
+			const active = idx === store.currentPage;
+			view.inert = !active;
+			view.setAttribute("aria-hidden", String(!active));
+			view.style.contentVisibility = active ? "visible" : "hidden";
 		}
 		for (const tab of pageTabs) tab.setAttribute("aria-selected", String(Number(tab.dataset.pageTab) === store.currentPage));
+		if (store.initialLoaded) onPageActivate(store.currentPage);
 		syncInk(pageTabsNav, pageTabs[store.currentPage] ?? null, animate);
+		syncPageInks(false);
 		const hash = animate ? pages[store.currentPage]?.hash : "";
 		if (hash && env.location.hash !== hash) env.history.replaceState(null, "", `${env.location.pathname}${env.location.search}${hash}`);
 	};
-	/** @param {DashboardPage[]} list */
-	const configurePages = (list) => {
+	/** @param {DashboardPage[]} list @param {(index: number) => void} [onActivate] */
+	const configurePages = (list, onActivate) => {
 		pages = list;
+		onPageActivate = onActivate ?? (() => {});
 		pageTabs = [];
 		pageViews = [];
 		pageTabsNav?.replaceChildren();
@@ -265,6 +355,11 @@ export function createUi(env, store) {
 	/** @param {unknown} template @param {number} [maxLen] */
 	const substitute = (template, maxLen = 128) => substituteTemplate(template, store.panel?.vars, maxLen);
 
+	/** @param {HTMLElement} target @param {string} value */
+	const setText = (target, value) => {
+		if (target.textContent !== value) target.textContent = value;
+	};
+
 	/** @param {boolean} [animate] */
 	const updateHero = (animate = false) => {
 		const stats = store.panel?.stats;
@@ -273,13 +368,14 @@ export function createUi(env, store) {
 		const totals = stats.periods[entry.key] || stats.periods.allTime;
 		const [toTokens, toCost] = [num(totals.total), Number(totals.cost) || 0];
 		const anim = store.heroAnim;
-		$("hero-tokens").title = `${full(toTokens)} tokens`;
-		$("hero-full").textContent = `${grouped(toTokens)} tokens ${entry.description}`;
+		const title = `${full(toTokens)} tokens`;
+		if ($("hero-tokens").title !== title) $("hero-tokens").title = title;
+		setText($("hero-full"), `${grouped(toTokens)} tokens ${entry.description}`);
 
 		/** @param {boolean} [empty] */ const renderHero = (empty = false) => {
-			$("hero-tokens").textContent = compact(anim.tokens);
-			$("hero-cost").textContent = empty ? "—" : cost(anim.cost);
-			$("hero-cents").textContent = `${entry.description} cents ${cents(empty ? 0 : anim.cost)}`;
+			setText($("hero-tokens"), compact(anim.tokens));
+			setText($("hero-cost"), empty ? "—" : cost(anim.cost));
+			setText($("hero-cents"), `${entry.description} cents ${cents(empty ? 0 : anim.cost)}`);
 		};
 
 		const setFinal = () => {

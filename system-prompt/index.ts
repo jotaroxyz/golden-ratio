@@ -41,8 +41,7 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
   async function liveSnapshot(token: SessionIdentity = guard.identity()) {
     const live = liveContext(token);
     if (!live) throw new Error("system prompt session is closed");
-    const hostBase = structuredClone(live.getSystemPromptOptions());
-    const inputs = pipeline.preview(hostBase);
+    const inputs = pipeline.preview(live.getSystemPromptOptions());
     if (inputs.forceSystemPrompt !== undefined && state.runRevision !== undefined) {
       let currentRevision: string | undefined;
       try { currentRevision = loadActiveConfigSync().revision; } catch { /* invalid config is reported by the adapter */ }
@@ -88,8 +87,7 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
     if (!guard.isCurrent(token)) return;
     Object.assign(state, { context: ctx, contextToken: token });
     try {
-      await liveSnapshot(token);
-      if (!guard.isCurrent(token)) return;
+      if (!liveContext(token)) return;
       const panel = await (state.editor ?? startEditorOnce());
       if (!guard.isCurrent(token)) return;
       const opened = ctx.mode === "tui" && openBrowser(panel.url);

@@ -12,6 +12,11 @@ import {attempt, bestEffort, columns, rescue} from "./support.ts";
 
 type RenderContext = Parameters<NonNullable<ToolDefinition["renderCall"]>>[2];
 type Result = AgentToolResult<unknown>;
+type PreviewVersion = () => readonly unknown[];
+interface PreviewBodyCache { key: readonly unknown[]; lines: string[] }
+interface PreviewDrawState { body?: PreviewBodyCache }
+const sameKey = (left: readonly unknown[], right: readonly unknown[]): boolean =>
+  left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
 
 const builtinNames = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
 const nativeCallSources = new Map<string, string>();
@@ -97,9 +102,13 @@ const hasImageSequence = (line: string): boolean => /\x1b(?:_G|\]1337;File=|P[0-
 
 class Preview implements Component {
   private cache?: { width: number; lines: string[] };
+  private headerCache?: { width: number; available: number; pad: number; lines: string[] };
+  private versionSnapshot?: readonly unknown[];
   private bounds = { x: 0, y: 0, width: 0, height: 0 };
   child?: Component;
   downstream?: Component;
+  version?: PreviewVersion;
+  drawState?: PreviewDrawState;
 
   constructor(
     public draw: (width: number) => readonly string[],
@@ -120,8 +129,33 @@ class Preview implements Component {
       : this.child?.handleMouse?.({ ...event, x: event.x - x, y: event.y - y, width, height });
   }, undefined);
 
+  readonly clearBody = (): void => { this.cache = undefined; };
+
+  private syncVersion(): void {
+    const next = this.version?.() ?? [];
+    const previous = this.versionSnapshot;
+    if (previous && sameKey(previous, next)) return;
+    this.versionSnapshot = [...next];
+    this.cache = undefined;
+    this.headerCache = undefined;
+    bestEffort(() => this.child?.invalidate());
+  }
+
   readonly render = (width: number): string[] => this.renderWidth(columns(width));
-  private readonly renderWidth = (width: number): string[] => width ? this.cache?.width === width ? this.cache.lines : this.renderLines(width) : [];
+  private readonly renderWidth = (width: number): string[] => {
+    if (!width) return [];
+    this.syncVersion();
+    return this.cache?.width === width ? this.cache.lines : this.renderLines(width);
+  };
+
+  private headerLines(width: number, available: number, pad: number): string[] {
+    if (!this.header) return [];
+    const cached = this.headerCache;
+    if (cached && cached.width === width && cached.available === available && cached.pad === pad) return cached.lines;
+    const lines = [" ".repeat(pad) + truncateToWidth(this.header(), available, "…")];
+    this.headerCache = { width, available, pad, lines };
+    return lines;
+  }
 
   private readonly renderLines = (width: number): string[] => rescue(() => {
     const padding = Number.isFinite(this.context.outputPad) ? Math.max(0, Math.floor(this.context.outputPad)) : 0;
@@ -131,7 +165,7 @@ class Preview implements Component {
     const bodyWidth = available - indent;
     const prefix = " ".repeat(pad) + this.theme.fg("dim", this.theme.fg("accent", "  │ ".slice(0, indent)));
     const lines = this.context.expanded ? this.draw(bodyWidth) : [];
-    const header = this.header ? [" ".repeat(pad) + truncateToWidth(this.header(), available, "…")] : [];
+    const header = this.headerLines(width, available, pad);
     this.bounds = { x: pad + indent, y: header.length + 1, width: bodyWidth, height: lines.length };
     this.cache = {
       width,
@@ -143,6 +177,8 @@ class Preview implements Component {
 
   readonly invalidate = (): void => {
     this.cache = undefined;
+    this.headerCache = undefined;
+    if (this.drawState) this.drawState.body = undefined;
     bestEffort(() => this.child?.invalidate()); // invalidation is best effort.
   };
 }
@@ -153,6 +189,7 @@ function preview(
   draw: Preview["draw"],
   header?: Preview["header"],
   render?: (last: Component | undefined) => Component | undefined,
+  version?: PreviewVersion,
 ): Preview {
   const component = context.lastComponent instanceof Preview ? context.lastComponent : new Preview(draw, context, theme, header);
   component.downstream = component.context.toolCallId === context.toolCallId ? component.downstream : undefined;
@@ -162,12 +199,14 @@ function preview(
     component.downstream = component.child = undefined;
     return draw(width);
   }) : draw;
-  Object.assign(component, { context, theme, header, child: context.expanded ? child : undefined });
-  component.invalidate();
+  Object.assign(component, { context, theme, header, child: context.expanded ? child : undefined, version });
+  if (render) component.clearBody();
   return component;
 }
 
-const errorPreview = (context: RenderContext, theme: Theme, name: string): Preview => preview(context, theme, () => [], () => fallbackHeader(name, theme, context));
+const errorPreview = (context: RenderContext, theme: Theme, name: string): Preview =>
+  preview(context, theme, () => [], () => fallbackHeader(name, theme, context), undefined,
+    () => [context.args, context.isPartial, context.isError, theme, name]);
 
 // pi appends native images outside renderer slots and has no collapse-aware image option.
 export function installCollapsedToolImages(enabled: () => boolean): () => void {
@@ -232,43 +271,72 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
             : isShell(name) ? `${glyph} ${theme.fg("accent", detail)}`
               : `${glyph} ${toolTitle(theme, singleLine(name) || "Tool")}${detail ? ` ${theme.fg("dim", detail)}` : ""}${counts ? ` ${colorCounts(counts, theme)}` : ""}`;
         };
+        const version: PreviewVersion = () => [
+          args, context.toolCallId, context.state, context.cwd, context.executionStarted, context.argsComplete,
+          context.isPartial, context.expanded, context.showImages, context.isError, context.durationMs, context.outputPad, theme,
+          receipt?.kind, receipt?.tool, receipt?.path, receipt?.added, receipt?.removed, label?.name, label?.detail, editCount(context),
+        ];
         return rescue(() => preview(context, theme, () => [], header, !native && (!builtin || context.expanded)
           ? (lastComponent: Component | undefined) => downstream?.renderCall?.(args, theme, { ...context, lastComponent })
-          : undefined), () => errorPreview(context, theme, name));
+          : undefined, version), () => errorPreview(context, theme, name));
       },
       renderResult(result: Result, options, theme, context: RenderContext) {
         if (name === "edit" && context.state && typeof context.state === "object") {
           const diff: unknown = field(result.details, "diff");
-          const counts = !context.isError && typeof diff === "string" ? `+${diff.match(/^\+\s*\d+ /gm)?.length ?? 0} -${diff.match(/^-\s*\d+ /gm)?.length ?? 0}` : undefined;
+          const counts = !context.isError && typeof diff === "string" ? (() => {
+            let added = 0;
+            let removed = 0;
+            for (const match of diff.matchAll(/^([+-])\s*\d+ /gm)) {
+              if (match[1] === "+") added++;
+              else removed++;
+            }
+            return `+${added} -${removed}`;
+          })() : undefined;
           if (counts) editCounts.set(context.state, counts);
           else editCounts.delete(context.state);
         }
-        return rescue(() => preview(context, theme, (width) => {
-          const args: unknown = context.args;
-          const hasImage = Array.isArray(result.content) && result.content.some((block: unknown) => field(block, "type") === "image");
-          const isCode = !context.isError && !hasImage && (name === "read" || name === "write");
-          const diff = !context.isError && name === "edit" && typeof field(result.details, "diff") === "string"
-            ? linesOf(sanitizeTerminal(field(result.details, "diff")))
-            : undefined;
-          const raw = name === "write" && isCode && !options.isPartial && typeof field(args, "content") === "string" ? field(args, "content") as string : textOutput(result);
-          const [bodyText, remaining] = name === "read" && isCode ? readPreview(sanitizeTerminal(raw), result) : [sanitizeTerminal(raw), 0];
-          const displayLines = linesOf(bodyText).length ? linesOf(bodyText) : context.isError ? ["tool failed"] : hasImage ? ["Image"] : [];
-          const start = name === "read" ? count(field(args, "offset")) || 1 : 1;
-          const digits = String(start + Math.max(0, displayLines.length - 1)).length;
-          const rendered = diff !== undefined ? linesOf(renderDiff(diff.join("\n"), {
-            filePath: singleLine(field(args, "path") ?? field(args, "file_path")),
-          }))
-            : isCode && displayLines.length ? highlightCode(displayLines.join("\n"),
-              getLanguageFromPath(singleLine(field(args, "path") ?? field(args, "file_path")))).map((line, index) =>
-              `${theme.fg("dim", String(start + index).padStart(digits) + "  ")}${line}`)
-            : displayLines.map((line) => theme.fg(context.isError ? "error" : "toolOutput", line));
-          const unsupportedBy = name === "read" ? singleLine(field(result.details, "imageUnsupportedByModel")) : "";
-          return [...rendered,
-            ...(unsupportedBy ? [theme.fg("warning", `[${unsupportedBy} does not support images; it saw a placeholder instead]`)] : []),
-            ...(remaining > 0 ? [theme.fg("dim", `…(${remaining} unread lines in file)`)] : [])].flatMap((line) => wrapTextWithAnsi(line, width));
+        const version: PreviewVersion = () => [
+          result.content, result.details, field(result, "isError"), context.args, context.toolCallId, context.state, context.cwd,
+          context.executionStarted, context.argsComplete, context.isPartial, context.expanded, context.showImages,
+          context.isError, context.durationMs, context.outputPad, options.expanded, options.isPartial, theme,
+        ];
+        const previous = context.lastComponent;
+        const drawState: PreviewDrawState = previous instanceof Preview && previous.context.toolCallId === context.toolCallId && previous.drawState
+          ? previous.drawState : {};
+        const component = rescue(() => preview(context, theme, (width) => {
+          const appearance = (): string[] => {
+            const args: unknown = context.args;
+            const hasImage = Array.isArray(result.content) && result.content.some((block: unknown) => field(block, "type") === "image");
+            const isCode = !context.isError && !hasImage && (name === "read" || name === "write");
+            const diffText = !context.isError && name === "edit" && typeof field(result.details, "diff") === "string"
+              ? sanitizeTerminal(field(result.details, "diff")).replace(/\n$/, "")
+              : undefined;
+            const raw = name === "write" && isCode && !options.isPartial && typeof field(args, "content") === "string" ? field(args, "content") as string : textOutput(result);
+            const [bodyText, remaining] = name === "read" && isCode ? readPreview(sanitizeTerminal(raw), result) : [sanitizeTerminal(raw), 0];
+            const bodyLines = linesOf(bodyText);
+            const displayLines = bodyLines.length ? bodyLines : context.isError ? ["tool failed"] : hasImage ? ["Image"] : [];
+            const start = name === "read" ? count(field(args, "offset")) || 1 : 1;
+            const digits = String(start + Math.max(0, displayLines.length - 1)).length;
+            const rendered = diffText !== undefined ? linesOf(renderDiff(diffText, {
+              filePath: singleLine(field(args, "path") ?? field(args, "file_path")),
+            }))
+              : isCode && displayLines.length ? highlightCode(displayLines.join("\n"),
+                getLanguageFromPath(singleLine(field(args, "path") ?? field(args, "file_path")))).map((line, index) =>
+                `${theme.fg("dim", String(start + index).padStart(digits) + "  ")}${line}`)
+              : displayLines.map((line) => theme.fg(context.isError ? "error" : "toolOutput", line));
+            const unsupportedBy = name === "read" ? singleLine(field(result.details, "imageUnsupportedByModel")) : "";
+            return [...rendered,
+              ...(unsupportedBy ? [theme.fg("warning", `[${unsupportedBy} does not support images; it saw a placeholder instead]`)] : []),
+              ...(remaining > 0 ? [theme.fg("dim", `…(${remaining} unread lines in file)`)] : [])];
+          };
+          const key = [result.content, result.details, field(result, "isError"), context.args, context.isPartial, context.isError, options.isPartial, theme];
+          const cached = drawState.body && sameKey(drawState.body.key, key) ? drawState.body : (drawState.body = { key, lines: appearance() });
+          return cached.lines.flatMap((line) => wrapTextWithAnsi(line, width));
         }, undefined, !native && (!builtin || options.expanded)
           ? (lastComponent: Component | undefined) => downstream?.renderResult?.(result, options, theme, { ...context, lastComponent })
-          : undefined), () => errorPreview(context, theme, name));
+          : undefined, version), () => errorPreview(context, theme, name));
+        component.drawState = drawState;
+        return component;
       },
     };
   });

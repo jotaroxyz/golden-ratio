@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { clockTime, compactTokens, formatCost } from "../format.ts";
-import { contributeSettings } from "../settings.ts";
+import { SETTINGS, type SettingsItem } from "../settings.ts";
 import type { FlexCoordinator } from "./activity-service.ts";
 import { isValidClientId } from "./config.ts";
 import { showUsage } from "./view.ts";
@@ -31,7 +31,7 @@ export interface FlexCommandDeps {
 	coordinator: FlexCoordinator;
 }
 
-export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): void {
+export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): () => void {
 	const { coordinator } = deps;
 	const describeStatus = (stats: UsageStats): string => {
 		const config = coordinator.config();
@@ -111,7 +111,7 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): v
 		}
 	};
 
-	contributeSettings(pi, [{
+	const item: SettingsItem = {
 		id: "flex",
 		label: "flex",
 		run: handler,
@@ -121,5 +121,8 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): v
 			const selected = ENTRIES.find(([label]) => label === choice);
 			if (selected) await handler(selected[1], ctx);
 		},
-	}]);
+	};
+	return pi.events.on(SETTINGS, (payload) => {
+		if (Array.isArray(payload)) payload.push(item);
+	});
 }

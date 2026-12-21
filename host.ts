@@ -122,8 +122,12 @@ function editorSlotIndex(children: readonly Component[]): number {
   return -1;
 }
 
-function selectEditorCandidate(tui: TUI, candidates: readonly Container[]): Container | undefined {
-  const structure = dockStructure(tui, layoutRoot(tui));
+function selectEditorCandidate(
+  tui: TUI,
+  candidates: readonly Container[],
+  structureFor: () => DockStructure | undefined,
+): Container | undefined {
+  const structure = structureFor();
   if (structure) {
     const matching = structure.entries.filter((entry) => entry.component instanceof Container && candidates.includes(entry.component));
     if (matching.length === 1) return matching[0]!.component as Container;
@@ -135,32 +139,30 @@ function selectEditorCandidate(tui: TUI, candidates: readonly Container[]): Cont
   return at instanceof Container && candidates.includes(at) ? at : undefined;
 }
 
-function findEditorChild(tui: TUI): Container | undefined {
+function findEditorChild(tui: TUI, structureFor: () => DockStructure | undefined): Container | undefined {
   const containers = tui.children.filter((child): child is Container => child instanceof Container);
   const native = containers.filter(subtreeHasEditor);
   if (native.length === 1) return native[0];
-  if (native.length > 1) return selectEditorCandidate(tui, native);
+  if (native.length > 1) return selectEditorCandidate(tui, native, structureFor);
   const candidates = containers.filter((child) => !isNativeSpacer(child.children[0]) && subtreeHasInput(child));
   if (candidates.length === 1) return candidates[0];
-  if (candidates.length > 1) return selectEditorCandidate(tui, candidates);
+  if (candidates.length > 1) return selectEditorCandidate(tui, candidates, structureFor);
   const slot = editorSlotIndex(tui.children);
   const at = slot >= 0 ? tui.children[slot] : undefined;
   return at instanceof Container ? at : undefined;
 }
 
-function dockLayout(tui: TUI, root: unknown, editor = findEditorChild(tui)) {
-  // pi has no public layout-root getter; locate the transcript and dock structurally, unwrapping sidebar roots.
-  const structure = dockStructure(tui, root);
+interface DockLayout extends DockStructure {
+  readonly editorEntry: StackEntry | undefined;
+}
+
+function layoutFrom(structure: DockStructure | undefined, editor: Container | undefined): DockLayout | undefined {
   if (!structure || !editor) return undefined;
-  return {
-    ...structure,
-    editorEntry: structure.entries.find((entry) => entry.component === editor),
-  };
+  return { ...structure, editorEntry: structure.entries.find((entry) => entry.component === editor) };
 }
 
 /** The widget-above container keeps its identity even when the native child array is reordered. */
-function findAboveContainer(tui: TUI, children: readonly Container[], editor: Container): Container | undefined {
-  const layout = dockLayout(tui, layoutRoot(tui), editor);
+function findAboveContainer(children: readonly Container[], editor: Container, layout: DockLayout | undefined): Container | undefined {
   const entry = layout?.editorEntry;
   if (entry && entry.component === editor) {
     for (const { component } of layout.rootEntries) {
@@ -179,25 +181,65 @@ function findAboveContainer(tui: TUI, children: readonly Container[], editor: Co
   return predecessor instanceof Container ? predecessor : undefined;
 }
 
-export function dockHost(tui: TUI) {
+interface HostDiscovery {
+  readonly children: Container[];
+  readonly above: Container;
+  readonly editor: Container;
+  readonly layout: DockLayout | undefined;
+}
+
+function discoverHost(tui: TUI): HostDiscovery | undefined {
   const children = tui.children.filter((child): child is Container => child instanceof Container);
-  const editor = children.length === tui.children.length && new Set(children).size === children.length ? findEditorChild(tui) : undefined;
-  const above = editor && findAboveContainer(tui, children, editor);
-  return editor && above ? { children, above, editor } : undefined;
+  let loaded = false;
+  let structure: DockStructure | undefined;
+  const structureFor = (): DockStructure | undefined => {
+    if (!loaded) {
+      loaded = true;
+      structure = dockStructure(tui, layoutRoot(tui));
+    }
+    return structure;
+  };
+  const editor = children.length === tui.children.length && new Set(children).size === children.length
+    ? findEditorChild(tui, structureFor)
+    : undefined;
+  if (!editor) return undefined;
+  const layout = layoutFrom(structureFor(), editor);
+  const above = findAboveContainer(children, editor, layout);
+  if (!above) return undefined;
+  return { children, above, editor, layout };
+}
+
+export function dockHost(tui: TUI) {
+  const found = discoverHost(tui);
+  return found ? { children: found.children, above: found.above, editor: found.editor } : undefined;
 }
 
 export type DockHost = NonNullable<ReturnType<typeof dockHost>>;
 
 /** Locate the native direct child that holds the active editor by identity, not child index. */
-export const dockEditorEntry = (tui: TUI, root: unknown): StackEntry | undefined => dockLayout(tui, root)?.editorEntry;
+export const dockEditorEntry = (tui: TUI, root: unknown): StackEntry | undefined => {
+  let loaded = false;
+  let structureRoot: unknown;
+  let structure: DockStructure | undefined;
+  const structureFor = (candidateRoot: unknown): DockStructure | undefined => {
+    if (!loaded || structureRoot !== candidateRoot) {
+      loaded = true;
+      structureRoot = candidateRoot;
+      structure = dockStructure(tui, candidateRoot);
+    }
+    return structure;
+  };
+  const editor = findEditorChild(tui, () => structureFor(layoutRoot(tui)));
+  return layoutFrom(structureFor(root), editor)?.editorEntry;
+};
 
 /** Structurally locate the editor and the transcript/pending containers conversation columns patch. */
 export function dockSlots(tui: TUI) {
-  const host = dockHost(tui);
+  const host = discoverHost(tui);
   const root = layoutRoot(tui);
   if (!host) return undefined;
   if (root !== undefined) {
-    const layout = dockLayout(tui, root, host.editor);
+    const layout = host.layout;
     if (!layout?.editorEntry) return undefined;
     const pending = layout.entries[0]?.component;
     return {

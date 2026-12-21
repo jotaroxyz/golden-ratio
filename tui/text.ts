@@ -12,8 +12,9 @@ export interface TerminalStripperOptions {
 
 type State = "text" | "esc" | "escIntermediate" | "csi" | "osc" | "oscEsc" | "string" | "stringEsc";
 
-const C1_CONTROLS = "\\x80-\\x9f";
-const UNSAFE_TEXT = "\\u202a-\\u202e\\u2066-\\u2069\\u2028\\u2029\\ufff9-\\ufffb";
+const PLAIN_TEXT = /(?:[\t\n\r\x20-\x7e]|[^\x00-\x9f\u202a-\u202e\u2066-\u2069\u2028\u2029\ufff9-\ufffb])+/y;
+const PLAIN_TEXT_WITH_CONTROLS = /[^\x1b\x80-\x9f\u202a-\u202e\u2066-\u2069\u2028\u2029\ufff9-\ufffb]+/y;
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 
 /**
  * Streaming terminal sanitizer shared by shell output and TUI text: strips escape/string sequences,
@@ -22,9 +23,7 @@ const UNSAFE_TEXT = "\\u202a-\\u202e\\u2066-\\u2069\\u2028\\u2029\\ufff9-\\ufffb
  */
 export function createTerminalStripper(options: TerminalStripperOptions = {}): TerminalStripper {
   // Drop invisible control characters.
-  const plain = new RegExp(options.preserveControls === true
-    ? `[^\\x1b${C1_CONTROLS}${UNSAFE_TEXT}]+`
-    : `(?:[\\t\\n\\r\\x20-\\x7e]|[^\\x00-\\x9f${UNSAFE_TEXT}])+`, "y");
+  const plain = options.preserveControls === true ? PLAIN_TEXT_WITH_CONTROLS : PLAIN_TEXT;
   let state: State = "text";
 
   return {
@@ -88,29 +87,38 @@ export function createTerminalStripper(options: TerminalStripperOptions = {}): T
   };
 }
 
-const CONTROLS = /[\x00-\x1f\x7f]/g;
+const LINE_CONTROLS = /\r\n|[\x00-\x1f\x7f]/g;
+const LINE_WHITESPACE = /[\x00-\x1f\x7f\s]+/g;
 
 /** Remove terminal sequences, C1/bidi controls and C0/DEL, normalizing line endings while preserving tabs. */
 export function stripTerminalControls(value: string): string {
+  if (PRINTABLE_ASCII.test(value)) return value;
   const stripper = createTerminalStripper();
   return (stripper.push(value) + stripper.flush()).replace(/\r\n?/g, "\n");
 }
 
 /** Multi-line terminal output safe to render: controls removed, line breaks preserved. */
 export function sanitizeTerminal(value: unknown, tabWidth = 3): string {
-  return typeof value === "string"
-    ? stripTerminalControls(value).replace(/\t/g, " ".repeat(Math.max(0, tabWidth)))
-    : "";
+  if (typeof value !== "string") return "";
+  if (PRINTABLE_ASCII.test(value)) return value;
+  const tabs = " ".repeat(Math.max(0, tabWidth));
+  const stripper = createTerminalStripper();
+  return (stripper.push(value) + stripper.flush())
+    .replace(/\r\n?|\t/g, (match) => match === "\t" ? tabs : "\n");
 }
 
 /** Single-row display text: controls become spaces without collapsing content spacing. */
 export function terminalLine(value: unknown): string {
   if (typeof value !== "string") return "";
+  if (PRINTABLE_ASCII.test(value)) return value;
   const stripper = createTerminalStripper({ preserveControls: true });
-  return (stripper.push(value) + stripper.flush()).replace(/\r\n?/g, "\n").replace(CONTROLS, " ");
+  return (stripper.push(value) + stripper.flush()).replace(LINE_CONTROLS, " ");
 }
 
 /** Compact single-line label for headers, paths and subjects. */
 export function singleLine(value: unknown): string {
-  return terminalLine(value).replace(/\s+/g, " ").trim();
+  if (typeof value !== "string") return "";
+  if (PRINTABLE_ASCII.test(value)) return value.replace(/\s+/g, " ").trim();
+  const stripper = createTerminalStripper({ preserveControls: true });
+  return (stripper.push(value) + stripper.flush()).replace(LINE_WHITESPACE, " ").trim();
 }

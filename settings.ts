@@ -32,7 +32,9 @@ export function toggleSetting(options: ToggleSettingOptions): SettingsItem {
   }
   return {
     id: options.id,
-    label: options.label(options.get()),
+    get label() {
+      return options.label(options.get());
+    },
     open: (ctx) => choose("", ctx),
     run: (args, ctx) => choose(args, ctx),
     getArgumentCompletions: (prefix) => {

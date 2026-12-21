@@ -1,6 +1,6 @@
 import {createHash, randomUUID} from "node:crypto";
 import {open, readdir, rm, stat} from "node:fs/promises";
-import {join, win32} from "node:path";
+import {dirname, join, win32} from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {isAlive} from "../fs.ts";
 import {sessionBufferHeader} from "../session.ts";
@@ -41,9 +41,13 @@ interface SessionRecord extends ProjectMetadata {
 
 interface HistoricFile { file: string; updatedAt: number }
 
+interface AckCheck { id: string; completion: string; viewed: boolean }
+interface SidebarSnapshot { rows: SidebarProject[]; nextExpiry: number; ackChecks: AckCheck[]; running: number[] }
+
 const RESULT_TTL = 30_000;
 const STALE_RECORD_MS = 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const MAX_PROJECT_METADATA = 64;
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
 const recordName = (id: string): string => `${hash(id)}.json`;
 const ackName = (id: string, completion: string): string => `${hash(`${id}\0${completion}`)}.json`;
@@ -100,6 +104,9 @@ function ownedRecord(path: string, owner: string, local: SessionRecord | undefin
   );
 }
 
+const cloneRows = (rows: SidebarProject[]): SidebarProject[] =>
+  rows.map((project) => ({ ...project, sessions: project.sessions.map((session) => ({ ...session })) }));
+
 const sidebarSession = (record: SessionRecord, state: SidebarState, updatedAt: number, completion?: string): SidebarSession => ({
   id: record.id,
   cwd: record.cwd,
@@ -120,6 +127,13 @@ export class SidebarProjects {
   private readonly directories = new Set<string>();
   private readonly historyRoot = hostSessionsDir();
   private readonly childrenRoot = projectKey(subagentSessionsDir());
+  private readonly validatedRecords = new WeakMap<object, SessionRecord | null>();
+  private observedRecords = new Map<string, unknown>();
+  private currentRecords = new Map<string, SessionRecord>();
+  private cached?: SidebarSnapshot;
+  private lastSnapshotKey = "";
+  private snapshotRevision = 0;
+  private invalidated = true;
   private current?: string;
   private bootstrapped = false;
   private closing?: Promise<void>;
@@ -128,13 +142,19 @@ export class SidebarProjects {
     this.open();
   }
 
-  private open(): void {
+  get revision(): number { return this.snapshotRevision; }
+
+  private open(preservePrune = false): void {
     Object.assign(this, {
       owner: randomUUID(),
       records: new JsonDirectory(join(this.root, "sessions")),
       acks: new JsonDirectory(join(this.root, "acks")),
       sessions: new Map(),
-      lastPruned: 0,
+      lastPruned: preservePrune ? this.lastPruned : 0,
+      observedRecords: new Map(),
+      currentRecords: new Map(),
+      cached: undefined,
+      invalidated: true,
     });
   }
 
@@ -142,7 +162,7 @@ export class SidebarProjects {
   reopen(): void {
     if (!this.closing) return;
     Object.assign(this, { closing: undefined, current: undefined });
-    this.open();
+    this.open(true);
   }
 
   enter = (ctx: ExtensionContext): Promise<void> => this.change(undefined, ctx, true);
@@ -169,6 +189,7 @@ export class SidebarProjects {
           if (!previous || previous.owner !== this.owner) return;
           if (previous.name === name) {
             this.sessions.set(id, previous);
+            this.invalidated = true;
             await this.records.remember(recordName(id), previous);
             return;
           }
@@ -179,6 +200,7 @@ export class SidebarProjects {
           const local = this.sessions.get(id);
           if (local?.owner === this.owner && local.name !== name) {
             this.sessions.set(id, { ...local, name, updatedAt: Math.max(now, local.updatedAt + 1) });
+            this.invalidated = true;
           }
         }
         throw error;
@@ -244,6 +266,7 @@ export class SidebarProjects {
           if (!(local && local.owner !== this.owner && this.sessions.has(id))) {
             this.current = id;
             this.sessions.set(id, build(local));
+            this.invalidated = true;
           }
         }
         throw error;
@@ -258,35 +281,113 @@ export class SidebarProjects {
         this.bootstrapped = true;
         await this.bootstrapHistory();
       }
-      const records = new Map<string, SessionRecord>();
-      for (const [name, { value }] of await this.records.all()) if (isSessionRecord(value) && name === recordName(value.id)) records.set(value.id, value);
-      for (const [id, local] of this.sessions) {
-        const stored = records.get(id);
-        if (!stored || (stored.owner === this.owner && local.updatedAt >= stored.updatedAt)) records.set(id, local);
-      }
-      const projects = new Map<string, SidebarProject>();
-      const add = (metadata: ProjectMetadata): SidebarProject => {
-        const id = projectKey(metadata.cwd);
-        const previous = projects.get(id);
-        if (!previous) projects.set(id, { ...metadata, sessions: [] });
-        else if (metadata.updatedAt >= previous.updatedAt) Object.assign(previous, metadata, { file: metadata.file ?? previous.file });
-        return projects.get(id)!;
-      };
-      for (const metadata of this.projects.values()) add(metadata);
       const now = Date.now();
-      await this.prune(now);
-      for (const record of records.values()) {
-        const current = await this.expireStale(await this.recover(record), now);
-        if (!current) continue;
-        const target = add({ cwd: current.cwd, file: current.file, updatedAt: current.updatedAt });
-        if (current.running) target.sessions.push(sidebarSession(current, "running", current.updatedAt));
-        else if (current.result && now - current.result.updatedAt < RESULT_TTL && !await this.isViewed(current.id, current.result.completion))
-          target.sessions.push(sidebarSession(current, current.result.state, current.result.updatedAt, current.result.completion));
+      if (await this.prune(now)) this.invalidated = true;
+      if (await this.readRecords()) this.invalidated = true;
+      const cache = this.cached;
+      if (cache && !this.invalidated && now < cache.nextExpiry && !cache.running.some((pid) => !isAlive(pid))) {
+        if (!await this.ackStateChanged(cache.ackChecks)) return cloneRows(cache.rows);
+        this.invalidated = true;
       }
-      const result = [...projects.values()].sort((a, b) => b.updatedAt - a.updatedAt || projectKey(a.cwd).localeCompare(projectKey(b.cwd)));
-      for (const item of result) item.sessions.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
-      return result.filter((item, index) => index < 6 || item.sessions.length > 0);
+      const rows = await this.buildSnapshot(now);
+      this.invalidated = false;
+      return cloneRows(rows);
     });
+  }
+
+  private async readRecords(): Promise<boolean> {
+    const all = await this.records.all();
+    let changed = all.size !== this.observedRecords.size;
+    if (!changed) {
+      for (const [name, entry] of all) {
+        if (this.observedRecords.get(name) !== entry.value) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return false;
+    const observed = new Map<string, unknown>();
+    const records = new Map<string, SessionRecord>();
+    for (const [name, { value }] of all) {
+      observed.set(name, value);
+      if (typeof value !== "object" || value === null) continue;
+      const cached = this.validatedRecords.get(value);
+      if (cached !== undefined) {
+        if (cached) records.set(cached.id, cached);
+        continue;
+      }
+      const valid = isSessionRecord(value) && name === recordName(value.id) ? value : null;
+      this.validatedRecords.set(value, valid);
+      if (valid) records.set(valid.id, valid);
+    }
+    this.observedRecords = observed;
+    this.currentRecords = records;
+    return true;
+  }
+
+  private async ackStateChanged(checks: readonly AckCheck[]): Promise<boolean> {
+    if (!checks.length) return false;
+    const viewed = await mapLimited(checks, 16, (check) => this.isViewed(check.id, check.completion));
+    return viewed.some((value, index) => value !== checks[index]!.viewed);
+  }
+
+  private async buildSnapshot(now: number): Promise<SidebarProject[]> {
+    const records = new Map(this.currentRecords);
+    for (const [id, local] of this.sessions) {
+      const stored = records.get(id);
+      if (!stored || (stored.owner === this.owner && local.updatedAt >= stored.updatedAt)) records.set(id, local);
+    }
+    const projects = new Map<string, SidebarProject>();
+    const add = (metadata: ProjectMetadata, id = projectKey(metadata.cwd)): SidebarProject => {
+      const previous = projects.get(id);
+      if (!previous) projects.set(id, { ...metadata, sessions: [] });
+      else if (metadata.updatedAt >= previous.updatedAt) Object.assign(previous, metadata, { file: metadata.file ?? previous.file });
+      return projects.get(id)!;
+    };
+    for (const [id, metadata] of this.projects) add(metadata, id);
+    const processed = await mapLimited([...records.values()], 16, async (record) => {
+      let current: SessionRecord | undefined = record;
+      if (current.running && !isAlive(current.pid)) current = await this.recover(current);
+      if (!current.running && now - current.updatedAt > STALE_RECORD_MS && !this.sessions.has(current.id)) {
+        current = await this.expireStale(current, now);
+      }
+      if (!current) return undefined;
+      if (!current.running && current.result && now - current.result.updatedAt < RESULT_TTL) {
+        const viewed = await this.isViewed(current.id, current.result.completion);
+        return { current, result: current.result, viewed };
+      }
+      return { current, result: undefined, viewed: false };
+    });
+    const ackChecks: AckCheck[] = [];
+    const running: number[] = [];
+    let nextExpiry = Number.POSITIVE_INFINITY;
+    for (const item of processed) {
+      if (!item) continue;
+      const { current, result, viewed } = item;
+      const target = add({ cwd: current.cwd, file: current.file, updatedAt: current.updatedAt });
+      if (current.running) {
+        target.sessions.push(sidebarSession(current, "running", current.updatedAt));
+        running.push(current.pid);
+      } else if (result) {
+        nextExpiry = Math.min(nextExpiry, result.updatedAt + RESULT_TTL);
+        ackChecks.push({ id: current.id, completion: result.completion, viewed });
+        if (!viewed) target.sessions.push(sidebarSession(current, result.state, result.updatedAt, result.completion));
+      }
+      if (!current.running && !this.sessions.has(current.id)) nextExpiry = Math.min(nextExpiry, current.updatedAt + STALE_RECORD_MS);
+    }
+    const ordered = [...projects.entries()]
+      .sort(([leftId, left], [rightId, right]) => right.updatedAt - left.updatedAt || leftId.localeCompare(rightId))
+      .map(([, project]) => project);
+    for (const item of ordered) item.sessions.sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id));
+    const rows = ordered.filter((item, index) => index < 6 || item.sessions.length > 0);
+    const key = JSON.stringify(rows);
+    if (key !== this.lastSnapshotKey) {
+      this.lastSnapshotKey = key;
+      this.snapshotRevision++;
+    }
+    this.cached = { rows, nextExpiry, ackChecks, running };
+    return rows;
   }
 
   viewed(value: SidebarSession): Promise<void> {
@@ -301,6 +402,7 @@ export class SidebarProjects {
         await writeJsonFile(path, ack);
         await this.acks.remember(marker, ack);
       });
+      this.invalidated = true;
     });
   }
 
@@ -318,6 +420,7 @@ export class SidebarProjects {
 
   private async save(value: SessionRecord, records = this.records, sessions = this.sessions): Promise<void> {
     sessions.set(value.id, value);
+    this.invalidated = true;
     await writeJsonFile(this.path(value.id), value);
     await records.remember(recordName(value.id), value);
   }
@@ -336,20 +439,26 @@ export class SidebarProjects {
     return isRecord(value) && value.id === id && value.completion === completion;
   }
 
-  private async prune(now: number): Promise<void> {
-    if (now - this.lastPruned < PRUNE_INTERVAL_MS) return;
+  private async prune(now: number): Promise<boolean> {
+    if (now - this.lastPruned < PRUNE_INTERVAL_MS) return false;
     this.lastPruned = now;
     const directory = join(this.root, "acks");
-    for (const entry of (await entries(directory)).filter((entry) => entry.isFile() && entry.name.endsWith(".json"))) {
-      const file = join(directory, entry.name);
+    const files = (await entries(directory))
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+      .map((entry) => ({ file: join(directory, entry.name), name: entry.name }));
+    let removed = false;
+    await mapLimited(files, 16, async ({ file, name }) => {
+      const initial = await stat(file).catch(() => undefined);
+      if (!initial || now - initial.mtimeMs <= STALE_RECORD_MS) return;
       await withFileLock(`${file}.lock`, async () => {
-        const info = await stat(file).catch(() => undefined);
-        if (info && now - info.mtimeMs > STALE_RECORD_MS) {
-          await rm(file, { force: true }).catch(() => {});
-          this.acks.forget(entry.name);
-        }
+        const latest = await stat(file).catch(() => undefined);
+        if (!latest || now - latest.mtimeMs <= STALE_RECORD_MS) return;
+        await rm(file, { force: true }).catch(() => {});
+        this.acks.forget(name);
+        removed = true;
       }).catch(() => {});
-    }
+    });
+    return removed;
   }
 
   private async recover(record: SessionRecord): Promise<SessionRecord> {
@@ -401,11 +510,27 @@ export class SidebarProjects {
     const metadata = await mapLimited((await entries(join(this.root, "projects"))).filter((entry) => entry.isFile() && entry.name.endsWith(".json")), 16, (entry) =>
       readCachedJsonFile(join(this.root, "projects", entry.name), isProjectMetadata));
     for (const value of metadata) if (value) this.rememberMetadata(value);
+    this.trimMetadata();
+    const knownByDirectory = new Map<string, ProjectMetadata>();
+    for (const value of this.projects.values()) {
+      if (!value.file) continue;
+      const directory = dirname(value.file);
+      const known = knownByDirectory.get(directory);
+      if (!known || value.updatedAt > known.updatedAt) knownByDirectory.set(directory, value);
+    }
     const directories = new Map((await entries(this.historyRoot)).filter((entry) => entry.isDirectory()).map((entry) =>
       [projectKey(join(this.historyRoot, entry.name)), join(this.historyRoot, entry.name)] as const));
     for (const directory of this.directories) directories.set(projectKey(directory), directory);
     const discovered = [...directories].filter(([id]) => id !== this.childrenRoot && !id.startsWith(`${this.childrenRoot}/`));
-    for (const value of await mapLimited(discovered, 8, async ([, directory]) => historical(directory))) {
+    const discoveredHistory = await mapLimited(discovered, 8, async ([, directory]) => {
+      const known = knownByDirectory.get(directory);
+      if (known?.file) {
+        const info = await stat(known.file).catch(() => undefined);
+        if (info?.isFile()) return info.mtimeMs > known.updatedAt ? { ...known, updatedAt: info.mtimeMs } : undefined;
+      }
+      return historical(directory);
+    });
+    for (const value of discoveredHistory) {
       if (value && this.rememberMetadata(value)) await this.saveMetadata(value).catch(() => {});
     }
   }
@@ -429,7 +554,16 @@ export class SidebarProjects {
     const previous = this.projects.get(id);
     if (previous && previous.updatedAt >= metadata.updatedAt) return false;
     this.projects.set(id, { cwd: metadata.cwd, file: metadata.file, updatedAt: metadata.updatedAt });
+    this.invalidated = true;
+    if (this.projects.size > MAX_PROJECT_METADATA * 2) this.trimMetadata();
     return true;
+  }
+
+  private trimMetadata(): void {
+    if (this.projects.size <= MAX_PROJECT_METADATA) return;
+    const ordered = [...this.projects.entries()]
+      .sort(([leftId, left], [rightId, right]) => right.updatedAt - left.updatedAt || leftId.localeCompare(rightId));
+    for (const [removed] of ordered.slice(MAX_PROJECT_METADATA)) this.projects.delete(removed);
   }
 
   private readonly queue = <T>(action: () => Promise<T>): Promise<T> =>

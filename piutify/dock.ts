@@ -39,7 +39,17 @@ export function installCompactDock(tui: TUI, sidebar?: CompactSidebar): () => vo
     if (!minSizes.has(entry)) minSizes.set(entry, restore);
   };
   const state: { source?: readonly string[]; compact: readonly string[] } = { compact: [] };
-  let cache: [main: readonly string[], side: readonly string[], width: number, rows: number, lines: readonly string[]] | undefined;
+  interface CompositeCache {
+    main: readonly string[];
+    side: readonly string[];
+    width: number;
+    rows: number;
+    size: number;
+    start: number;
+    baseRows: readonly string[];
+    lines: readonly string[];
+  }
+  let cache: CompositeCache | undefined;
   const roots = new WeakMap<TuiAltScreen, MountedRoot>();
   const mountedRefs = new Set<WeakRef<TuiAltScreen>>();
   const pruneMounted = () => {
@@ -54,11 +64,40 @@ export function installCompactDock(tui: TUI, sidebar?: CompactSidebar): () => vo
       if (!size) return main;
       const rows = Number.isFinite(mounted.terminal.rows) ? columns(mounted.terminal.rows) : main.length;
       const side = sidebar.component.render(size);
-      if (cache?.[0] === main && cache[1] === side && cache[2] === width && cache[3] === rows) return cache[4];
+      if (cache && cache.main === main && cache.side === side && cache.width === width && cache.rows === rows && cache.size === size) return cache.lines;
+      const start = Math.max(0, Math.max(rows, main.length) - rows);
+      const previous = cache && cache.width === width && cache.size === size ? cache : undefined;
+      if (previous && previous.main === main && previous.rows === rows && previous.start === start) {
+        const lines = [...previous.lines];
+        let changed = false;
+        for (let row = 0; row < rows; row++) {
+          const sideLine = side[row] ?? "";
+          if ((previous.side[row] ?? "") === sideLine) continue;
+          lines[start + row] = compositeTuiLine(previous.baseRows[row] ?? "", sideLine, width - size, size, width);
+          changed = true;
+        }
+        if (!changed) {
+          const next = { ...previous, side };
+          cache = next;
+          return next.lines;
+        }
+        cache = { main, side, width, rows, size, start, baseRows: previous.baseRows, lines };
+        return lines;
+      }
       const lines = [...Array<string>(Math.max(0, rows - main.length)).fill(""), ...main];
-      const start = Math.max(0, lines.length - rows);
-      for (let row = 0; row < rows; row++) lines[start + row] = compositeTuiLine(lines[start + row] ?? "", side[row] ?? "", width - size, size, width);
-      cache = [main, side, width, rows, lines];
+      const baseRows = new Array<string>(rows);
+      for (let row = 0; row < rows; row++) {
+        const index = start + row;
+        const base = lines[index] ?? "";
+        const sideLine = side[row] ?? "";
+        baseRows[row] = base;
+        const previousRow = previous ? index - previous.start : -1;
+        const prior = previous && previousRow >= 0 && previousRow < previous.rows
+          && index < previous.lines.length && previous.baseRows[previousRow] === base
+          && (previous.side[previousRow] ?? "") === sideLine ? previous.lines[index] : undefined;
+        lines[index] = prior !== undefined ? prior : compositeTuiLine(base, sideLine, width - size, size, width);
+      }
+      cache = { main, side, width, rows, size, start, baseRows, lines };
       return lines;
     } catch {
       cache = undefined;

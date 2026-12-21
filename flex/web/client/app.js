@@ -37,15 +37,41 @@ export function boot(env) {
 
 	const card = createCard({ env, store, ui });
 	let loadSequence = 0;
-	const invalidateState = () => { loadSequence++; };
+	/** @type {AbortController | undefined} */
+	let stateController;
+	let lastLoadedAt = 0;
+	/** @type {Set<DashboardPage>} */
+	const stalePages = new Set();
+	const invalidateState = () => {
+		loadSequence++;
+		stateController?.abort();
+		stateController = undefined;
+	};
 	const ctx = { env, store, ui, api, reportError, loadState, invalidateState };
 	/** @type {DashboardPage[]} */
 	const pages = [createUsagePage(ctx), createSessionsPage(ctx), createPresencePage(ctx)];
 
+	/** @param {DashboardPage} page @param {boolean} firstLoad */
+	const renderPage = (page, firstLoad) => {
+		stalePages.delete(page);
+		page.render(firstLoad);
+	};
+
 	async function loadState(keepForm = false) {
+		stateController?.abort();
+		const controller = new AbortController();
+		stateController = controller;
 		const request = ++loadSequence;
 		const generation = store.editGeneration;
-		const panel = await api.state();
+		let panel;
+		try {
+			panel = await api.state(controller.signal);
+		} catch (error) {
+			if (request !== loadSequence) return;
+			throw error;
+		} finally {
+			if (stateController === controller) stateController = undefined;
+		}
 		if (request !== loadSequence) return;
 		store.panel = panel;
 		if (!keepForm && store.editGeneration === generation) {
@@ -55,11 +81,20 @@ export function boot(env) {
 		}
 		const firstLoad = !store.initialLoaded;
 		store.initialLoaded = true;
-		for (const page of pages) page.render(firstLoad);
+		if (firstLoad) {
+			stalePages.clear();
+			for (const page of pages) page.render(true);
+		} else {
+			for (const [index, page] of pages.entries()) {
+				if (index === store.currentPage) renderPage(page, false);
+				else stalePages.add(page);
+			}
+		}
 		ui.syncAllInks(false);
 		$("cf-config").textContent = panel.meta?.configPath || "";
 		$("cf-config").title = panel.meta?.cachePath ? `cache: ${panel.meta?.cachePath}` : "";
 		$("cf-meta").textContent = `${full(panel.stats?.sessions || 0)} sessions · scanned ${clock(panel.stats?.updatedAt || Date.now())}`;
+		lastLoadedAt = Date.now();
 		if (!store.dirty) ui.setBar("hidden", "");
 	}
 
@@ -111,9 +146,17 @@ export function boot(env) {
 		$("card-status").textContent = "";
 		$("card-modal").hidden = false;
 	};
-	const closeCardModal = () => { $("card-modal").hidden = true; };
+	const closeCardModal = () => {
+		$("card-modal").hidden = true;
+		const canvas = $("card-canvas");
+		canvas.width = 0;
+		canvas.height = 0;
+	};
 
-	ui.configurePages(pages);
+	ui.configurePages(pages, (index) => {
+		const page = pages[index];
+		if (page && stalePages.has(page)) renderPage(page, false);
+	});
 	for (const page of pages) page.bind();
 	ui.applyPage(store.currentPage, false);
 	env.requestAnimationFrame(() => {
@@ -151,9 +194,13 @@ export function boot(env) {
 			void save();
 		}
 	});
-	env.setInterval(() => void (!env.document.hidden && !store.dirty && !store.saving && loadState().catch(() => {})), 30000);
+	const refreshState = () => {
+		if (env.document.hidden || store.dirty || store.saving || stateController || Date.now() - lastLoadedAt < 5000) return;
+		void loadState().catch(() => {});
+	};
+	env.setInterval(refreshState, 30000);
 	env.setInterval(() => !env.document.hidden && pages[store.currentPage]?.tick?.(), 1000);
-	env.document.addEventListener("visibilitychange", () => void (!env.document.hidden && !store.dirty && loadState().catch(() => {})));
+	env.document.addEventListener("visibilitychange", () => { if (!env.document.hidden) refreshState(); });
 
 	loadState().catch((error) => ui.setBar("error", `could not load: ${errorMessage(error)}`));
 }

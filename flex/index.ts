@@ -24,7 +24,7 @@ export function installFlex(runtime: SessionRuntime): void {
 
 	scope.onDispose(facts.on("session_start", () => errors.reset()));
 	const coordinator = new FlexCoordinator({ facts, reportError, clearError: () => errors.reset() });
-	registerFlexSettings(pi, { coordinator });
+	scope.onDispose(registerFlexSettings(pi, { coordinator }));
 	scope.onDispose(() => coordinator.dispose());
 }
 

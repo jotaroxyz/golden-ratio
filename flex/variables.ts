@@ -1,4 +1,4 @@
-import { compactTokens, formatCost, formatDuration, fullTokens, clockTime } from "../format.ts";
+import { compactTokens, formatCost, formatDuration, fullTokens } from "../format.ts";
 import type { UsageTotals } from "../session.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 
@@ -19,22 +19,43 @@ export type VariableContext = {
 	now?: Date;
 };
 
-const amount = (totals: UsageTotals) => ({
-	usage: fullTokens(totals.total),
-	usage_short: compactTokens(totals.total),
-	cost: formatCost(totals.cost),
-	messages: totals.messages.toLocaleString("en-US"),
-});
+const MONTH_FORMAT = new Intl.DateTimeFormat(undefined, { month: "long" });
+const DATE_FORMAT = new Intl.DateTimeFormat(undefined);
+const TIME_FORMAT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 
-const buildContext = (context: VariableContext, now: Date) => ({
-	...context,
-	now,
-	elapsed: Math.max(0, now.getTime() - context.startedAt),
-	allTime: amount(context.stats.allTime),
-	month: amount(context.stats.month),
-	week: amount(context.stats.week),
-	today: amount(context.stats.today),
-});
+const amount = (totals: UsageTotals) => {
+	let usage: string | undefined;
+	let usage_short: string | undefined;
+	let cost: string | undefined;
+	let messages: string | undefined;
+	return {
+		get usage() { return usage ??= fullTokens(totals.total); },
+		get usage_short() { return usage_short ??= compactTokens(totals.total); },
+		get cost() { return cost ??= formatCost(totals.cost); },
+		get messages() { return messages ??= totals.messages.toLocaleString("en-US"); },
+	};
+};
+
+const lazyAmount = (totals: UsageTotals): (() => ReturnType<typeof amount>) => {
+	let cached: ReturnType<typeof amount> | undefined;
+	return () => (cached ??= amount(totals));
+};
+
+const buildContext = (context: VariableContext, now: Date) => {
+	const allTime = lazyAmount(context.stats.allTime);
+	const month = lazyAmount(context.stats.month);
+	const week = lazyAmount(context.stats.week);
+	const today = lazyAmount(context.stats.today);
+	return {
+		...context,
+		now,
+		elapsed: Math.max(0, now.getTime() - context.startedAt),
+		get allTime() { return allTime(); },
+		get month() { return month(); },
+		get week() { return week(); },
+		get today() { return today(); },
+	};
+};
 
 type Ready = ReturnType<typeof buildContext>;
 
@@ -75,7 +96,7 @@ const VARIABLES: Array<[name: string, description: string, value: (v: Ready) => 
 	["thinking", "Thinking level", (v) => v.thinking || "off"],
 	["processes", "Running Pi windows", (v) => String(v.processes ?? 1)],
 	["gitbranch", "Current git branch, or the short commit when detached", (v) => v.gitBranch || ""],
-	["monthname", "Current month name", (v) => v.now.toLocaleDateString(undefined, { month: "long" })],
+	["monthname", "Current month name", (v) => MONTH_FORMAT.format(v.now)],
 	["cachehitpercent", "All-time share of prompt tokens read from the cache", (v) => cacheHitPercent(v.stats)],
 	["streak", "Current consecutive active-day streak (e.g. 12d)", (v) => `${v.stats.streaks?.current ?? 0}d`],
 	["longeststreak", "Longest consecutive active-day streak", (v) => `${v.stats.streaks?.longest ?? 0}d`],
@@ -83,13 +104,24 @@ const VARIABLES: Array<[name: string, description: string, value: (v: Ready) => 
 	["contexttokens", "Context tokens in use", (v) => v.context?.tokens != null ? fullTokens(v.context.tokens) : ""],
 	["contextwindow", "Context window size", (v) => v.context && v.context.window > 0 ? compactTokens(v.context.window) : ""],
 	["elapsed", "Time since this Pi session started", (v) => formatDuration(v.elapsed)],
-	["date", "Today's date", (v) => v.now.toLocaleDateString()],
-	["time", "Current local time", (v) => clockTime(v.now)],
+	["date", "Today's date", (v) => DATE_FORMAT.format(v.now)],
+	["time", "Current local time", (v) => TIME_FORMAT.format(v.now)],
 ];
 
 export const VARIABLE_INFO = VARIABLES.map(([name, description]) => ({ name, description }));
 
-export function buildVariables(context: VariableContext): Record<string, string> {
+export function buildVariables(context: VariableContext, names?: Iterable<string>): Record<string, string> {
 	const ready = buildContext(context, context.now ?? new Date());
-	return Object.fromEntries(VARIABLES.map(([name, , value]) => [name, value(ready)]));
+	const only = names ? new Set(names) : undefined;
+	const variables: Record<string, string> = {};
+	for (const [name, , value] of VARIABLES) {
+		if (only && !only.has(name)) continue;
+		let cached: string | undefined;
+		Object.defineProperty(variables, name, {
+			enumerable: true,
+			configurable: true,
+			get: () => (cached ??= value(ready)),
+		});
+	}
+	return variables;
 }

@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { buildPage, htmlHeaders, idleShutdown, json, listenPanel, readBody, staticModuleAssets, type PanelRoute } from "../web.ts";
+import { buildPage, htmlHeaders, HttpError, idleShutdown, json, listenPanel, readBody, staticModuleAssets, type PanelRoute } from "../web.ts";
 import type { EditorState, PromptConfig, PromptDocument } from "./model.ts";
 
 export interface Editor {
@@ -8,6 +8,7 @@ export interface Editor {
 }
 
 let editorPage: ReturnType<typeof buildPage> | undefined;
+const CONFIG_BODY_LIMIT = 4 * 1024 * 1024;
 
 const asset = (name: string) => fileURLToPath(new URL(name, import.meta.url));
 const pageBundle = () => editorPage ??= buildPage({
@@ -30,7 +31,14 @@ export async function startEditor(deps: {
   const routes: Record<string, PanelRoute> = {
     "GET /": (_req, res) => void res.writeHead(200, htmlHeaders()).end(page.html),
     "GET /api/state": async (_req, res) => json(res, 200, await deps.state()),
-    "POST /api/config": async (req, res) => json(res, 200, await deps.save(await readBody(req, 4 * 1024 * 1024))),
+    "POST /api/config": async (req, res) => {
+      const declared = Number(req.headers["content-length"]);
+      if (Number.isFinite(declared) && declared > CONFIG_BODY_LIMIT) {
+        req.resume();
+        throw new HttpError(413, "request body too large");
+      }
+      json(res, 200, await deps.save(await readBody(req, CONFIG_BODY_LIMIT)));
+    },
     "GET /api/history": async (_req, res, url) => json(res, 200, await deps.history(url.searchParams.get("id") ?? "")),
   };
   const idle = idleShutdown(() => panel.close());

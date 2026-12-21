@@ -55,9 +55,16 @@ export function publish(info: ProcessInfo): void {
 
 export const removeProcess = (pid = process.pid): void => unlink(snapshotPath(pid));
 
-type SnapshotStamp = { dev: bigint; ino: bigint };
+type SnapshotStamp = { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint };
 
-function readSnapshot(file: string): { info: ProcessInfo | undefined; stamp: SnapshotStamp } | undefined {
+type CachedSnapshot = { info: ProcessInfo | undefined; stamp: SnapshotStamp };
+
+const snapshotCache = new Map<string, CachedSnapshot>();
+
+const sameStamp = (stats: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint }, stamp: SnapshotStamp): boolean =>
+	stats.dev === stamp.dev && stats.ino === stamp.ino && stats.size === stamp.size && stats.mtimeNs === stamp.mtimeNs;
+
+function readSnapshot(file: string): CachedSnapshot | undefined {
 	let fd: number | undefined;
 	try {
 		fd = openSync(file, "r");
@@ -68,7 +75,7 @@ function readSnapshot(file: string): { info: ProcessInfo | undefined; stamp: Sna
 			const value: unknown = JSON.parse(text);
 			if (isProcessInfo(value)) info = value;
 		} catch {}
-		return { info, stamp: { dev: stats.dev, ino: stats.ino } };
+		return { info, stamp: { dev: stats.dev, ino: stats.ino, size: stats.size, mtimeNs: stats.mtimeNs } };
 	} catch {
 		return undefined;
 	} finally {
@@ -83,7 +90,7 @@ function discardSnapshot(file: string, stamp: SnapshotStamp): void {
 	} catch {
 		return;
 	}
-	let moved: SnapshotStamp | undefined;
+	let moved: { dev: bigint; ino: bigint } | undefined;
 	try {
 		const stats = statSync(temporary, { bigint: true });
 		moved = { dev: stats.dev, ino: stats.ino };
@@ -96,22 +103,46 @@ function discardSnapshot(file: string, stamp: SnapshotStamp): void {
 
 export function listProcesses(now = Date.now(), self?: ProcessInfo): ProcessInfo[] {
 	const processes = new Map<number, ProcessInfo>();
+	const dir = processesDir();
 	let names: string[] = [];
 	try {
-		names = readdirSync(processesDir());
+		names = readdirSync(dir);
 	} catch {}
-	names.filter((name) => /^\d+\.json$/.test(name)).forEach((name) => {
-		const file = join(processesDir(), name);
-		const snapshot = readSnapshot(file);
-		if (!snapshot?.info) {
-			if (snapshot) discardSnapshot(file, snapshot.stamp);
-			return;
+	const seen = new Set<string>();
+	for (const name of names) {
+		if (!/^\d+\.json$/.test(name)) continue;
+		const file = join(dir, name);
+		seen.add(file);
+		let snapshot = snapshotCache.get(file);
+		if (snapshot) {
+			try {
+				const stats = statSync(file, { bigint: true });
+				if (!sameStamp(stats, snapshot.stamp)) snapshot = undefined;
+			} catch {
+				snapshot = undefined;
+			}
+		}
+		if (!snapshot) {
+			snapshot = readSnapshot(file);
+			if (snapshot) snapshotCache.set(file, snapshot);
+			else snapshotCache.delete(file);
+		}
+		if (!snapshot) continue;
+		if (!snapshot.info) {
+			discardSnapshot(file, snapshot.stamp);
+			snapshotCache.delete(file);
+			continue;
 		}
 		const { info } = snapshot;
 		const stale = info.pid !== Number(name.slice(0, -5)) || !Number.isFinite(info.updatedAt) || now - info.updatedAt > 60_000 || !isAlive(info.pid);
-		if (stale) return discardSnapshot(file, snapshot.stamp);
+		if (stale) {
+			discardSnapshot(file, snapshot.stamp);
+			snapshotCache.delete(file);
+			continue;
+		}
 		processes.set(info.pid, info);
-	});
+	}
+	for (const path of snapshotCache.keys()) if (!seen.has(path)) snapshotCache.delete(path);
 	if (self) processes.set(self.pid, self);
 	return [...processes.values()];
 }
@@ -124,22 +155,50 @@ export function selectProcess(processes: ProcessInfo[], source: SessionSource): 
 	);
 }
 
+const lockStamp = (path: string): string | undefined => {
+	try {
+		const stats = statSync(path, { bigint: true });
+		return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
+	} catch {
+		return undefined;
+	}
+};
+
 /** Flex presence ownership: one live process owns Discord presence for this instance. */
 export function createPresenceLock(lockPath: () => string, pid = process.pid) {
 	const token = lockToken(pid);
 	let owns = false;
+	let stamp: string | undefined;
+	let preparedDir: string | undefined;
 	return {
 		claim(): boolean {
 			try {
-				mkdirSync(dirname(lockPath()), { recursive: true });
-				return (owns = ownsLock(lockPath(), token) || tryAcquireLock(lockPath(), token));
+				const path = lockPath();
+				const dir = dirname(path);
+				if (preparedDir !== dir) {
+					mkdirSync(dir, { recursive: true });
+					preparedDir = dir;
+				}
+				if (owns && stamp !== undefined && lockStamp(path) === stamp) return true;
+				if (ownsLock(path, token)) {
+					owns = true;
+					stamp = lockStamp(path);
+					return true;
+				}
+				owns = tryAcquireLock(path, token);
+				stamp = owns ? lockStamp(path) : undefined;
+				return owns;
 			} catch {
-				return (owns = false);
+				owns = false;
+				stamp = undefined;
+				preparedDir = undefined;
+				return false;
 			}
 		},
 		release(): void {
 			if (!owns) return;
 			owns = false;
+			stamp = undefined;
 			try {
 				releaseLock(lockPath(), token);
 			} catch {}

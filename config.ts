@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { configPath, dataDir } from "./paths.ts";
 import { readTextFile, readTextFileSync, withFileLock, withPathMutationQueue, writeJsonFile } from "./storage.ts";
 import type { AgentsConfig } from "./agents/index.ts";
@@ -61,7 +62,15 @@ export async function readSection<K extends ConfigSectionKey>(key: K): Promise<C
   return schemaFor(key).parse((await readConfig())[key]);
 }
 
-let cache: { path: string; signature: string; stamp: string; config: Config } | undefined;
+interface SnapshotCache {
+  readonly path: string;
+  readonly signature: string | undefined;
+  readonly stamp: string;
+  readonly config: Config;
+  readonly parsed: Map<ConfigSectionKey, { readonly schema: unknown; readonly value: unknown }>;
+}
+
+let cache: SnapshotCache | undefined;
 
 function fileSignature(path: string): string | undefined {
   try {
@@ -72,22 +81,45 @@ function fileSignature(path: string): string | undefined {
   }
 }
 
+function parsedSection<K extends ConfigSectionKey>(
+  snapshot: SnapshotCache,
+  key: K,
+  schema: ConfigSection<ConfigSectionMap[K]>,
+): ConfigSectionMap[K] {
+  const cached = snapshot.parsed.get(key);
+  if (cached?.schema === schema) return cached.value as ConfigSectionMap[K];
+  const value = schema.parse(snapshot.config[key]);
+  snapshot.parsed.set(key, { schema, value });
+  return value;
+}
+
 /**
- * Read a section and the content stamp of one document snapshot; the parsed document and its hash cache by stat
- * signature so unchanged configs cost one stat instead of read/parse/hash per poll.
+ * Read a section and the content stamp of one document snapshot; the parsed document, its hash, and parsed sections
+ * cache by stat signature so unchanged configs cost one stat instead of read/parse/hash per poll.
  */
 export function readSectionSnapshotSync<K extends ConfigSectionKey>(key: K) {
   const path = configPath();
+  const schema = schemaFor(key);
   const signature = fileSignature(path);
-  if (cache && cache.path === path && signature !== undefined && cache.signature === signature) {
-    return { value: schemaFor(key).parse(cache.config[key]), stamp: cache.stamp };
+  if (cache && cache.path === path && cache.signature === signature) {
+    return { value: parsedSection(cache, key, schema), stamp: cache.stamp };
+  }
+  if (signature === undefined) {
+    const snapshot: SnapshotCache = { path, signature, stamp: "", config: {}, parsed: new Map() };
+    cache = snapshot;
+    return { value: parsedSection(snapshot, key, schema), stamp: "" };
   }
   const text = readTextFileSync(path);
-  if (text === undefined) return { value: schemaFor(key).parse(undefined), stamp: "" };
-  const config = parseConfigText(text, path);
-  const stamp = createHash("sha256").update(text).digest("hex");
-  if (signature !== undefined) cache = { path, signature, stamp, config };
-  return { value: schemaFor(key).parse(config[key]), stamp };
+  if (text === undefined) return { value: schema.parse(undefined), stamp: "" };
+  const snapshot: SnapshotCache = {
+    path,
+    signature,
+    stamp: createHash("sha256").update(text).digest("hex"),
+    config: parseConfigText(text, path),
+    parsed: new Map(),
+  };
+  cache = snapshot;
+  return { value: parsedSection(snapshot, key, schema), stamp: snapshot.stamp };
 }
 
 /** Run a cross-process config transaction: the callback mutates the raw document and its result is returned after the atomic write; a throw leaves config.json untouched. */
@@ -124,8 +156,9 @@ export async function updateSection<K extends ConfigSectionKey>(key: K, update: 
   await withConfigTransaction(async (config) => {
     const current = section.parse(config[key]);
     const next = typeof update === "function" ? await update(current) : { ...current, ...update };
-    const parsed = section.parse(section.serialize(next));
-    config[key] = section.serialize(parsed);
+    const serialized = section.serialize(next);
+    const parsed = section.parse(serialized);
+    config[key] = isDeepStrictEqual(parsed, next) ? serialized : section.serialize(parsed);
     result = parsed;
   });
   return result;
