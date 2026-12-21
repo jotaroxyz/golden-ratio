@@ -26,19 +26,17 @@ export interface ToggleSettingOptions {
 
 /** Shared on/off action: interactive open toggles, direct run accepts on/off or toggles, both complete. */
 export function toggleSetting(options: ToggleSettingOptions): SettingsItem {
-  const choose = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+  function choose(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const value = args.trim().toLowerCase();
-    const enabled = value === "on" ? true : value === "off" ? false : !options.get();
-    await options.set(enabled, ctx);
-  };
+    return options.set(value === "on" ? true : value === "off" ? false : !options.get(), ctx);
+  }
   return {
     id: options.id,
     label: options.label(options.get()),
     open: (ctx) => choose("", ctx),
     run: (args, ctx) => choose(args, ctx),
     getArgumentCompletions: (prefix) => {
-      const lower = prefix.trim().toLowerCase();
-      const choices = ["on", "off"].filter((value) => value.startsWith(lower));
+      const choices = ["on", "off"].filter((value) => value.startsWith(prefix.trim().toLowerCase()));
       return choices.length ? choices.map((value) => ({ value, label: value })) : null;
     },
   };

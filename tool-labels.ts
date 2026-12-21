@@ -18,11 +18,5 @@ export function contributeToolLabels(pi: ExtensionAPI, provider: ToolLabelProvid
 
 export function collectToolLabels(pi: ExtensionAPI): ToolLabelProvider {
   const providers = toolLabels.collect(pi);
-  return (name, args) => {
-    for (const provider of providers) {
-      const label = provider(name, args);
-      if (label) return label;
-    }
-    return undefined;
-  };
+  return (name, args) => providers.reduce<ToolLabel | undefined>((label, provider) => label ?? provider(name, args), undefined);
 }

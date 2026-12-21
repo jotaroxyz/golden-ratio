@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai";
-import { PiutifyActions } from "./actions.ts";
+import { PiutifyActions } from "./session-service.ts";
 
 type ThinkingModel = Partial<Pick<Model<never>, "reasoning" | "thinkingLevelMap">>;
 

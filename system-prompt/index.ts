@@ -16,58 +16,52 @@ export default function systemPrompt(pi: ExtensionAPI): void {
 }
 
 export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, session?: SessionGuard): void {
-  let context: ExtensionCommandContext | undefined;
-  let contextToken: SessionIdentity | undefined;
-  let applied: EditorState["applied"] = null;
-  let editor: Promise<Editor> | undefined;
-  let promptContext: ExtensionContext | undefined;
-  const errors = new ErrorReporter((message) => {
-    const ui = promptContext?.ui ?? context?.ui;
-    ui?.notify(`system prompt: ${message}`, "warning");
-  });
+  const state: {
+    context?: ExtensionCommandContext;
+    contextToken?: SessionIdentity;
+    applied: EditorState["applied"];
+    editor?: Promise<Editor>;
+    promptContext?: ExtensionContext;
+  } = { applied: null };
+  const errors = new ErrorReporter((message) => (state.promptContext?.ui ?? state.context?.ui)?.notify(`system prompt: ${message}`, "warning"));
   const local = session ? undefined : { active: true, generation: 0 };
   const guard: SessionGuard = session ?? {
     identity: () => ({ key: "system-prompt:local", generation: local!.generation }),
-    isCurrent: (identity) => local !== undefined && local.active && identity !== undefined
-      && identity.key === "system-prompt:local" && identity.generation === local.generation,
+    isCurrent: (identity) => local !== undefined && local.active && identity !== undefined && identity.key === "system-prompt:local" && identity.generation === local.generation,
   };
-  if (!session) {
-    const off = pi.on("session_start", () => {
-      if (local) { local.active = true; local.generation++; }
-    });
-    void off;
-  }
+  if (!session) void pi.on("session_start", () => {
+    if (local) Object.assign(local, { active: true, generation: local.generation + 1 });
+  });
   const liveContext = (token: SessionIdentity): ExtensionCommandContext | undefined =>
-    guard.isCurrent(token) && contextToken !== undefined && guard.isCurrent(contextToken) ? context : undefined;
+    guard.isCurrent(token) && state.contextToken !== undefined && guard.isCurrent(state.contextToken) ? state.context : undefined;
 
   async function liveSnapshot(config?: PromptConfig, token: SessionIdentity = guard.identity()) {
     const live = liveContext(token);
-    if (!guard.isCurrent(token) || !live) throw new Error("system prompt session is closed");
-    const model = live.model;
+    if (!live) throw new Error("system prompt session is closed");
     const hostBase = structuredClone(live.getSystemPromptOptions());
     const disabled = disabledToolsOf(config ?? (await loadActiveConfig()).config);
     if (!guard.isCurrent(token)) throw new Error("system prompt session is closed");
-    const options = pipeline.preview(hostBase, { profile: { disabledTools: disabled } });
-    return capturePrompt(options, { model });
+    return capturePrompt(pipeline.preview(hostBase, { profile: { disabledTools: disabled } }), { model: live.model });
   }
 
   async function open(ctx: ExtensionCommandContext): Promise<void> {
     const token = guard.identity();
     if (!guard.isCurrent(token)) return;
-    context = ctx;
-    contextToken = token;
+    Object.assign(state, { context: ctx, contextToken: token });
     try {
       await liveSnapshot(undefined, token);
       if (!guard.isCurrent(token)) return;
-      const panel = await (editor ??= startEditor({
+      const panel = await (state.editor ??= startEditor({
         state: async () => {
           const stateToken = guard.identity();
           const document = await loadConfig();
-          const snapshot = await liveSnapshot(document.config, stateToken);
-          return { ...document, snapshot, applied };
+          return { ...document, snapshot: await liveSnapshot(document.config, stateToken), applied: state.applied };
         },
         save: saveConfig, history: loadRevision,
-      }).catch((error) => { editor = undefined; throw error; }));
+      }).catch((error) => {
+        state.editor = undefined;
+        throw error;
+      }));
       if (!guard.isCurrent(token)) return;
       const opened = ctx.mode === "tui" && openBrowser(panel.url);
       if (ctx.hasUI) ctx.ui.notify(`${opened ? "system prompt opened" : "open"} · ${panel.url}`, "info");
@@ -79,10 +73,13 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
 
   pipeline.setProfile(createPromptProfileAdapter({
     guard,
-    baseOptions: () => context && contextToken && guard.isCurrent(contextToken) ? context.getSystemPromptOptions() : undefined,
-    onApplied: (value) => { applied = value; errors.reset(); },
+    baseOptions: () => state.context && state.contextToken && guard.isCurrent(state.contextToken) ? state.context.getSystemPromptOptions() : undefined,
+    onApplied: (value) => {
+      state.applied = value;
+      errors.reset();
+    },
     reportError: (error, ctx) => {
-      promptContext = ctx;
+      state.promptContext = ctx;
       errors.report(error);
     },
   }));
@@ -91,19 +88,18 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
   contributeSettings(pi, [{ id: "system-prompt", label: "system prompt", open, run: (_args, ctx) => open(ctx) }]);
 
   pi.on("agent_start", (_event, ctx) => {
-    if (applied && contextToken && guard.isCurrent(contextToken)) applied = { ...applied, prompt: ctx.getSystemPrompt() };
+    if (state.applied && state.contextToken && guard.isCurrent(state.contextToken)) {
+      state.applied = { ...state.applied, prompt: ctx.getSystemPrompt() };
+    }
   });
 
   pi.on("session_shutdown", async () => {
-    if (local) { local.active = false; local.generation++; }
-    context = undefined;
-    contextToken = undefined;
-    promptContext = undefined;
-    applied = null;
+    if (local) Object.assign(local, { active: false, generation: local.generation + 1 });
+    Object.assign(state, { context: undefined, contextToken: undefined, promptContext: undefined, applied: null });
     errors.reset();
     pipeline.reset();
-    const pending = editor;
-    editor = undefined;
+    const pending = state.editor;
+    state.editor = undefined;
     await pending?.then((panel) => panel.close(), () => {});
   });
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createRepeatFolder } from "./repeats.ts";
+import { createRepeatFolder } from "./output.ts";
 
 function fold(text: string, chunkSize = 0): string {
   const folder = createRepeatFolder();

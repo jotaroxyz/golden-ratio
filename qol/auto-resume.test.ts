@@ -2,17 +2,21 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { AUTO_RESUME } from "../session.ts";
-import { registerAutoResume } from "./auto-resume.ts";
+import { registerAutoResume, registerContinueCommand } from "./auto-resume.ts";
 
 type Handler = (event: unknown, ctx?: unknown) => unknown;
 
 function fixture(enabled = true) {
   const handlers = new Map<string, Handler[]>();
   const sent: { message: unknown; options: unknown }[] = [];
-  const state = { enabled };
+  const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+  const notifications: { message: string; type: string | undefined }[] = [];
+  const state = { enabled, idle: true };
   const ctx = {
     mode: "json", cwd: "/",
     sessionManager: { getSessionId: () => "auto-resume-test", getEntries: () => [] },
+    isIdle: () => state.idle,
+    ui: { notify: (message: string, type?: string) => { notifications.push({ message, type }); } },
   };
   const pi = {
     on(event: string, handler: Handler) {
@@ -24,8 +28,12 @@ function fixture(enabled = true) {
     sendMessage(message: unknown, options: unknown) {
       sent.push({ message, options });
     },
+    registerCommand(name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) {
+      commands.set(name, command);
+    },
   } as unknown as ExtensionAPI;
   registerAutoResume(pi, () => state.enabled);
+  registerContinueCommand(pi);
   const emit = (event: string, payload: unknown) => {
     let result: unknown;
     for (const handler of handlers.get(event) ?? []) result = handler(payload, ctx) ?? result;
@@ -35,7 +43,7 @@ function fixture(enabled = true) {
     emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "error" } });
     emit("agent_settled", { type: "agent_settled", aborted: false });
   };
-  return { sent, state, emit, fail };
+  return { sent, state, emit, fail, ctx, commands, notifications };
 }
 
 test("every consecutive failure resumes without a retry cap", async () => {
@@ -90,6 +98,32 @@ test("failed responses and synthetic resume messages stay out of model context",
   ];
   const result = f.emit("context", { type: "context", messages }) as { messages: unknown[] };
   assert.deepEqual(result.messages, kept);
+});
+
+test("/continue resumes an idle session without enabling auto-resume or polluting the context", async () => {
+  const f = fixture(false);
+  const command = f.commands.get("continue");
+  assert.ok(command);
+  await command.handler("", f.ctx as never);
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(f.sent.at(-1), {
+    message: { customType: AUTO_RESUME, content: "", display: false },
+    options: { triggerTurn: true },
+  });
+  const kept = [
+    { role: "user", content: [{ type: "text", text: "work" }] },
+    { role: "assistant", content: [{ type: "text", text: "reply" }], stopReason: "stop" },
+  ];
+  const result = f.emit("context", {
+    type: "context",
+    messages: [...kept, { role: "custom", customType: AUTO_RESUME, content: "", display: false }],
+  }) as { messages: unknown[] };
+  assert.deepEqual(result.messages, kept);
+
+  f.state.idle = false;
+  await command.handler("", f.ctx as never);
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(f.notifications, [{ message: "agent is still running", type: "warning" }]);
 });
 
 test("real session resumes automatically after failed responses", { timeout: 30000 }, async () => {

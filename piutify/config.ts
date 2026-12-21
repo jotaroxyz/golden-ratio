@@ -1,5 +1,5 @@
-import { defineConfigSection, readSection, readSectionSnapshotSync, updateSection, type ConfigSection } from "../config.ts";
-import { isRecord } from "../util.ts";
+import {defineConfigSection, readSection, readSectionSnapshotSync, updateSection, type ConfigSection} from "../config.ts";
+import {isRecord} from "../util.ts";
 
 export interface PiutifyConfig {
   sidebar: boolean;
@@ -30,26 +30,18 @@ export const piutifyConfigSchema: ConfigSection<PiutifyConfig> = {
       toolPreviews: bool(stored.toolPreviews, defaults.toolPreviews),
     };
   },
-  serialize: (value) => ({
-    sidebar: value.sidebar,
-    centerConversation: value.centerConversation,
-    conversationWidth: value.conversationWidth,
-    minimalPrompt: value.minimalPrompt,
-    toolPreviews: value.toolPreviews,
-  }),
+  serialize: (value) => ({ ...value }),
 };
 defineConfigSection("piutify", piutifyConfigSchema);
 
 export class PiutifyConfigStore {
-  private value: PiutifyConfig = piutifyConfigSchema.parse(undefined);
+  private value = piutifyConfigSchema.parse(undefined);
   private errorMessage = "";
 
   constructor(private readonly notifyError?: (error: unknown) => void) {}
 
   /** Last loaded value for render and input hot paths; refreshed by get(), load(), updates, and the session cadence. */
-  cached(): PiutifyConfig {
-    return this.value;
-  }
+  cached = (): PiutifyConfig => this.value;
 
   /** Live read through the shared config snapshot: external edits are visible without a restart. */
   get(): PiutifyConfig {
@@ -66,23 +58,6 @@ export class PiutifyConfigStore {
     return this.value;
   }
 
-  async load(): Promise<void> {
-    this.value = await readSection("piutify");
-  }
-
-  async setSidebar(enabled: boolean): Promise<void> {
-    this.value = await updateSection("piutify", { sidebar: enabled });
-  }
-
-  async setConversation(patch: Partial<Pick<PiutifyConfig, "centerConversation" | "conversationWidth">>): Promise<void> {
-    this.value = await updateSection("piutify", patch);
-  }
-
-  async setMinimalPrompt(enabled: boolean): Promise<void> {
-    this.value = await updateSection("piutify", { minimalPrompt: enabled });
-  }
-
-  async setToolPreviews(enabled: boolean): Promise<void> {
-    this.value = await updateSection("piutify", { toolPreviews: enabled });
-  }
+  async load(): Promise<void> { this.value = await readSection("piutify"); }
+  async set(patch: Partial<PiutifyConfig>): Promise<void> { this.value = await updateSection("piutify", patch); }
 }

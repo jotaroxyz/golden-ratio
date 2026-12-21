@@ -1,130 +1,92 @@
 // @ts-check
-
-/** @typedef {import('./model.ts').DiffLine} DiffLine */
-/** @typedef {import('./model.ts').PromptProfile} PromptProfile */
-/** @typedef {import('./model.ts').PromptConfig} PromptConfig */
-/** @typedef {import('./model.ts').PromptSnapshot} PromptSnapshot */
-/** @typedef {import('./model.ts').PromptDocument} PromptDocument */
-/** @typedef {import('./model.ts').EditorState} EditorState */
-/** @typedef {"Load" | "Refresh" | "Save" | "Reload" | "Recovery" | "Import" | "Copy" | "Variable"} Task */
-/** @typedef {"Load" | "Refresh" | "Save" | "Reload" | "Recovery"} DocumentTask */
+/** @import { DiffLine, PromptBlock, PromptProfile, PromptConfig, PromptSnapshot, PromptDocument, EditorState, RevisionSummary } from './model.ts' */
+/** @import { Task, DocumentTask } from './client.js' */
 
 export class PromptValidationError extends Error {}
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-/** @param {unknown} value @returns {value is unknown[]} */
-const list = (value) => Array.isArray(value);
-/** @param {string} message @returns {never} */
-const invalid = (message) => { throw new PromptValidationError(message); };
-/** @param {unknown} value @param {string} field */
-const text = (value, field) => typeof value === "string" ? value : invalid(`${field} must be a string`);
-/** @param {unknown} value @param {string} field */
-const named = (value, field) => typeof value === "string" && value.trim() ? value : invalid(`${field} must be a nonempty string`);
-/** @param {unknown} value @param {string} field */
-const boolean = (value, field) => typeof value === "boolean" ? value : invalid(`${field} must be a boolean`);
-/** @param {readonly unknown[]} items @returns {boolean} */
-const unique = (items) => new Set(items).size === items.length;
+const invalid = (/** @type {string} */ message) => { throw new PromptValidationError(message); };
+const textOf = (/** @type {unknown} */ value, /** @type {string} */ field) => typeof value === "string" ? value : invalid(`${field} must be a string`);
+const namedOf = (/** @type {unknown} */ value, /** @type {string} */ field) => typeof value === "string" && value.trim() ? value : invalid(`${field} must be a nonempty string`);
+const boolOf = (/** @type {unknown} */ value, /** @type {string} */ field) => typeof value === "boolean" ? value : invalid(`${field} must be a boolean`);
+const listOf = (/** @type {unknown} */ value, /** @type {string} */ message, /** @type {boolean} */ nonempty = false) => Array.isArray(value) && (!nonempty || value.length) ? value : invalid(message);
+/** @template T @param {T[]} items @param {string} message @param {(item: T) => unknown} [key] @returns {T[]} */
+const uniqueOf = (items, message, key = (item) => item) => new Set(items.map(key)).size === items.length ? items : invalid(message);
+const check = (/** @type {unknown} */ condition, /** @type {string} */ message) => (condition ? undefined : invalid(message));
 
-/** @returns {PromptProfile} */
-export function newProfile() {
-  return { id: "custom", name: "Custom", mode: "blocks", raw: "", blocks: [], includeNew: true, interpolate: false, variables: {}, disabledTools: [] };
+const blockOf = (/** @type {unknown} */ entry) => {
+  const block = object(entry) ? entry : invalid("invalid prompt block");
+  const source = block.source === null ? null : namedOf(block.source, "block source");
+  return { id: namedOf(block.id, "block id"), name: namedOf(block.name, "block name"), source, enabled: boolOf(block.enabled, "block enabled"),
+    text: block.text === null && source !== null ? null : textOf(block.text, "block text") };
+};
+const variableOf = (/** @type {[string, unknown]} */ [key, value]) => /^[\w.:-]+$/.test(key)
+  ? /** @type {[string, string]} */ ([key, textOf(value, `variable ${key}`)]) : invalid(`invalid variable name: ${key}`);
+
+export const newProfile = () => /** @type {PromptProfile} */ ({ id: "custom", name: "Custom", mode: "blocks", raw: "", blocks: [],
+  includeNew: true, interpolate: false, variables: {}, disabledTools: [] });
+
+export function parseProfile(/** @type {unknown} */ value) {
+  const data = object(value) ? value : invalid("invalid profile");
+  const id = namedOf(data.id, "profile id");
+  const name = namedOf(data.name, "profile name");
+  const mode = data.mode === "blocks" || data.mode === "raw" ? data.mode : invalid("profile mode must be blocks or raw");
+  const blocks = uniqueOf(listOf(data.blocks, "profile blocks must be an array").map(blockOf), "block ids must be unique within a profile", (block) => block.id);
+  const variables = object(data.variables) ? Object.fromEntries(Object.entries(data.variables).map(variableOf)) : invalid("profile variables must be an object");
+  const disabledTools = uniqueOf((data.disabledTools === undefined ? [] : listOf(data.disabledTools, "profile disabledTools must be an array")).map((entry) => namedOf(entry, "disabled tool")),
+    "disabled tool names must be unique");
+  return /** @type {PromptProfile} */ ({ id, name, mode, raw: textOf(data.raw, "raw prompt"), blocks, includeNew: boolOf(data.includeNew, "includeNew"),
+    interpolate: boolOf(data.interpolate, "interpolate"), variables, disabledTools });
 }
 
-/** @param {unknown} value @returns {PromptProfile} */
-export function parseProfile(value) {
-  if (!object(value)) return invalid("invalid profile");
-  const id = named(value.id, "profile id");
-  const name = named(value.name, "profile name");
-  if (value.mode !== "blocks" && value.mode !== "raw") return invalid("profile mode must be blocks or raw");
-  if (!list(value.blocks)) return invalid("profile blocks must be an array");
-  const blocks = value.blocks.map((entry) => {
-    if (!object(entry)) return invalid("invalid prompt block");
-    const source = entry.source === null ? null : named(entry.source, "block source");
-    const content = entry.text === null && source !== null ? null : text(entry.text, "block text");
-    return { id: named(entry.id, "block id"), name: named(entry.name, "block name"), source, enabled: boolean(entry.enabled, "block enabled"), text: content };
-  });
-  if (!unique(blocks.map((block) => block.id))) return invalid("block ids must be unique within a profile");
-  if (!object(value.variables)) return invalid("profile variables must be an object");
-  const variables = Object.fromEntries(Object.entries(value.variables).map(([key, entry]) => {
-    if (!/^[\w.:-]+$/.test(key)) return invalid(`invalid variable name: ${key}`);
-    return [key, text(entry, `variable ${key}`)];
-  }));
-  if (value.disabledTools !== undefined && !list(value.disabledTools)) return invalid("profile disabledTools must be an array");
-  const disabledTools = (value.disabledTools ?? []).map((entry) => named(entry, "disabled tool"));
-  if (!unique(disabledTools)) return invalid("disabled tool names must be unique");
-  return {
-    id, name, mode: value.mode, raw: text(value.raw, "raw prompt"), blocks,
-    includeNew: boolean(value.includeNew, "includeNew"), interpolate: boolean(value.interpolate, "interpolate"), variables, disabledTools,
-  };
+export function parseConfig(/** @type {unknown} */ value) {
+  const data = object(value) && value.version === 2 ? value : invalid("expected a version 2 prompt configuration");
+  const profiles = uniqueOf(listOf(data.profiles, "at least one profile is required", true).map(parseProfile), "profile ids must be unique", (profile) => profile.id);
+  const active = namedOf(data.active, "active profile");
+  check(profiles.some((profile) => profile.id === active), "active profile does not exist");
+  return /** @type {PromptConfig} */ ({ version: 2, enabled: boolOf(data.enabled, "enabled"), active, profiles });
 }
 
-/** @param {unknown} value @returns {PromptConfig} */
-export function parseConfig(value) {
-  if (!object(value) || value.version !== 2) return invalid("expected a version 2 prompt configuration");
-  if (!list(value.profiles) || value.profiles.length === 0) return invalid("at least one profile is required");
-  const profiles = value.profiles.map(parseProfile);
-  if (!unique(profiles.map((profile) => profile.id))) return invalid("profile ids must be unique");
-  const active = named(value.active, "active profile");
-  if (!profiles.some((profile) => profile.id === active)) return invalid("active profile does not exist");
-  return { version: 2, enabled: boolean(value.enabled, "enabled"), active, profiles };
+export function migrateConfig(/** @type {unknown} */ section) {
+  const data = object(section) ? section : invalid("invalid system-prompt configuration");
+  if (data.version !== undefined) return parseConfig(data);
+  const enabled = boolOf(data.enabled ?? false, "enabled");
+  const profile = /** @type {PromptProfile} */ (data.prompt !== undefined && data.prompt !== null ? { ...newProfile(), mode: "raw", raw: textOf(data.prompt, "prompt") }
+    : enabled ? invalid("an enabled legacy configuration requires prompt text") : newProfile());
+  return /** @type {PromptConfig} */ ({ version: 2, enabled, active: profile.id, profiles: [profile] });
 }
 
-/** @param {unknown} section @returns {PromptConfig} */
-export function migrateConfig(section) {
-  if (!object(section)) return invalid("invalid system-prompt configuration");
-  if (section.version !== undefined) return parseConfig(section);
-  const enabled = boolean(section.enabled ?? false, "enabled");
-  const profile = newProfile();
-  if (section.prompt !== undefined && section.prompt !== null) {
-    profile.mode = "raw";
-    profile.raw = text(section.prompt, "prompt");
-  } else if (enabled) return invalid("an enabled legacy configuration requires prompt text");
-  return { version: 2, enabled, active: profile.id, profiles: [profile] };
-}
+export const estimateTokens = (/** @type {string} */ text) => Math.ceil(text.length / 3.5);
 
-/** @param {string} text */
-export function estimateTokens(text) {
-  return Math.ceil(text.length / 3.5);
-}
-
-/** @param {import('./model.ts').PromptProfile} profile
- * @param {import('./model.ts').PromptSnapshot} snapshot */
-export function resolveBlocks(profile, snapshot) {
+export function resolveBlocks(/** @type {PromptProfile} */ profile, /** @type {PromptSnapshot} */ snapshot) {
   const sources = new Map(snapshot.sources.map((source) => [source.id, source]));
   const used = new Set(profile.blocks.map((block) => block.source));
-  const blocks = [...profile.blocks];
-  const ids = new Set(blocks.map((block) => block.id));
-  if (profile.includeNew) {
-    for (const source of snapshot.sources) {
-      if (used.has(source.id)) continue;
-      let id = `native:${source.id}`;
-      while (ids.has(id)) id += ":new";
-      ids.add(id);
-      blocks.push({ id, name: source.name, source: source.id, enabled: true, text: null });
-    }
-  }
-  return blocks.map((block) => {
+  const ids = new Set(profile.blocks.map((block) => block.id));
+  /** @param {string} id */
+  const fresh = (id) => {
+    while (ids.has(id)) id += ":new";
+    ids.add(id);
+    return id;
+  };
+  const added = profile.includeNew ? snapshot.sources.filter((source) => !used.has(source.id)).map((source) => ({
+    id: fresh(`native:${source.id}`), name: source.name, source: source.id, enabled: true, text: null })) : [];
+  return [...profile.blocks, ...added].map((block) => {
     const source = block.source === null ? undefined : sources.get(block.source);
     return { ...block, content: block.text ?? source?.text ?? "", live: block.text === null, available: block.source === null || !!source, kind: source?.kind ?? "custom", paths: source?.paths ?? [] };
   });
 }
 
-/** @param {import('./model.ts').PromptProfile} profile
- * @param {import('./model.ts').PromptSnapshot} snapshot */
-export function compose(profile, snapshot) {
-  /** @type {Record<string, string>} */
-  const values = { ...snapshot.variables, pi: snapshot.defaultPrompt };
-  for (const source of snapshot.sources) values[`section:${source.id}`] = source.text;
-  Object.assign(values, profile.variables);
-  /** @type {Set<string>} */
-  const unresolved = new Set();
+export function compose(/** @type {PromptProfile} */ profile, /** @type {PromptSnapshot} */ snapshot) {
+  const values = /** @type {Record<string, string>} */ (Object.fromEntries([...Object.entries(snapshot.variables), ["pi", snapshot.defaultPrompt],
+    ...snapshot.sources.map((source) => [`section:${source.id}`, source.text]), ...Object.entries(profile.variables)]));
+  const unresolved = /** @type {Set<string>} */ (new Set());
   // Intentionally stricter than the flex template helper: namespaced keys only, no fallback syntax,
   // and unknown placeholders are preserved so warning diagnostics can point at them.
-  /** @param {string} text */
-  const expand = (text, collect = true) => !profile.interpolate ? text : text.replace(/\{\{\s*([\w.:-]+)\s*\}\}/g, (match, /** @type {string} */ key) => {
+  const expand = (/** @type {string} */ input, /** @type {boolean} */ collect = true) =>
+    !profile.interpolate ? input : input.replace(/\{\{\s*([\w.:-]+)\s*\}\}/g, (match, /** @type {string} */ key) => {
     if (Object.hasOwn(values, key)) return /** @type {string} */ (values[key]);
-    if (collect) unresolved.add(key);
+    collect && unresolved.add(key);
     return match;
   });
   const blocks = resolveBlocks(profile, snapshot).map((block) => {
@@ -132,133 +94,96 @@ export function compose(profile, snapshot) {
     return { ...block, rendered, tokens: estimateTokens(rendered) };
   });
   const prompt = profile.mode === "raw" ? expand(profile.raw) : blocks.filter((block) => block.enabled && block.rendered !== "").map((block) => block.rendered).join("\n\n");
-  return {
-    prompt, blocks, unresolved: [...unresolved],
+  return { prompt, blocks, unresolved: [...unresolved],
     missing: profile.mode === "raw" ? [] : blocks.filter((block) => block.enabled && block.live && !block.available).map((block) => block.name),
-    stats: { tokens: estimateTokens(prompt), characters: prompt.length, lines: prompt ? prompt.split("\n").length : 0, enabled: blocks.filter((block) => block.enabled).length, total: blocks.length },
-  };
+    stats: { tokens: estimateTokens(prompt), characters: prompt.length, lines: prompt ? prompt.split("\n").length : 0, enabled: blocks.filter((block) => block.enabled).length,
+      total: blocks.length } };
 }
 
-const HTML_ENTITIES = new Map([["&", "&amp;"], ["<", "&lt;"], [">", "&gt;"], ['"', "&quot;"], ["'", "&#39;"]]);
+const HTML_ENTITIES = /** @type {Record<string, string>} */ ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" });
+export const escapeHtml = (/** @type {string} */ value) => value.replace(/[&<>"']/g, (character) => HTML_ENTITIES[character] ?? character);
+export const highlight = (/** @type {string} */ text) => text.split("\n").map((line) => /^#{1,6}\s/.test(line) ? `<span class="syntax-heading">${escapeHtml(line)}</span>`
+  : escapeHtml(line).replace(/(&lt;\/?[\w-]+(?:\s[^&]*?)?&gt;)|(\{\{[^{}\n]+\}\})|(`[^`\n]+`)/g, (match, /** @type {string | undefined} */ tag, /** @type {string | undefined} */ variable) =>
+    `<span class="${tag ? "syntax-tag" : variable ? "syntax-variable" : "syntax-code"}">${match}</span>`)).join("\n");
+const diffOf = (/** @type {DiffLine["type"]} */ type, /** @type {string[]} */ items) => items.map((text) => ({ type, text }));
 
-/** @param {string} value */
-export function escapeHtml(value) {
-  return value.replace(/[&<>"']/g, (character) => HTML_ENTITIES.get(character) ?? character);
-}
-
-/** @param {string} text */
-export function highlight(text) {
-  return text.split("\n").map((line) => {
-    const escaped = escapeHtml(line);
-    if (/^#{1,6}\s/.test(line)) return `<span class="syntax-heading">${escaped}</span>`;
-    return escaped.replace(/(&lt;\/?[\w-]+(?:\s[^&]*?)?&gt;)|(\{\{[^{}\n]+\}\})|(`[^`\n]+`)/g, (match, /** @type {string | undefined} */ tag, /** @type {string | undefined} */ variable) => `<span class="${tag ? "syntax-tag" : variable ? "syntax-variable" : "syntax-code"}">${match}</span>`);
-  }).join("\n");
-}
-
-/** @param {string} before
- * @param {string} after
- * @returns {DiffLine[]} */
-export function diffLines(before, after) {
+export function diffLines(/** @type {string} */ before, /** @type {string} */ after) {
   const a = before === "" ? [] : before.split("\n");
   const b = after === "" ? [] : after.split("\n");
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  let endA = a.length, endB = b.length;
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
-  /** @type {DiffLine[]} */
-  const result = a.slice(0, start).map((text) => ({ type: "same", text }));
-  const n = endA - start, m = endB - start;
+  let suffix = 0;
+  while (suffix < a.length - start && suffix < b.length - start && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  const endA = a.length - suffix;
+  const endB = b.length - suffix;
+  const result = diffOf("same", a.slice(0, start));
+  const n = endA - start;
+  const m = endB - start;
   // bound work for unrelated large prompts; common prefixes and suffixes still survive.
   if (n * m <= 1_000_000) {
     const width = m + 1;
     const table = new Uint32Array((n + 1) * width);
     // indexes stay within the allocated matrix and trimmed line ranges.
-    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
-      const here = i * width + j, below = here + width;
-      table[here] = a[start + i] === b[start + j]
-        ? /** @type {number} */ (table[below + 1]) + 1
-        : Math.max(/** @type {number} */ (table[below]), /** @type {number} */ (table[here + 1]));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) table[i * width + j] = a[start + i] === b[start + j]
+        ? (table[(i + 1) * width + j + 1] ?? 0) + 1 : Math.max(table[(i + 1) * width + j] ?? 0, table[i * width + j + 1] ?? 0);
     }
-    let i = 0, j = 0;
-    while (i < n || j < m) {
-      if (i < n && j < m && a[start + i] === b[start + j]) { result.push({ type: "same", text: /** @type {string} */ (a[start + i++]) }); j++; }
-      else if (i < n && (j === m || /** @type {number} */ (table[(i + 1) * width + j]) >= /** @type {number} */ (table[i * width + j + 1]))) result.push({ type: "remove", text: /** @type {string} */ (a[start + i++]) });
+    let [i, j] = [0, 0];
+    while (i < n && j < m) {
+      if (a[start + i] === b[start + j]) {
+        result.push({ type: "same", text: /** @type {string} */ (a[start + i++]) });
+        j++;
+      } else if ((table[(i + 1) * width + j] ?? 0) >= (table[i * width + j + 1] ?? 0)) result.push({ type: "remove", text: /** @type {string} */ (a[start + i++]) });
       else result.push({ type: "add", text: /** @type {string} */ (b[start + j++]) });
     }
+    result.push(...diffOf("remove", a.slice(start + i, endA)), ...diffOf("add", b.slice(start + j, endB)));
   } else {
-    for (let i = start; i < endA; i++) result.push({ type: "remove", text: /** @type {string} */ (a[i]) });
-    for (let i = start; i < endB; i++) result.push({ type: "add", text: /** @type {string} */ (b[i]) });
+    result.push(...diffOf("remove", a.slice(start, endA)), ...diffOf("add", b.slice(start, endB)));
   }
-  for (let i = endA; i < a.length; i++) result.push({ type: "same", text: /** @type {string} */ (a[i]) });
+  result.push(...diffOf("same", a.slice(endA)));
   return result;
 }
-
-/** @param {unknown} value */
-const serializedValue = (value) => JSON.stringify(value);
-/** @template T @param {T} value @returns {T} */
-const copyValue = (value) => structuredClone(value);
+const serializedValue = (/** @type {unknown} */ value) => JSON.stringify(value);
+const copyValue = (/** @type {any} */ value) => structuredClone(value);
 
 export class RequestError extends Error {
-  /** @param {number} status @param {string} message */
-  constructor(status, message) {
+  status = 0;
+  constructor(/** @type {number} */ status, /** @type {string} */ message) {
     super(message);
-    this.name = "RequestError";
-    this.status = status;
+    Object.assign(this, { name: "RequestError", status });
   }
 }
 
 export class PromptDocumentModel {
-  /** @param {() => number} [clock] */
-  constructor(clock = () => Date.now()) {
-    this.clock = clock;
-    /** @type {PromptConfig | null} */
-    this._draft = null;
-    /** @type {PromptConfig | null} */
-    this._saved = null;
-    /** @type {PromptSnapshot | null} */
-    this._snapshot = null;
-    /** @type {EditorState["applied"]} */
-    this.applied = null;
-    this.revision = "";
-    /** @type {import('./model.ts').RevisionSummary[]} */
-    this.history = [];
-    this.loaded = false;
-    this.conflict = false;
-    /** @type {EditorState | null} */
-    this.remote = null;
-    /** @type {PromptConfig[]} */
-    this.undoStack = [];
-    /** @type {PromptConfig[]} */
-    this.redoStack = [];
-    this.editGroup = "";
-    this.editTime = 0;
-    this.draftGeneration = 0;
-    this.pendingVariable = { name: "", value: "" };
-    /** @type {string[]} */
-    this.knownTools = [];
-  }
+  _draft = /** @type {PromptConfig | null} */ (null);
+  _saved = /** @type {PromptConfig | null} */ (null);
+  _snapshot = /** @type {PromptSnapshot | null} */ (null);
+  applied = /** @type {EditorState["applied"]} */ (null);
+  remote = /** @type {EditorState | null} */ (null);
+  revision = "";
+  loaded = false;
+  conflict = false;
+  history = /** @type {RevisionSummary[]} */ ([]);
+  undoStack = /** @type {PromptConfig[]} */ ([]);
+  redoStack = /** @type {PromptConfig[]} */ ([]);
+  knownTools = /** @type {string[]} */ ([]);
+  editGroup = "";
+  editTime = 0;
+  draftGeneration = 0;
+  pendingVariable = { name: "", value: "" };
 
-  get draft() {
-    if (!this._draft) throw new Error("document is not loaded");
-    return this._draft;
-  }
+  constructor(clock = () => Date.now()) { this.clock = clock; }
 
-  get saved() {
-    if (!this._saved) throw new Error("document is not loaded");
-    return this._saved;
-  }
+  get draft() { return this._draft ?? this.missing(); }
 
-  get snapshot() {
-    if (!this._snapshot) throw new Error("document is not loaded");
-    return this._snapshot;
-  }
+  get saved() { return this._saved ?? this.missing(); }
 
-  hasPendingVariable() {
-    return this.pendingVariable.name !== "" || this.pendingVariable.value !== "";
-  }
+  get snapshot() { return this._snapshot ?? this.missing(); }
 
-  /** @param {string} name @param {string} value */
-  setPendingVariable(name, value) {
+  /** @returns {never} */ missing() { throw new Error("document is not loaded"); }
+  hasPendingVariable() { return this.pendingVariable.name !== "" || this.pendingVariable.value !== ""; }
+
+  setPendingVariable(/** @type {string} */ name, /** @type {string} */ value) {
     if (this.pendingVariable.name === name && this.pendingVariable.value === value) return;
     this.pendingVariable = { name, value };
     this.noteDraftChange();
@@ -271,116 +196,71 @@ export class PromptDocumentModel {
     return true;
   }
 
-  noteDraftChange() {
-    this.draftGeneration++;
-  }
+  noteDraftChange() { this.draftGeneration++; }
 
-  isDirty() {
-    if (!this.loaded || !this._draft || !this._saved) return false;
-    return serializedValue(this._draft) !== serializedValue(this._saved) || this.hasPendingVariable();
-  }
+  differs() { return this._draft !== null && this._saved !== null && serializedValue(this._draft) !== serializedValue(this._saved); }
 
-  documentChanged() {
-    return this.loaded && this._draft !== null && this._saved !== null && serializedValue(this._draft) !== serializedValue(this._saved);
-  }
+  isDirty() { return this.loaded && (this.differs() || (this._draft !== null && this._saved !== null && this.hasPendingVariable())); }
 
-  /** @param {EditorState} state */
-  reset(state) {
-    this._draft = copyValue(state.config);
-    this._saved = copyValue(state.config);
-    this.revision = state.revision;
-    this.history = state.history;
-    this._snapshot = state.snapshot;
-    this.applied = state.applied;
-    this.undoStack = [];
-    this.redoStack = [];
-    this.editGroup = "";
-    this.editTime = 0;
-    this.knownTools = [...new Set([...state.snapshot.tools, ...state.config.profiles.flatMap((profile) => profile.disabledTools ?? [])])];
+  documentChanged() { return this.loaded && this.differs(); }
+
+  reset(/** @type {EditorState} */ state) {
+    Object.assign(this, { _draft: copyValue(state.config), _saved: copyValue(state.config), _snapshot: state.snapshot, revision: state.revision,
+      history: state.history, applied: state.applied, undoStack: [], redoStack: [], editGroup: "", editTime: 0, conflict: false, remote: null, loaded: true,
+      knownTools: [...new Set([...state.snapshot.tools, ...state.config.profiles.flatMap((profile) => profile.disabledTools ?? [])])] });
     this.noteDraftChange();
-    this.conflict = false;
-    this.remote = null;
-    this.loaded = true;
   }
 
-  /** @param {EditorState} state */
-  applyRefresh(state) {
-    this._snapshot = state.snapshot;
-    this.applied = state.applied;
-    this.history = state.history;
-    if (state.revision !== this.revision) {
-      if (this.isDirty() || this.conflict) {
-        this.conflict = true;
-        this.remote = state;
-      } else {
-        this.reset(state);
-      }
-    }
+  applyRefresh(/** @type {EditorState} */ state) {
+    Object.assign(this, { _snapshot: state.snapshot, applied: state.applied, history: state.history });
+    state.revision === this.revision || (this.isDirty() || this.conflict ? Object.assign(this, { conflict: true, remote: state }) : this.reset(state));
   }
 
-  /** @param {PromptDocument} result @param {boolean} unchanged */
-  applySave(result, unchanged) {
-    this._saved = copyValue(result.config);
-    if (unchanged) this._draft = copyValue(result.config);
-    this.revision = result.revision;
-    this.history = result.history;
+  applySave(/** @type {PromptDocument} */ result, /** @type {boolean} */ unchanged) {
+    Object.assign(this, { _saved: copyValue(result.config), revision: result.revision, history: result.history, ...(unchanged ? { _draft: copyValue(result.config) } : {}) });
   }
 
   keepDraft() {
     if (!this.remote) return false;
-    this._saved = copyValue(this.remote.config);
-    this.revision = this.remote.revision;
-    this.history = this.remote.history;
-    this.remote = null;
-    this.conflict = false;
-    this.editGroup = "";
+    Object.assign(this, { _saved: copyValue(this.remote.config), revision: this.remote.revision, history: this.remote.history, remote: null, conflict: false, editGroup: "" });
     return true;
   }
 
-  /** @param {PromptConfig} previous @param {string} group */
-  recordHistory(previous, group) {
+  recordHistory(/** @type {PromptConfig} */ previous, /** @type {string} */ group) {
     const now = this.clock();
-    if (!group || group !== this.editGroup || now - this.editTime > 800) {
-      this.undoStack.push(previous);
-      if (this.undoStack.length > 80) this.undoStack.shift();
-    }
-    this.editGroup = group;
-    this.editTime = now;
-    this.redoStack = [];
+    if (!group || group !== this.editGroup || now - this.editTime > 800) this.undoStack = [...this.undoStack, previous].slice(-80);
+    Object.assign(this, { editGroup: group, editTime: now, redoStack: [] });
     this.noteDraftChange();
   }
 
-  /** @param {(config: PromptConfig) => void} update @param {string} [group] */
-  mutate(update, group = "") {
+  recordMutation(/** @type {PromptConfig} */ previous, /** @type {string} */ group) {
+    if (serializedValue(previous) === serializedValue(this._draft)) return false;
+    this.recordHistory(previous, group);
+    return true;
+  }
+
+  mutate(/** @type {(config: PromptConfig) => void} */ update, /** @type {string} */ group = "") {
     if (!this.loaded || !this._draft) return false;
     const previous = copyValue(this._draft);
     update(this._draft);
-    if (serializedValue(previous) === serializedValue(this._draft)) return false;
-    this.recordHistory(previous, group);
-    return true;
+    return this.recordMutation(previous, group);
   }
 
-  /** @param {PromptConfig} next @param {string} [group] */
-  replaceDraft(next, group = "") {
+  replaceDraft(/** @type {PromptConfig} */ next, /** @type {string} */ group = "") {
     if (!this.loaded || !this._draft) return false;
     const previous = copyValue(this._draft);
     this._draft = copyValue(next);
-    if (serializedValue(previous) === serializedValue(this._draft)) return false;
-    this.recordHistory(previous, group);
-    return true;
+    return this.recordMutation(previous, group);
   }
 
-  /** @param {boolean} [redo] */
-  undo(redo = false) {
+  undo(/** @type {boolean} */ redo = false) {
     if (!this.loaded || !this._draft) return false;
     const from = redo ? this.redoStack : this.undoStack;
-    const to = redo ? this.undoStack : this.redoStack;
     const next = from.pop();
     if (!next) return false;
-    to.push(copyValue(this._draft));
-    this._draft = next;
+    (redo ? this.undoStack : this.redoStack).push(copyValue(this._draft));
+    Object.assign(this, { _draft: next, editGroup: "" });
     this.noteDraftChange();
-    this.editGroup = "";
     return true;
   }
 }
@@ -399,50 +279,35 @@ const CHANGED_MESSAGES = /** @type {Partial<Record<DocumentTask, string>>} */ ({
 });
 
 export class DocumentOperations {
-  /**
-   * @param {object} options
-   * @param {PromptDocumentModel} options.model
-   * @param {DocumentTransport} options.transport
-   * @param {(error: unknown) => string} [options.describeError]
-   * @param {() => void} [options.onChange]
-   */
+  /** @type {PromptDocumentModel} */ model = /** @type {any} */ (null);
+  /** @type {DocumentTransport} */ transport = /** @type {any} */ (null);
+  /** @type {(error: unknown) => string} */ describeError = /** @type {any} */ (null);
+  /** @type {() => void} */ onChange = /** @type {any} */ (null);
+  /** @type {DocumentFailure | null} */ failure = null;
+  notice = "";
+  /** @type {{ task: DocumentTask; generation: number; id: string } | null} */ operation = null;
+  /** @param {object} options
+   * @param {PromptDocumentModel} options.model @param {DocumentTransport} options.transport
+   * @param {(error: unknown) => string} [options.describeError] @param {() => void} [options.onChange] */
   constructor(options) {
-    this.model = options.model;
-    this.transport = options.transport;
-    this.describeError = options.describeError ?? ((error) => error instanceof Error ? error.message : String(error));
-    this.onChange = options.onChange ?? (() => {});
-    /** @type {DocumentFailure | null} */
-    this.failure = null;
-    this.notice = "";
-    /** @type {{ task: DocumentTask; generation: number; id: string } | null} */
-    this.operation = null;
+    Object.assign(this, { model: options.model, transport: options.transport,
+      describeError: options.describeError ?? ((error) => error instanceof Error ? error.message : String(error)), onChange: options.onChange ?? (() => {}) });
   }
 
-  /** @param {DocumentTask} task */
-  operationIs(task) {
-    return this.operation?.task === task;
-  }
+  operationIs(/** @type {DocumentTask} */ task) { return this.operation?.task === task; }
 
-  /** @param {Task} task @param {unknown} error @param {(() => unknown) | null} [retry] */
-  reportFailure(task, error, retry = null) {
+  reportFailure(/** @type {Task} */ task, /** @type {unknown} */ error, /** @type {(() => unknown) | null} */ retry = null) {
     this.failure = { task, message: `${task} failed · ${this.describeError(error)}`, retry };
     this.onChange();
   }
 
-  /**
-   * @template T
-   * @param {DocumentTask} task
-   * @param {() => Promise<T>} load
-   * @param {(value: T, unchanged: boolean) => void} commit
-   * @param {() => unknown} retry
-   * @param {string} [id]
-   */
+  /** @template T @param {DocumentTask} task @param {() => Promise<T>} load
+   * @param {(value: T, unchanged: boolean) => void} commit @param {() => unknown} retry @param {string} [id] */
   async run(task, load, commit, retry, id = "") {
     if (this.operationIs("Save") || ((task === "Load" || task === "Refresh") && this.operation)) return;
     const owner = { task, generation: this.model.draftGeneration, id };
     const changedMessage = CHANGED_MESSAGES[task] ?? "";
     this.operation = owner;
-    let hadConflict = false;
     this.onChange();
     try {
       const value = await load();
@@ -454,17 +319,13 @@ export class DocumentOperations {
       if (this.operation !== owner) return;
       const unchanged = owner.generation === this.model.draftGeneration;
       if (task === "Refresh" && !unchanged) return;
-      if (task === "Save" && error instanceof RequestError && error.status === 409) {
-        this.model.conflict = true;
-        this.model.remote = null;
-        hadConflict = true;
-      }
+      if (task === "Save" && error instanceof RequestError && error.status === 409) Object.assign(this.model, { conflict: true, remote: null });
       this.reportFailure(task, changedMessage && !unchanged ? new Error(changedMessage) : error, retry);
     } finally {
       if (this.operation === owner) {
-        this.operation = null;
+        Object.assign(this, { operation: null });
         this.onChange();
-        if (hadConflict) void this.refresh();
+        task === "Save" && this.model.conflict && void this.refresh();
       }
     }
   }
@@ -489,9 +350,8 @@ export class DocumentOperations {
     if (!this.model.loaded || this.operationIs("Save") || this.model.conflict) return;
     const submitted = copyValue(this.model.draft);
     const submittedRevision = this.model.revision;
+    Object.assign(this, { failure: null, notice: "" });
     this.model.editGroup = "";
-    this.failure = null;
-    this.notice = "";
     await this.run("Save", () => this.transport.save({ config: submitted, revision: submittedRevision }), (result, unchanged) => {
       this.model.applySave(result, unchanged);
       this.notice = submitted.enabled ? "Applied" : "Pi default restored";
@@ -503,28 +363,23 @@ export class DocumentOperations {
     await this.run("Reload", () => this.transport.state(), (state) => {
       this.model.clearPendingVariable();
       this.model.reset(state);
-      this.notice = "Reloaded saved configuration";
-      this.failure = null;
+      Object.assign(this, { notice: "Reloaded saved configuration", failure: null });
     }, () => this.reload());
   }
 
-  /** @param {string} id */
-  async recover(id) {
+  async recover(/** @type {string} */ id) {
     if (!this.model.loaded) return;
     await this.run("Recovery", () => this.transport.history(id), (recovered) => {
       this.model.clearPendingVariable();
       this.model.replaceDraft(copyValue(recovered));
-      this.notice = "Revision recovered to draft";
-      this.failure = null;
+      Object.assign(this, { notice: "Revision recovered to draft", failure: null });
     }, () => this.recover(id), id);
   }
 
   keepDraft() {
     if (!this.model.remote || this.operationIs("Save")) return false;
-    this.operation = null;
+    Object.assign(this, { operation: null, failure: null, notice: "Draft retained · apply to replace saved configuration" });
     this.model.keepDraft();
-    this.failure = null;
-    this.notice = "Draft retained · apply to replace saved configuration";
     this.onChange();
     return true;
   }

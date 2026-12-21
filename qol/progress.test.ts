@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createProgressCleaner } from "./progress.ts";
+import { createProgressCleaner } from "./output.ts";
 
 function clean(text: string, chunkSize = 0): string {
   const cleaner = createProgressCleaner();

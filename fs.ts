@@ -21,12 +21,18 @@ export function atomicWriteFileSync(path: string, content: string | Uint8Array):
     writeFileSync(temporary, content, { mode: 0o600 });
     renameSync(temporary, path);
   } finally {
-    try { rmSync(temporary, { force: true }); } catch {}
+    try {
+      rmSync(temporary, { force: true });
+    } catch {}
   }
 }
 
 export function isAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }

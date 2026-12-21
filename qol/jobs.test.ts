@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createBackgroundJobs, registerJobsCommand, type BackgroundJobs } from "./jobs.ts";
-import { readProcessStat } from "./proc.ts";
+import { createBackgroundJobs, readProcessStat, registerJobsCommand, type BackgroundJobs } from "./bash-process.ts";
 
 const linux = process.platform === "linux";
 

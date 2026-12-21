@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { contributeToolLabels, type ToolLabel, type ToolLabelProvider } from "../tool-labels.ts";
+import { contributeToolLabels, type ToolLabel } from "../tool-labels.ts";
 import { createRegistry } from "../registry.ts";
 import { summarizeShellEdit, type ShellEditSummary } from "./shell-edits.ts";
 import { singleLine } from "../tui/text.ts";
@@ -30,44 +30,37 @@ export function collectShellReceipts(pi: ExtensionAPI): ShellReceiptProvider {
       const receipt = provider(name, args);
       if (receipt) return receipt;
     }
-    return undefined;
   };
-}
-
-const isShell = (name: string) => name === "bash" || name === "powershell";
-
-function labelFor(receipt: ShellEditReceipt): ToolLabel {
-  const counts = [
-    receipt.added === undefined ? "" : `+${receipt.added}`,
-    receipt.removed === undefined ? "" : `-${receipt.removed}`,
-  ].filter(Boolean).join(" ");
-  const path = singleLine(receipt.path ?? "");
-  return { name: "edit", detail: [path, counts ? `≈ ${counts}` : "", `· via ${receipt.tool}`].filter(Boolean).join(" ") };
 }
 
 export function registerShellEditCounts(pi: ExtensionAPI, enabled: () => boolean): void {
-  const cache = new WeakMap<object, { command: string; receipt: ShellEditReceipt | undefined; label: ToolLabel | undefined }>();
-  const resolve = (name: string, args: unknown) => {
-    if (!enabled() || !isShell(name) || !args || typeof args !== "object") return undefined;
+  const cache = new WeakMap<object, readonly [command: string, receipt: ShellEditReceipt | undefined]>();
+  const resolve = (name: string, args: unknown): ShellEditReceipt | undefined => {
+    if (!enabled() || (name !== "bash" && name !== "powershell") || !args || typeof args !== "object") return undefined;
     const command: unknown = Reflect.get(args, "command");
     if (typeof command !== "string") return undefined;
     const previous = cache.get(args);
-    if (previous?.command === command) return previous;
+    if (previous?.[0] === command) return previous[1];
+
     let summary: ShellEditSummary | undefined;
-    try {
-      summary = summarizeShellEdit(command);
-    } catch {
-      summary = undefined;
-    }
+    try { summary = summarizeShellEdit(command); } catch {}
     const receipt: ShellEditReceipt | undefined = summary
-      ? { kind: "edit", tool: name, path: summary.path, added: summary.added, removed: summary.removed }
-      : undefined;
-    const entry = { command, receipt, label: receipt ? labelFor(receipt) : undefined };
-    cache.set(args, entry);
-    return entry;
+      ? { kind: "edit", tool: name, path: summary.path, added: summary.added, removed: summary.removed } : undefined;
+    cache.set(args, [command, receipt]);
+    return receipt;
   };
-  const receiptFor: ShellReceiptProvider = (name, args) => resolve(name, args)?.receipt;
-  contributeShellReceipts(pi, receiptFor);
-  const labels: ToolLabelProvider = (name, args) => resolve(name, args)?.label;
-  contributeToolLabels(pi, labels);
+
+  contributeShellReceipts(pi, resolve);
+  contributeToolLabels(pi, (name, args): ToolLabel | undefined => {
+    const receipt = resolve(name, args);
+    if (!receipt) return undefined;
+    const counts = [
+      receipt.added === undefined ? "" : `+${receipt.added}`,
+      receipt.removed === undefined ? "" : `-${receipt.removed}`,
+    ].filter(Boolean).join(" ");
+    return {
+      name: "edit",
+      detail: [singleLine(receipt.path ?? ""), counts ? `≈ ${counts}` : "", `· via ${receipt.tool}`].filter(Boolean).join(" "),
+    };
+  });
 }

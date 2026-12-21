@@ -18,12 +18,8 @@ export interface Registry<T> extends EventChannel<T[]> {
 export function createEventChannel<T>(channel: string): EventChannel<T> {
   return {
     channel,
-    on(pi, handler) {
-      pi.events.on(channel, (payload) => { handler(payload as T); });
-    },
-    emit(pi, payload) {
-      pi.events.emit(channel, payload);
-    },
+    on: (pi, handler) => pi.events.on(channel, (payload) => handler(payload as T)),
+    emit: (pi, payload) => pi.events.emit(channel, payload),
   };
 }
 
@@ -32,7 +28,7 @@ export function createRegistry<T>(channel: string): Registry<T> {
   return {
     ...events,
     contribute(pi, items) {
-      events.on(pi, (entries) => { entries.push(...(typeof items === "function" ? items() : items)); });
+      events.on(pi, (entries) => entries.push(...(typeof items === "function" ? items() : items)));
     },
     collect(pi) {
       const entries: T[] = [];

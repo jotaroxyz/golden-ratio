@@ -3,12 +3,12 @@ import { SETTINGS, type SettingsItem } from "../settings.ts";
 import type { Subsystem } from "../subsystems.ts";
 
 export default function settings(pi: ExtensionAPI): void {
-  const entries = () => {
+  function entries(): SettingsItem[] {
     const items: SettingsItem[] = [];
     pi.events.emit(SETTINGS, items);
     return items;
-  };
-  const openMenu = async (ctx: ExtensionCommandContext, group?: string): Promise<void> => {
+  }
+  async function openMenu(ctx: ExtensionCommandContext, group?: string): Promise<void> {
     while (ctx.hasUI) {
       const options = new Map<string, SettingsItem | string>();
       for (const item of entries()) {
@@ -25,25 +25,23 @@ export default function settings(pi: ExtensionAPI): void {
         if (!group) return;
       }
     }
-  };
-  const handler = async (args: string, ctx: ExtensionCommandContext) => {
+  }
+  async function handler(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const [id, ...rest] = args.trim().split(/\s+/);
     try {
       if (id) {
-        const item = entries().find((item) => item.id === id);
+        const item = entries().find((entry) => entry.id === id);
         const direct = rest.join(" ");
         if (!item) ctx.ui.notify(`unknown golden-ratio action: ${id}`, "warning");
         else if (item.run) await item.run(direct, ctx);
         else if (direct) ctx.ui.notify(`golden-ratio action ${id} does not accept arguments`, "warning");
         else await item.open(ctx);
-      } else if (ctx.hasUI) {
-        await openMenu(ctx);
-      }
+      } else if (ctx.hasUI) await openMenu(ctx);
     } catch (error) {
       ctx.ui.notify(String(error), "error");
     }
-  };
-  const getArgumentCompletions = (prefix: string) => {
+  }
+  function getArgumentCompletions(prefix: string) {
     const match = /^(\S+)\s+(.*)$/.exec(prefix);
     const items = entries();
     if (match) {
@@ -52,9 +50,8 @@ export default function settings(pi: ExtensionAPI): void {
     }
     const matches = items.filter((item) => item.id.startsWith(prefix)).map((item) => ({ value: item.id, label: item.id }));
     return matches.length ? matches : null;
-  };
-  pi.registerCommand("golden-ratio", { description: "golden-ratio settings", handler, getArgumentCompletions });
-  pi.registerCommand("gr", { description: "golden-ratio settings", handler, getArgumentCompletions });
+  }
+  for (const name of ["golden-ratio", "gr"]) pi.registerCommand(name, { description: "golden-ratio settings", handler, getArgumentCompletions });
 }
 
 export const subsystem: Subsystem = { id: "settings", init: (runtime) => settings(runtime.pi) };

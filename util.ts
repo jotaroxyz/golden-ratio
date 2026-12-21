@@ -16,8 +16,7 @@ export class ErrorReporter {
   report(error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);
     if (message === this.last) return;
-    this.last = message;
-    this.notify(message);
+    this.notify(this.last = message);
   }
 
   reset(): void {

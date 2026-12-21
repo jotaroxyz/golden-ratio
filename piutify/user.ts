@@ -1,40 +1,38 @@
 import type { SessionEntry, Theme, UserMessageComponent } from "@earendil-works/pi-coding-agent";
-import { Markdown, stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { patchUserMessageRebuild, resetUserMarkdownStyle, userMessageId } from "../host.ts";
+import {Markdown, stripTerminalSequences, truncateToWidth, visibleWidth, type Component} from "@earendil-works/pi-tui";
+import {patchUserMessageRebuild, resetUserMarkdownStyle, userMessageId} from "../host.ts";
+import {attempt, bestEffort, columns} from "./support.ts";
 
 class UserPrompt implements Component {
-  private source?: readonly string[];
-  private width?: number;
+  private cache?: { source: readonly string[]; width: number; lines: string[] };
   private lines: string[] = [];
 
-  constructor(private readonly markdown: Markdown, private readonly iteration: number, private readonly getTheme: () => Theme) {}
+  constructor(
+    private readonly markdown: Markdown, private readonly iteration: number, private readonly getTheme: () => Theme,
+  ) {}
 
   render(width: number): string[] {
-    width = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
+    width = columns(width);
     if (!width) return [];
     const label = `${this.iteration}> `;
     const prefixWidth = Math.min(label.length, Math.max(0, width - 1));
-    try {
+    return attempt(() => {
       const source = this.markdown.render(width - prefixWidth);
-      if (source !== this.source || width !== this.width) {
-        this.source = source;
-        this.width = width;
+      if (this.cache?.source !== source || this.cache.width !== width) {
         const blockWidth = source.reduce((max, line) => Math.max(max, prefixWidth + visibleWidth(stripTerminalSequences(line).trimEnd())), 0);
         const margin = " ".repeat(Math.max(0, Math.floor((width - blockWidth) / 2)));
-        this.lines = source.map((line, index) => {
-          const prefix = index === 0 ? this.getTheme().fg("success", label.slice(0, prefixWidth)) : " ".repeat(prefixWidth);
-          return truncateToWidth(margin + prefix + line, width, "");
-        });
+        const lines = source.map((line, index) => truncateToWidth(margin + (index === 0 ? this.getTheme().fg("success", label.slice(0, prefixWidth))
+          : " ".repeat(prefixWidth)) + line, width, ""));
+        this.lines = (this.cache = { source, width, lines }).lines;
       }
-      return this.lines;
-    } catch {
-      return this.lines;
-    }
+      return this.cache.lines;
+    }, this.lines);
   }
 
   invalidate(): void {
-    this.source = undefined;
-    try { this.markdown.invalidate(); } catch { /* keep the last valid prompt lines. */ }
+    // keep the last valid prompt lines.
+    this.cache = undefined;
+    bestEffort(() => this.markdown.invalidate());
   }
 }
 
@@ -43,7 +41,8 @@ export function installUserPrompts(getTheme: () => Theme, getBranch: () => reado
   const iterations = new WeakMap<UserMessageComponent, number>();
   return patchUserMessageRebuild((component, original) => {
     original();
-    try {
+    // leave the last component state rather than crashing the host.
+    bestEffort(() => {
       const markdown = component.children[0];
       if (!(markdown instanceof Markdown)) return;
       let iteration = iterations.get(component);
@@ -59,6 +58,6 @@ export function installUserPrompts(getTheme: () => Theme, getBranch: () => reado
       markdown.invalidate();
       component.clear();
       component.addChild(new UserPrompt(markdown, iteration, getTheme));
-    } catch { /* leave the last component state rather than crashing the host. */ }
+    });
   });
 }

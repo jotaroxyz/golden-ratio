@@ -1,92 +1,164 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { constants as fsConstants, readFileSync, readdirSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { constants as fsConstants, readdirSync, readFileSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { createLocalBashOperations, getPackageDir, getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
-import type { BackgroundJob } from "./jobs.ts";
-import { createShellOutput } from "./output.ts";
-import { readProcessCommand, readProcessStat, type ProcessStat, type SurvivingProcess } from "./proc.ts";
+import {
+  createLocalBashOperations,
+  getPackageDir,
+  getShellConfig,
+  type BashOperations,
+  type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+import { createShellOutput, withShellOutput } from "./output.ts";
 import { MAX_TIMEOUT_MS } from "./shell-args.ts";
 
-const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
-const EXIT_OUTPUT_GRACE_MS = 100;
-const SIGINT_GRACE_MS = 2000;
-const POLL_INTERVAL_MS = 50;
-const MAX_POLL_INTERVAL_MS = 250;
+const TIMING = { exitOutputGraceMs: 100, sigintGraceMs: 2000, pollIntervalMs: 50, maxPollIntervalMs: 250 } as const;
 
-const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
-
-function resolveTimeoutMs(timeout: number | undefined): number | undefined {
-  if (timeout === undefined) return undefined;
-  if (!Number.isFinite(timeout) || timeout <= 0) {
-    throw new Error("Invalid timeout: must be a finite number of seconds");
-  }
-  const timeoutMs = timeout * 1000;
-  if (timeoutMs > MAX_TIMEOUT_MS) {
-    throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);
-  }
-  return timeoutMs;
+export interface BackgroundJob {
+  readonly pgid: number;
+  readonly command: string;
+  readonly members: readonly {
+    readonly pid: number;
+    readonly startTime: string;
+    readonly command?: string;
+  }[];
+}
+export interface BackgroundJobs {
+  add(this: void, job: BackgroundJob): void;
+  list(): BackgroundJob[];
+  /** Kill every tracked job and return how many processes were killed. */
+  killAll(): number;
+  /** Kill the job owning `pid` and return how many processes were killed, or undefined when not found. */
+  kill(pid: number): number | undefined;
 }
 
-interface IgnoredSignals {
-  readonly sigint: boolean;
-  readonly sigquit: boolean;
-}
-
-function readIgnoredSignals(pid: number): IgnoredSignals | undefined {
-  let status: string;
+function readProc(path: string): string | undefined {
   try {
-    status = readFileSync(`/proc/${pid}/status`, "utf8");
-  } catch {
-    return undefined;
-  }
-  const match = /^SigIgn:\s*([0-9a-fA-F]+)/m.exec(status);
-  const mask = match?.[1];
-  if (mask === undefined) return undefined;
-  const bits = BigInt(`0x${mask}`);
-  return { sigint: (bits & 2n) !== 0n, sigquit: (bits & 4n) !== 0n };
+    return readFileSync(path, "utf8");
+  } catch {}
 }
 
-function forEachGroupMember(groupPid: number, visit: (pid: number, stat: ProcessStat) => void): void {
-  let entries: string[];
+export function readProcessStat(pid: number) {
+  const text = readProc(`/proc/${pid}/stat`);
+  const fields = text?.slice(text.lastIndexOf(")") + 2).split(" ");
+  return fields !== undefined && Number.isInteger(Number(fields[2])) && fields[0] !== undefined && fields[19] !== undefined
+    ? { state: fields[0], pgrp: Number(fields[2]), startTime: fields[19] } : undefined;
+}
+
+export function processGroupMembers(groupPid: number) {
   try {
-    entries = readdirSync("/proc");
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
-    const pid = Number(entry);
-    const stat = readProcessStat(pid);
-    if (!stat || stat.pgrp !== groupPid) continue;
-    visit(pid, stat);
-  }
-}
-
-interface ProcessMember {
-  readonly pid: number;
-  readonly state: string;
-  readonly startTime: string;
-  readonly ignoresSigint: boolean;
-  readonly ignoresSigquit: boolean;
-}
-
-function scanProcessGroup(groupPid: number): ProcessMember[] {
-  const members: ProcessMember[] = [];
-  forEachGroupMember(groupPid, (pid, stat) => {
-    const ignored = readIgnoredSignals(pid);
-    if (ignored === undefined) return;
-    members.push({
-      pid,
-      state: stat.state,
-      startTime: stat.startTime,
-      ignoresSigint: ignored.sigint,
-      ignoresSigquit: ignored.sigquit,
+    return readdirSync("/proc").flatMap((entry) => {
+      if (!/^\d+$/.test(entry)) return [];
+      const pid = Number(entry);
+      const stat = readProcessStat(pid);
+      return stat?.pgrp === groupPid ? [{ pid, stat }] : [];
     });
+  } catch {
+    return [];
+  }
+}
+
+export function isSameLiveProcess(pid: number, pgrp: number, startTime: string): boolean {
+  const stat = readProcessStat(pid);
+  return stat !== undefined && stat.pgrp === pgrp && stat.startTime === startTime && stat.state !== "Z";
+}
+
+export function killQuietly(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(pid, signal);
+    return true;
+  } catch {
+    // The process or process group already exited or cannot be signalled.
+    return false;
+  }
+}
+
+function killVerified(job: BackgroundJob, live: BackgroundJob["members"]): number {
+  // The group is already gone or cannot be signalled as a group.
+  killQuietly(-job.pgid, "SIGKILL");
+  for (const member of live) {
+    if (isSameLiveProcess(member.pid, job.pgid, member.startTime)) killQuietly(member.pid, "SIGKILL");
+  }
+  return live.length;
+}
+
+export function createBackgroundJobs(): BackgroundJobs {
+  const jobs = new Map<number, BackgroundJob>();
+  const prune = () => {
+    for (const [pgid, job] of jobs) {
+      const live = job.members.filter((member) => isSameLiveProcess(member.pid, job.pgid, member.startTime));
+      if (live.length === 0) jobs.delete(pgid);
+      else if (live.length !== job.members.length) jobs.set(pgid, { ...job, members: live });
+    }
+  };
+  return {
+    add(job) {
+      prune();
+      const unique = new Map(
+        [...(jobs.get(job.pgid)?.members ?? []), ...job.members].map((member) => [`${member.pid}:${member.startTime}`, member] as const),
+      );
+      jobs.set(job.pgid, { pgid: job.pgid, command: job.command, members: [...unique.values()] });
+    },
+    list() {
+      prune();
+      return [...jobs.values()].map((job) => ({ ...job, members: [...job.members] }));
+    },
+    killAll() {
+      prune();
+      const killed = [...jobs.values()].reduce((total, job) => total + killVerified(job, job.members), 0);
+      jobs.clear();
+      return killed;
+    },
+    kill(pid) {
+      prune();
+      for (const [pgid, job] of jobs) {
+        if (!job.members.some((member) => member.pid === pid)) continue;
+        const killed = killVerified(job, job.members);
+        jobs.delete(pgid);
+        return killed;
+      }
+    },
+  };
+}
+
+export function registerJobsCommand(pi: ExtensionAPI, jobs: BackgroundJobs): void {
+  pi.registerCommand("jobs", {
+    description: "list or kill background jobs",
+    async handler(args, ctx) {
+      const tokens = args.trim().split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) {
+        const lines = jobs.list().flatMap((job) => job.members.map((member) => {
+          const line = (member.command ?? job.command).replace(/\s+/g, " ").trim();
+          return `  ${member.pid} ${line.length > 160 ? `${line.slice(0, 159)}…` : line}`;
+        }));
+        ctx.ui.notify(
+          lines.length ? `${lines.length} background process${lines.length === 1 ? "" : "es"}:\n${lines.join("\n")}` : "no background jobs",
+          "info",
+        );
+      } else if (tokens[0] !== "kill" || tokens.length > 2) {
+        ctx.ui.notify("usage: /jobs [kill [pid]]", "warning");
+      } else if (tokens.length === 1) {
+        const killed = jobs.killAll();
+        ctx.ui.notify(killed === 0 ? "no background jobs" : `killed ${killed} background process${killed === 1 ? "" : "es"}`, "info");
+      } else {
+        const pid = Number(tokens[1]);
+        if (!Number.isSafeInteger(pid) || pid <= 0) ctx.ui.notify(`invalid pid: ${tokens[1]}`, "warning");
+        else {
+          const killed = jobs.kill(pid);
+          ctx.ui.notify(
+            killed === undefined
+              ? `no background job with pid ${pid}`
+              : `killed background job ${pid}${killed > 1 ? ` (${killed} processes)` : ""}`,
+            killed === undefined ? "warning" : "info",
+          );
+        }
+      }
+      return Promise.resolve();
+    },
   });
-  return members;
 }
 
 function processGroupExists(groupPid: number): boolean {
@@ -98,48 +170,10 @@ function processGroupExists(groupPid: number): boolean {
   }
 }
 
-function scanSurvivors(groupPid: number, command: string): BackgroundJob | undefined {
-  if (process.platform !== "linux" || !processGroupExists(groupPid)) return undefined;
-  const members: SurvivingProcess[] = [];
-  forEachGroupMember(groupPid, (pid, stat) => {
-    if (stat.state === "Z") return;
-    members.push({ pid, startTime: stat.startTime, command: readProcessCommand(pid) });
-  });
-  return members.length === 0 ? undefined : { pgid: groupPid, command, members };
-}
-
-function killGroup(groupPid: number): void {
-  try {
-    process.kill(-groupPid, "SIGKILL");
-  } catch {
-    try {
-      process.kill(groupPid, "SIGKILL");
-    } catch {
-      // Already gone.
-    }
-  }
-}
-
-function killForegroundMember(groupPid: number, member: ProcessMember): void {
-  const stat = readProcessStat(member.pid);
-  if (!stat || stat.pgrp !== groupPid || stat.startTime !== member.startTime || stat.state === "Z") return;
-  try {
-    process.kill(member.pid, "SIGKILL");
-  } catch {
-    // Already gone.
-  }
-}
-
 /**
  * Non-interactive shells launch `&` jobs with SIGINT and SIGQUIT ignored. A foreground process can
  * ignore SIGINT too (or both), so require both ignored signals and exclude the spawned group leader
  * (which is always the foreground shell or its exec'd command) when preserving background jobs.
- */
-function isBackgroundJob(groupPid: number, member: ProcessMember): boolean {
-  return member.pid !== groupPid && member.ignoresSigint && member.ignoresSigquit;
-}
-
-/**
  * End a timed-out command without killing background jobs the command started with `&` (Linux only).
  * SIGINT reaches the whole group; background jobs are left alive, everything else is killed.
  * Processes that ignore SIGINT cannot benefit from the grace period, so they are killed right away.
@@ -147,158 +181,71 @@ function isBackgroundJob(groupPid: number, member: ProcessMember): boolean {
 async function terminateProcessGroup(groupPid: number): Promise<void> {
   if (process.platform !== "linux") {
     // No /proc to tell background jobs apart: kill the whole group instead of pretending to preserve it.
-    killGroup(groupPid);
+    if (!killQuietly(-groupPid, "SIGKILL")) killQuietly(groupPid, "SIGKILL");
     return;
   }
-  try {
-    process.kill(-groupPid, "SIGINT");
-  } catch {
-    // The group already exited.
-  }
-  const deadline = Date.now() + SIGINT_GRACE_MS;
-  let pollInterval = POLL_INTERVAL_MS;
-  for (;;) {
-    if (!processGroupExists(groupPid)) return;
-    const foreground = scanProcessGroup(groupPid).filter((member) =>
-      member.state !== "Z" && !isBackgroundJob(groupPid, member));
-    if (foreground.length === 0) return;
-    const remaining = deadline - Date.now();
+  // The group may already have exited.
+  killQuietly(-groupPid, "SIGINT");
+  const loop = { deadline: Date.now() + TIMING.sigintGraceMs, pollInterval: TIMING.pollIntervalMs as number };
+  while (processGroupExists(groupPid)) {
+    const foreground = processGroupMembers(groupPid).flatMap(({ pid, stat }) => {
+      const mask = /^SigIgn:\s*([0-9a-fA-F]+)/m.exec(readProc(`/proc/${pid}/status`) ?? "")?.[1];
+      if (!mask || stat.state === "Z") return [];
+      const bits = BigInt(`0x${mask}`);
+      if (pid !== groupPid && (bits & 6n) === 6n) return [];
+      return [{ pid, startTime: stat.startTime, ignoresSigint: (bits & 2n) !== 0n }];
+    });
+    const remaining = loop.deadline - Date.now();
     if (foreground.every((member) => member.ignoresSigint) || remaining <= 0) {
-      for (const member of foreground) killForegroundMember(groupPid, member);
+      for (const member of foreground) {
+        if (isSameLiveProcess(member.pid, groupPid, member.startTime)) killQuietly(member.pid, "SIGKILL");
+      }
       return;
     }
-    await sleep(Math.min(pollInterval, remaining));
-    pollInterval = Math.min(pollInterval * 2, MAX_POLL_INTERVAL_MS);
+    await sleep(Math.min(loop.pollInterval, remaining));
+    loop.pollInterval = Math.min(loop.pollInterval * 2, TIMING.maxPollIntervalMs);
   }
 }
 
-interface ExitWatch {
-  readonly promise: Promise<number | null>;
-  cancel(): void;
-}
-
-/**
- * Resolve when the shell exits without hanging on a background process that inherited its stdio.
- * After the shell exits, wait a short fixed grace for output still in flight, then finalize even
- * if a surviving background job keeps writing.
- */
-function watchExit(child: ChildProcess): ExitWatch {
-  let cancel: () => void = () => {};
-  const promise = new Promise<number | null>((resolve, reject) => {
-    let settled = false;
-    let exited = false;
-    let exitCode: number | null = null;
-    let stdoutEnded = child.stdout === null;
-    let stderrEnded = child.stderr === null;
-    let graceTimer: NodeJS.Timeout | undefined;
-    const cleanup = () => {
-      if (graceTimer) clearTimeout(graceTimer);
-      graceTimer = undefined;
-      child.off("error", onError);
-      child.off("exit", onExit);
-      child.off("close", onClose);
-      child.stdout?.off("end", onStdoutEnd);
-      child.stderr?.off("end", onStderrEnd);
-    };
-    cancel = cleanup;
-    const finalize = (code: number | null) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(code);
-    };
-    const finishIfEnded = () => {
-      if (exited && stdoutEnded && stderrEnded) finalize(exitCode);
-    };
-    const onStdoutEnd = () => {
-      stdoutEnded = true;
-      finishIfEnded();
-    };
-    const onStderrEnd = () => {
-      stderrEnded = true;
-      finishIfEnded();
-    };
-    const onError = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-    const onExit = (code: number | null) => {
-      exited = true;
-      exitCode = code;
-      if (stdoutEnded && stderrEnded) {
-        finalize(exitCode);
-        return;
-      }
-      graceTimer = setTimeout(() => { finalize(exitCode); }, EXIT_OUTPUT_GRACE_MS);
-    };
-    const onClose = (code: number | null) => { finalize(code); };
-    child.stdout?.once("end", onStdoutEnd);
-    child.stderr?.once("end", onStderrEnd);
-    child.once("error", onError);
-    child.once("exit", onExit);
-    child.once("close", onClose);
-  });
-  return { promise, cancel: () => { cancel(); } };
-}
-
-interface DetachedChildTracker {
-  trackDetachedChildPid(pid: number): void;
-  untrackDetachedChildPid(pid: number): void;
-}
-
-let detachedChildTracker: Promise<DetachedChildTracker> | undefined;
-
-/** pi does not export its detached child tracker through the extension API. */
-function loadDetachedChildTracker(): Promise<DetachedChildTracker> {
-  detachedChildTracker ??= import(pathToFileURL(join(getPackageDir(), "dist/utils/shell.js")).href).then((module: unknown) => {
-    if (module === null || typeof module !== "object"
-      || !("trackDetachedChildPid" in module) || typeof module.trackDetachedChildPid !== "function"
-      || !("untrackDetachedChildPid" in module) || typeof module.untrackDetachedChildPid !== "function") {
-      throw new Error("this Pi version does not expose detached child tracking");
-    }
-    const shell = module as {
-      trackDetachedChildPid(pid: number): void;
-      untrackDetachedChildPid(pid: number): void;
-    };
-    return {
-      trackDetachedChildPid: (pid) => { shell.trackDetachedChildPid(pid); },
-      untrackDetachedChildPid: (pid) => { shell.untrackDetachedChildPid(pid); },
-    };
-  });
-  return detachedChildTracker;
-}
-
-export interface BashqolOperationsOptions {
-  shellPath?: string;
-  onSurvivors?: (job: BackgroundJob) => void;
-}
-
-export function createBashqolOperations(options: BashqolOperationsOptions = {}): BashOperations {
+export function createBashqolOperations(
+  options: { shellPath?: string; onSurvivors?: (job: BackgroundJob) => void } = {},
+): BashOperations {
   return {
     async exec(command, cwd, { onData, signal, timeout, env }) {
       if (signal?.aborted) throw new Error("aborted");
-      const timeoutMs = resolveTimeoutMs(timeout);
-      const output = createShellOutput(onData);
-      const forward = (data: Buffer) => { output.push(data); };
-      const flush = () => { output.flush(); };
-
-      if (process.platform === "win32") {
-        const local = createLocalBashOperations({ shellPath: options.shellPath });
-        try {
-          return await local.exec(command, cwd, { onData: forward, signal, timeout, env });
-        } finally {
-          flush();
-        }
+      const timeoutMs = timeout === undefined ? undefined : timeout * 1000;
+      if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
+        throw new Error("Invalid timeout: must be a finite number of seconds");
       }
-
+      if (timeoutMs !== undefined && timeoutMs > MAX_TIMEOUT_MS) {
+        throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_MS / 1000} seconds`);
+      }
+      if (process.platform === "win32") {
+        return await withShellOutput(createLocalBashOperations({ shellPath: options.shellPath })).exec(command, cwd, {
+          onData,
+          signal,
+          timeout,
+          env,
+        });
+      }
+      const output = createShellOutput(onData);
       try {
         await access(cwd, fsConstants.F_OK);
       } catch {
         throw new Error(`Working directory does not exist: ${cwd}\nCannot execute bash commands.`);
       }
-      const tracker = await loadDetachedChildTracker();
+      /** pi does not export its detached child tracker through the extension API. */
+      const tracker = (await import(pathToFileURL(join(getPackageDir(), "dist/utils/shell.js")).href)) as Record<
+        "trackDetachedChildPid" | "untrackDetachedChildPid",
+        (pid: number) => void
+      > | null;
+      if (
+        !tracker ||
+        typeof tracker.trackDetachedChildPid !== "function" ||
+        typeof tracker.untrackDetachedChildPid !== "function"
+      ) {
+        throw new Error("this Pi version does not expose detached child tracking");
+      }
       const shell = getShellConfig(options.shellPath);
       const child = spawn(shell.shell, [...shell.args, command], {
         cwd,
@@ -307,72 +254,92 @@ export function createBashqolOperations(options: BashqolOperationsOptions = {}):
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
-      const trackedPid = child.pid;
-      if (trackedPid !== undefined) tracker.trackDetachedChildPid(trackedPid);
-      const stdout = child.stdout;
-      const stderr = child.stderr;
-      const ignoreStreamError = () => {};
-      child.on("error", ignoreStreamError);
-      stdout.on("error", ignoreStreamError);
-      stderr.on("error", ignoreStreamError);
-      const onRaw = (data: Buffer) => { forward(data); };
-      stdout.on("data", onRaw);
-      stderr.on("data", onRaw);
+      const pid = child.pid;
+      if (pid !== undefined) tracker.trackDetachedChildPid(pid);
+      for (const stream of [child, child.stdout, child.stderr]) stream.on("error", () => {});
+      child.stdout.on("data", output.push);
+      child.stderr.on("data", output.push);
 
-      const reportSurvivors = () => {
-        if (!options.onSurvivors || child.pid === undefined) return;
-        const job = scanSurvivors(child.pid, command);
-        if (job) options.onSurvivors(job);
-      };
-
-      const exit = watchExit(child);
-      let timeoutSettled: () => void = () => {};
-      const timeoutDone = new Promise<"timeout">((resolve) => {
-        timeoutSettled = () => { resolve("timeout"); };
+      /**
+       * Resolve when the shell exits without hanging on a background process that inherited its stdio.
+       * After the shell exits, wait a short fixed grace for output still in flight, then finalize even
+       * if a surviving background job keeps writing.
+       */
+      let cancelExit!: () => void;
+      const exitCodePromise = new Promise<number | null>((resolve, reject) => {
+        const watch = {
+          settled: false,
+          exitCode: undefined as number | null | undefined,
+          pendingStreams: 2,
+          graceTimer: undefined as NodeJS.Timeout | undefined,
+        };
+        const cleanup = () => {
+          if (watch.graceTimer) clearTimeout(watch.graceTimer);
+          child.off("error", onError).off("exit", onExit).off("close", onClose);
+          for (const stream of [child.stdout, child.stderr]) stream.off("end", onStreamEnd);
+        };
+        const settle = (code: number | null, error?: Error) => {
+          if (watch.settled) return;
+          watch.settled = true;
+          cleanup();
+          if (error) reject(error);
+          else resolve(code);
+        };
+        const onStreamEnd = () => { if (--watch.pendingStreams === 0 && watch.exitCode !== undefined) settle(watch.exitCode); };
+        const onError = (error: Error) => settle(null, error);
+        const onExit = (code: number | null) => {
+          watch.exitCode = code;
+          if (watch.pendingStreams === 0) settle(code);
+          else watch.graceTimer = setTimeout(() => settle(code), TIMING.exitOutputGraceMs);
+        };
+        const onClose = (code: number | null) => settle(code);
+        cancelExit = cleanup;
+        child.once("error", onError).once("exit", onExit).once("close", onClose);
+        for (const stream of [child.stdout, child.stderr]) stream.once("end", onStreamEnd);
       });
-      const state: { timedOut: boolean; termination: Promise<void> | undefined } = {
-        timedOut: false,
-        termination: undefined,
-      };
-      let timeoutTimer: NodeJS.Timeout | undefined;
-      const onAbort = () => {
-        if (child.pid !== undefined) killGroup(child.pid);
-      };
-      const onTimeout = () => {
-        state.timedOut = true;
-        const termination = child.pid !== undefined ? terminateProcessGroup(child.pid) : Promise.resolve();
-        state.termination = termination;
-        void termination.then(timeoutSettled, timeoutSettled);
-      };
-      if (timeoutMs !== undefined) timeoutTimer = setTimeout(onTimeout, timeoutMs);
-      if (signal) {
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-      }
 
+      const timeoutState = {
+        timedOut: false,
+        termination: Promise.resolve(),
+        timer: undefined as NodeJS.Timeout | undefined,
+      };
+      const timeoutDone = timeoutMs === undefined ? undefined : new Promise<undefined>((resolve) => {
+        timeoutState.timer = setTimeout(() => {
+          timeoutState.timedOut = true;
+          timeoutState.termination = pid === undefined ? Promise.resolve() : terminateProcessGroup(pid);
+          resolve(undefined);
+        }, timeoutMs);
+      });
+      const onAbort = () => pid !== undefined && (killQuietly(-pid, "SIGKILL") || killQuietly(pid, "SIGKILL"));
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        const outcome = await Promise.race([
-          exit.promise.then((code) => ({ kind: "exit" as const, code })),
-          timeoutDone.then(() => ({ kind: "timeout" as const })),
-        ]);
+        const outcome = await (timeoutDone === undefined ? exitCodePromise : Promise.race([exitCodePromise, timeoutDone]));
         if (signal?.aborted) throw new Error("aborted");
-        if (state.timedOut || outcome.kind === "timeout") {
-          await state.termination;
-          reportSurvivors();
-          throw new Error(`timeout:${timeout}`);
+        if (timeoutState.timedOut) await timeoutState.termination;
+        if (pid !== undefined && options.onSurvivors && process.platform === "linux" && processGroupExists(pid)) {
+          const members = processGroupMembers(pid)
+            .filter(({ stat }) => stat.state !== "Z")
+            .map(({ pid: memberPid, stat }) => ({
+              pid: memberPid,
+              startTime: stat.startTime,
+              command:
+                readProc(`/proc/${memberPid}/cmdline`)?.replace(/\0+/g, " ").replace(/\s+/g, " ").trim() ||
+                readProc(`/proc/${memberPid}/comm`)?.trim() ||
+                undefined,
+            }));
+          if (members.length) options.onSurvivors({ pgid: pid, command, members });
         }
-        const signalCode = child.signalCode;
-        const resolvedExitCode = outcome.code ?? (signalCode ? 128 + osConstants.signals[signalCode] : 1);
-        reportSurvivors();
-        return { exitCode: resolvedExitCode };
+        if (timeoutState.timedOut) throw new Error(`timeout:${timeout}`);
+        return { exitCode: outcome ?? (child.signalCode ? 128 + osConstants.signals[child.signalCode] : 1) };
       } finally {
-        if (trackedPid !== undefined) tracker.untrackDetachedChildPid(trackedPid);
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (pid !== undefined) tracker.untrackDetachedChildPid(pid);
+        if (timeoutState.timer) clearTimeout(timeoutState.timer);
         signal?.removeEventListener("abort", onAbort);
-        exit.cancel();
-        flush();
-        for (const stream of [stdout, stderr]) {
-          stream.off("data", onRaw);
+        cancelExit();
+        output.flush();
+        for (const stream of [child.stdout, child.stderr]) {
+          stream.off("data", output.push);
           if (stream.destroyed || stream.readableEnded) continue;
           // A surviving background job may keep writing: drain its pipe instead of breaking it.
           stream.on("data", () => {});

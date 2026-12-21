@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { isolateAgentDirSync } from "../tests/isolate.ts";
 import {
-  CustomEditor, initTheme,
+  CustomEditor, initTheme, InteractiveMode,
   type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
@@ -37,6 +37,11 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
   const notifications: { message: string; type: string }[] = [];
   const sent: { message: Record<string, unknown>; options: Record<string, unknown> | undefined }[] = [];
   const tools = new Map<string, ToolDefinition>();
+  const branch: unknown[] = [];
+  const selection = {
+    result: undefined as string | undefined,
+    calls: [] as { title: string; options: string[] }[],
+  };
   const cleanups: (() => void | Promise<void>)[] = [];
   t.after(async () => {
     try {
@@ -50,7 +55,7 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
     writeFileSync(configPath, JSON.stringify(config));
   }
   return {
-    dataPath, configPath, historyPath, original, notifications, sent,
+    dataPath, configPath, historyPath, original, notifications, sent, branch, selection,
     runtime(mode: ExtensionContext["mode"] = "tui") {
       const handlers = new Map<string, Handler[]>();
       const listeners = new Map<string, (value: unknown) => void>();
@@ -61,8 +66,16 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
         cwd: process.cwd(),
         sessionManager: {
           getSessionId: () => "qol-test", getSessionFile: () => undefined, getEntries: () => [],
+          getBranch: () => branch,
         },
-        ui: { notify: (message: string, type: string) => { notifications.push({ message, type }); } },
+        isIdle: () => true,
+        ui: {
+          notify: (message: string, type: string) => { notifications.push({ message, type }); },
+          select: async (title: string, options: string[]) => {
+            selection.calls.push({ title, options });
+            return selection.result;
+          },
+        },
         reload: async () => { reloads++; },
       } as unknown as ExtensionCommandContext;
       const pi = {
@@ -474,6 +487,36 @@ test("agent_settled kills tracked background jobs", { skip: !linux }, async (t) 
   await waitFor(() => processGone(pid));
   assert.equal(processGone(pid), true);
   await runtime.shutdown();
+});
+
+test("TUI sessions replace /copy with the message menu and restore the native handler on shutdown", async (t) => {
+  const f = fixture(t);
+  f.branch.push({ type: "message", message: { role: "user", content: "reuse me" } });
+  const native = Object.getOwnPropertyDescriptor(InteractiveMode.prototype, "handleCopyCommand")!.value;
+  const runtime = f.runtime();
+  await runtime.start();
+  const patched = Object.getOwnPropertyDescriptor(InteractiveMode.prototype, "handleCopyCommand")!.value;
+  assert.notEqual(patched, native);
+  await patched.call({}, undefined);
+  assert.deepEqual(f.selection.calls, [{ title: "copy message", options: ["1. user: reuse me"] }]);
+  await runtime.shutdown();
+  assert.equal(Object.getOwnPropertyDescriptor(InteractiveMode.prototype, "handleCopyCommand")!.value, native);
+  assert.deepEqual(f.notifications, []);
+});
+
+test("/continue resumes without a user message and stays available while auto-resume is off", async (t) => {
+  const f = fixture(t, { qol: { autoResume: false } });
+  const runtime = f.runtime();
+  await runtime.start();
+  const command = runtime.command("continue");
+  assert.ok(command);
+  await command.handler("", runtime.ctx);
+  assert.deepEqual(f.sent, [{
+    message: { customType: "golden-ratio:auto-resume", content: "", display: false },
+    options: { triggerTurn: true },
+  }]);
+  await runtime.shutdown();
+  assert.deepEqual(f.notifications, []);
 });
 
 test("auto-resume is off by default, persisted, and resumes every failed run while enabled", async (t) => {

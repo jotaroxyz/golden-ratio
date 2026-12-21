@@ -1,17 +1,15 @@
 // @ts-check
-/** @import { FlexEnv, DashboardPage } from "./client.js" */
+/** @import { FlexEnv, DashboardPage, ElementId } from "./client.js" */
 import { clock, full, localDateKey } from "./format.js";
 import { createStore } from "./state.js";
 import { createApi } from "./api.js";
 import { createUi } from "./ui.js";
 import { createCard } from "./card.js";
-import { createUsagePage } from "./pages/usage.js";
-import { createSessionsPage } from "./pages/sessions.js";
-import { createPresencePage } from "./pages/presence.js";
+import { createUsagePage } from "./charts.js";
+import { createSessionsPage } from "./sessions.js";
+import { createPresencePage } from "./presence.js";
 
-/**
- * @param {FlexEnv} env
- */
+/** @param {FlexEnv} env */
 export function boot(env) {
 	/** @param {unknown} error */
 	const errorMessage = (error) => error instanceof Error ? error.message : String(error);
@@ -25,21 +23,17 @@ export function boot(env) {
 	}
 
 	const store = createStore(env);
-	const ui = createUi(env, store);
-	const api = createApi(env, token);
+	const [ui, api] = [createUi(env, store), createApi(env, token)];
 	const { $ } = ui;
 
 	/** @param {unknown} error */
 	const reportError = (error) => ui.setBar("error", errorMessage(error));
 
-	/** @template {{ ok?: boolean; error?: string }} T @param {T} result @param {string} fallback @returns {T} */
-	const okResult = (result, fallback) => {
-		if (result.ok === false) throw new Error(result.error || fallback);
-		return result;
-	};
+	/** @param {ElementId} id @param {(event: Event) => void} handler */
+	const on = (id, handler) => $(id).addEventListener("click", handler);
 
 	/** @param {(blob: Blob) => void} handle */
-	const cardBlob = (handle) => $("card-canvas").toBlob((blob) => { if (blob) handle(blob); }, "image/png");
+	const cardBlob = (handle) => $("card-canvas").toBlob((blob) => blob && handle(blob), "image/png");
 
 	const card = createCard({ env, store, ui });
 	const ctx = { env, store, ui, api, reportError, loadState };
@@ -71,13 +65,14 @@ export function boot(env) {
 			const payload = { usage: store.panel?.usage };
 			for (const page of pages) Object.assign(payload, page.readConfig?.());
 			const result = await api.save(payload);
-			okResult(result, "save failed");
+			if (result.ok === false) throw new Error(result.error || "save failed");
 			store.saving = false;
+			// Only clear dirty when no edit happened while the save was in flight.
 			if (store.editGeneration === generation) {
 				store.dirty = false;
 				await loadState();
 				ui.setBar("saved", "saved");
-				store.hideTimer = env.setTimeout(() => { if (!store.dirty && !store.saving) ui.setBar("hidden", ""); }, 1200);
+				store.hideTimer = env.setTimeout(() => !store.dirty && !store.saving && ui.setBar("hidden", ""), 1200);
 			} else {
 				store.dirty = true;
 				ui.setBar("dirty", "unsaved changes");
@@ -94,9 +89,7 @@ export function boot(env) {
 		$("card-status").textContent = "";
 		$("card-modal").hidden = false;
 	};
-	const closeCardModal = () => {
-		$("card-modal").hidden = true;
-	};
+	const closeCardModal = () => { $("card-modal").hidden = true; };
 
 	ui.configurePages(pages);
 	for (const page of pages) page.bind();
@@ -105,64 +98,40 @@ export function boot(env) {
 		$("pages").classList.add("ready");
 		ui.syncAllInks(false);
 	});
-	$("nav-prev").addEventListener("click", () => ui.applyPage(store.currentPage - 1, true));
-	$("nav-next").addEventListener("click", () => ui.applyPage(store.currentPage + 1, true));
 
-	$("export-card").addEventListener("click", openCardModal);
-	$("card-close").addEventListener("click", closeCardModal);
-	$("card-modal").addEventListener("click", (event) => {
-		if (event.target === $("card-modal")) closeCardModal();
-	});
-	$("card-download").addEventListener("click", () => {
-		cardBlob((blob) => {
-			const url = env.URL.createObjectURL(blob);
-			const link = env.document.createElement("a");
-			link.href = url;
-			link.download = `flex-card-${localDateKey()}.png`;
-			link.click();
-			env.setTimeout(() => env.URL.revokeObjectURL(url), 1000);
-			$("card-status").textContent = "downloaded png";
-		});
-	});
-	$("card-copy").addEventListener("click", () => {
-		cardBlob(async (blob) => {
-			try {
-				if (!env.navigator.clipboard || typeof env.ClipboardItem === "undefined") throw new Error("clipboard unsupported");
-				await env.navigator.clipboard.write([new env.ClipboardItem({ "image/png": blob })]);
-				$("card-status").textContent = "copied to clipboard";
-			} catch {
-				$("card-status").textContent = "clipboard unavailable — use download png";
-			}
-		});
-	});
-	$("save").addEventListener("click", () => { void save(); });
-	$("reload").addEventListener("click", async () => {
+	on("nav-prev", () => ui.applyPage(store.currentPage - 1, true));
+	on("nav-next", () => ui.applyPage(store.currentPage + 1, true));
+	on("export-card", openCardModal);
+	on("card-close", closeCardModal);
+	on("card-modal", (event) => event.target === $("card-modal") && closeCardModal());
+	on("card-download", () => cardBlob((blob) => {
+		const url = env.URL.createObjectURL(blob);
+		const link = Object.assign(env.document.createElement("a"), { href: url, download: `flex-card-${localDateKey()}.png` });
+		link.click();
+		env.setTimeout(() => env.URL.revokeObjectURL(url), 1000);
+		$("card-status").textContent = "downloaded png";
+	}));
+	on("card-copy", () => cardBlob(async (blob) => {
 		try {
-			await loadState(store.dirty);
-			if (!store.dirty) ui.setBar("hidden", "");
-		} catch (error) {
-			reportError(error);
+			if (!env.navigator.clipboard || typeof env.ClipboardItem === "undefined") throw new Error("clipboard unsupported");
+			await env.navigator.clipboard.write([new env.ClipboardItem({ "image/png": blob })]);
+			$("card-status").textContent = "copied to clipboard";
+		} catch {
+			$("card-status").textContent = "clipboard unavailable — use download png";
 		}
-	});
+	}));
+	on("save", () => void save());
+	on("reload", () => void loadState(store.dirty).then(() => !store.dirty && ui.setBar("hidden", "")).catch(reportError));
 	env.document.addEventListener("keydown", (event) => {
-		if (event.key === "Escape" && !$("card-modal").hidden) {
-			closeCardModal();
-			return;
-		}
-		if ((event.ctrlKey || event.metaKey) && event.key === "s") {
+		if (event.key === "Escape" && !$("card-modal").hidden) closeCardModal();
+		else if ((event.ctrlKey || event.metaKey) && event.key === "s") {
 			event.preventDefault();
 			void save();
 		}
 	});
-	env.setInterval(() => {
-		if (!env.document.hidden && !store.dirty && !store.saving) loadState().catch(() => {});
-	}, 30000);
-	env.setInterval(() => {
-		if (!env.document.hidden) pages[store.currentPage]?.tick?.();
-	}, 1000);
-	env.document.addEventListener("visibilitychange", () => {
-		if (!env.document.hidden && !store.dirty) loadState().catch(() => {});
-	});
+	env.setInterval(() => void (!env.document.hidden && !store.dirty && !store.saving && loadState().catch(() => {})), 30000);
+	env.setInterval(() => !env.document.hidden && pages[store.currentPage]?.tick?.(), 1000);
+	env.document.addEventListener("visibilitychange", () => void (!env.document.hidden && !store.dirty && loadState().catch(() => {})));
 
 	loadState().catch((error) => ui.setBar("error", `could not load: ${errorMessage(error)}`));
 }

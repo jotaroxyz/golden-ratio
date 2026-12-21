@@ -6,20 +6,18 @@ const STYLE = fileURLToPath(new URL("./styles.css", import.meta.url));
 const MAIN = fileURLToPath(new URL("./client/main.js", import.meta.url));
 type PageBundle = ReturnType<typeof buildPage>;
 let cachedPage: PageBundle | undefined;
-const pageBundle = (): PageBundle => (cachedPage ??= buildPage({
+const pageBundle = (): PageBundle => cachedPage ??= buildPage({
 	html: PAGE,
 	assets: [{ url: "/assets/flex/styles.css", file: STYLE }, ...staticModuleAssets({ url: "/assets/flex/main.js", file: MAIN })],
-	replace: {
-		__PAGE_STYLE__: "/assets/flex/styles.css",
-		__PAGE_SCRIPT__: "/assets/flex/main.js",
-	},
-}));
+	replace: { __PAGE_STYLE__: "/assets/flex/styles.css", __PAGE_SCRIPT__: "/assets/flex/main.js" },
+});
 
+type ActionResponse = { ok: boolean; error?: string };
 export type PanelDeps = {
 	state: () => Promise<unknown>;
-	save: (body: unknown) => Promise<{ ok: boolean; error?: string }>;
-	source: (body: unknown) => Promise<{ ok: boolean; error?: string }>;
-	widget?: (body: unknown) => Promise<{ ok: boolean; error?: string; key?: string }>;
+	save: (body: unknown) => Promise<ActionResponse>;
+	source: (body: unknown) => Promise<ActionResponse>;
+	widget?: (body: unknown) => Promise<ActionResponse & { key?: string }>;
 	reconnect: () => void;
 };
 
@@ -32,17 +30,14 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 		res.end(page.html);
 	};
 	const routes: Record<string, PanelRoute> = {
-		"GET /": pageRoute,
-		"GET /index.html": pageRoute,
-		"GET /api/state": async (_req, res) => { json(res, 200, await deps.state()); },
-		"POST /api/config": async (req, res) => { json(res, 200, await deps.save(await readBody(req))); },
-		"POST /api/source": async (req, res) => { json(res, 200, await deps.source(await readBody(req))); },
+		"GET /": pageRoute, "GET /index.html": pageRoute,
+		"GET /api/state": async (_req, res) => json(res, 200, await deps.state()),
+		"POST /api/config": async (req, res) => json(res, 200, await deps.save(await readBody(req))),
+		"POST /api/source": async (req, res) => json(res, 200, await deps.source(await readBody(req))),
 		"POST /api/widget": async (req, res) => {
-			if (!deps.widget) {
-				json(res, 501, { error: "not available" });
-				return;
-			}
-			json(res, 200, await deps.widget(await readBody(req)));
+			const widget = deps.widget;
+			if (!widget) return void json(res, 501, { error: "not available" });
+			json(res, 200, await widget(await readBody(req)));
 		},
 		"POST /api/reconnect": (_req, res) => {
 			deps.reconnect();

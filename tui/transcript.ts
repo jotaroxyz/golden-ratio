@@ -2,7 +2,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   AssistantMessageComponent, ToolExecutionComponent, UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
-import { Container, Text, type Component, type MarkdownTheme, type TUI } from "@earendil-works/pi-tui";
+import { Container, Text, type TUI } from "@earendil-works/pi-tui";
 import { isRecord } from "../util.ts";
 import {
   ASSISTANT_ROLE, TOOL_RESULT_ROLE, USER_ROLE, compactionOf, entryTimestamp, isMessageEntry,
@@ -15,25 +15,17 @@ type AssistantPart = AssistantPayload["content"][number];
 
 /** Convert session-branch entries into renderable transcript messages. */
 export function branchMessages(entries: Iterable<unknown>, options: { summaries?: boolean } = {}): TranscriptMessage[] {
-  const messages: TranscriptMessage[] = [];
-  const includeSummaries = options.summaries ?? true;
-  for (const entry of entries) {
-    if (isMessageEntry(entry)) {
-      messages.push(entry.message);
-      continue;
-    }
-    if (!includeSummaries) continue;
-    const compaction = compactionOf(entry);
-    if (!compaction) continue;
+  return [...entries].flatMap((entry) => {
+    if (isMessageEntry(entry)) return [entry.message];
+    const compaction = options.summaries === false ? undefined : compactionOf(entry);
     const timestamp = entryTimestamp(entry);
-    messages.push({
+    return compaction ? [{
       role: "compactionSummary",
       summary: compaction.summary,
       tokensBefore: compaction.tokensBefore,
       timestamp: Number.isFinite(timestamp) ? timestamp : 0,
-    });
-  }
-  return messages;
+    }] : [];
+  });
 }
 
 function userMessageText(message: TranscriptMessage): string {
@@ -53,32 +45,9 @@ function isAssistantPart(part: unknown): part is AssistantPart {
   return false;
 }
 
-/** Invalid persisted assistant parts are dropped; a missing content array makes the message unrenderable. */
-function assistantContent(message: TranscriptMessage): AssistantPayload["content"] | undefined {
-  const raw: unknown = (message as { content?: unknown }).content;
-  if (!Array.isArray(raw)) return undefined;
-  const valid: AssistantPart[] = [];
-  for (let index = 0; index < raw.length; index++) {
-    const part: unknown = raw[index];
-    if (isAssistantPart(part)) {
-      valid.push(part);
-      continue;
-    }
-    for (let rest = index + 1; rest < raw.length; rest++) {
-      const candidate: unknown = raw[rest];
-      if (isAssistantPart(candidate)) valid.push(candidate);
-    }
-    return valid;
-  }
-  return raw as AssistantPayload["content"];
-}
-
-
 export interface TranscriptRendererOptions {
   tui: TUI;
   hideThinking?: boolean;
-  markdownTheme?: MarkdownTheme;
-  hiddenThinkingLabel?: string;
 }
 
 export interface TranscriptContext {
@@ -96,57 +65,40 @@ export class TranscriptRenderer {
   constructor(private options: TranscriptRendererOptions) {}
 
   reset(): void {
-    this.users.clear();
-    this.assistants.clear();
-    this.tools.clear();
+    for (const cache of [this.users, this.assistants, this.tools]) cache.clear();
   }
 
   render(container: Container, messages: readonly TranscriptMessage[], context: TranscriptContext): void {
     for (const [index, message] of messages.entries()) {
       try {
-        this.renderMessage(container, index, message, context);
-      } catch {
-        // A malformed persisted entry must never escape into the host renderer.
-      }
+        if (message.role === USER_ROLE) {
+          const user = this.users.get(index) ?? new UserMessageComponent(userMessageText(message));
+          this.users.set(index, user);
+          container.addChild(user);
+        } else if (message.role === ASSISTANT_ROLE) {
+          // Invalid persisted assistant parts are dropped; a missing content array makes the message unrenderable.
+          const raw: unknown = (message as { content?: unknown }).content;
+          if (!Array.isArray(raw)) continue;
+          const valid = raw.filter((part: unknown): part is AssistantPart => isAssistantPart(part));
+          const content = valid.length === raw.length ? (raw as AssistantPayload["content"]) : valid;
+          const streaming = message === context.streaming;
+          const assistant = this.assistants.get(index) ?? new AssistantMessageComponent(undefined, this.options.hideThinking);
+          this.assistants.set(index, assistant);
+          assistant.updateContent(content === raw ? message : { ...message, content }, streaming);
+          container.addChild(assistant);
+          for (const part of content) {
+            if (part.type !== "toolCall") continue;
+            let tool = this.tools.get(part.id);
+            if (tool) tool.updateArgs(part.arguments);
+            else this.tools.set(part.id, tool = new ToolExecutionComponent(
+              part.name, part.id, part.arguments, { showImages: false }, context.resolveTool?.(part.name), this.options.tui, context.cwd,
+            ));
+            if (!streaming) tool.setArgsComplete();
+            container.addChild(tool);
+          }
+        } else if (message.role === TOOL_RESULT_ROLE) this.tools.get(message.toolCallId)?.updateResult(message);
+        else if (message.role === "compactionSummary") container.addChild(new Text(`compacted\n${message.summary}`, 1, 0));
+      } catch { /* A malformed persisted entry must never escape into the host renderer. */ }
     }
-  }
-
-  private renderMessage(container: Container, index: number, message: TranscriptMessage, context: TranscriptContext): void {
-    if (message.role === USER_ROLE) {
-      container.addChild(this.cached(this.users, index, () =>
-        new UserMessageComponent(userMessageText(message), this.options.markdownTheme)));
-    } else if (message.role === ASSISTANT_ROLE) {
-      const content = assistantContent(message);
-      if (!content) return;
-      const payload = content === (message as { content?: unknown }).content
-        ? message
-        : { ...message, content };
-      const streaming = message === context.streaming;
-      const assistant = this.cached(this.assistants, index, () =>
-        new AssistantMessageComponent(undefined, this.options.hideThinking, this.options.markdownTheme, this.options.hiddenThinkingLabel));
-      assistant.updateContent(payload, streaming);
-      container.addChild(assistant);
-      for (const part of content) {
-        if (part.type !== "toolCall") continue;
-        let tool = this.tools.get(part.id);
-        if (tool) tool.updateArgs(part.arguments);
-        else this.tools.set(part.id, tool = new ToolExecutionComponent(
-          part.name, part.id, part.arguments, { showImages: false },
-          context.resolveTool?.(part.name), this.options.tui, context.cwd,
-        ));
-        if (!streaming) tool.setArgsComplete();
-        container.addChild(tool);
-      }
-    } else if (message.role === TOOL_RESULT_ROLE) {
-      this.tools.get(message.toolCallId)?.updateResult(message);
-    } else if (message.role === "compactionSummary") {
-      container.addChild(new Text(`compacted\n${message.summary}`, 1, 0));
-    }
-  }
-
-  private cached<K, C extends Component>(cache: Map<K, C>, key: K, create: () => C): C {
-    const component = cache.get(key) ?? create();
-    cache.set(key, component);
-    return component;
   }
 }

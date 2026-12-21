@@ -7,9 +7,9 @@ import { initTheme, SessionManager, type ExtensionContext, type SessionEntry } f
 import { stripTerminalSequences, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
-import { PiutifySidebar, sidebarCost, viewSidebarSession, type SidebarAction, type SidebarData } from "./sidebar.ts";
+import { PiutifySidebar, sidebarContext, sidebarCost, viewSidebarSession, type SidebarAction, type SidebarData } from "./sidebar.ts";
 import { sectionLine } from "../tui/chrome.ts";
-import { sidebarContext } from "./context.ts";
+
 
 initTheme("dark");
 const plain = (component: Component, width = 32) => component.render(width).map(stripTerminalSequences);

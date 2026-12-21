@@ -1,32 +1,138 @@
-import { createProgressCleaner } from "./progress.ts";
-import { createRepeatFolder } from "./repeats.ts";
+import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import { createTerminalStripper } from "../tui/text.ts";
 
-export interface ShellOutput {
-  push(data: Buffer | string): void;
-  flush(): void;
+/** Split streamed text into lines, optionally treating carriage returns as terminal overwrites. */
+function createLineStream(
+  carriageReturns: boolean,
+  complete: (out: string[], line: string, terminated: boolean) => void,
+  flush?: (out: string[]) => void,
+) {
+  const state = { current: "", pendingCR: false };
+  return {
+    push(text: string): string {
+      const out: string[] = [];
+      for (const char of text) {
+        if (char === "\n") {
+          complete(out, state.current, true);
+          state.current = "";
+          state.pendingCR = false;
+        } else if (carriageReturns && char === "\r") {
+          if (state.pendingCR) state.current = "";
+          state.pendingCR = true;
+        } else if (state.pendingCR) {
+          // A carriage return followed by text overwrites the current line.
+          state.current = char;
+          state.pendingCR = false;
+        } else {
+          state.current += char;
+        }
+      }
+      return out.join("");
+    },
+    flush(): string {
+      const out: string[] = [];
+      complete(out, state.current, false);
+      state.current = "";
+      state.pendingCR = false;
+      flush?.(out);
+      return out.join("");
+    },
+  };
+}
+
+// Collapse progress updates in shell output the way a terminal would show them: every character
+// before a carriage return on a line is overwritten, and runs of look-alike progress lines keep
+// only their final state.
+const PROGRESS = /\d+(?:[.,]\d+)?\s*%|(?<![\d/])\d+(?:\.\d+)?\s*\/\s*\d+(?:\.\d+)?(?![\d/])|[█▓▒░▏▎▍▌▋▊▉]{2,}|\[[=#> .-]{3,}\]|[\u2800-\u28FF]|\d+(?:\.\d+)?\s*(?:[kKMGT]i?B|B)\b/;
+const NORMALIZE: [RegExp, string][] = [
+  [/\[[=#> .-]{3,}\]/g, "[#]"],
+  [/[█▓▒░▏▎▍▌▋▊▉]+/g, "#"],
+  [/[\u2800-\u28FF]+/g, "#"],
+  [/[=#>-]{3,}/g, "#"],
+  [/(?:\d{1,3}(?:,\d{3})+|\d+)(?:[.,]\d+)?/g, "#"],
+  [/\[[\s#=#>.-]*\]/g, "[#]"],
+  [/\s+/g, " "],
+];
+
+export function createProgressCleaner() {
+  const held = { line: "", signature: "", terminated: false };
+  const flushHeld = (out: string[]) => {
+    if (!held.signature) return;
+    out.push(held.terminated ? `${held.line}\n` : held.line);
+    held.signature = "";
+  };
+  return createLineStream(true, (out, line, terminated) => {
+    const trimmed = line.trim();
+    /** Shape of a progress update, with changing values blanked so equivalent lines match. */
+    const signature = trimmed && PROGRESS.test(trimmed)
+      ? NORMALIZE.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), trimmed).trim()
+      : undefined;
+    if (signature === undefined) {
+      flushHeld(out);
+      out.push(terminated ? `${line}\n` : line);
+      return;
+    }
+    // Identical consecutive lines are repeated logs, not advancing progress.
+    if (held.signature !== signature || held.line === line) flushHeld(out);
+    Object.assign(held, { line, signature, terminated });
+  }, flushHeld);
+}
+
+// Fold consecutive identical non-blank output lines into one `[Nx] ` line. Blank lines pass
+// through unchanged and break a run.
+export function createRepeatFolder() {
+  const held = { text: "", count: 0, terminated: false };
+  const emitHeld = (out: string[]) => {
+    if (!held.text) return;
+    out.push(`${held.count > 1 ? `[${held.count}x] ` : ""}${held.text}${held.terminated ? "\n" : ""}`);
+    held.text = "";
+  };
+  return createLineStream(false, (out, line, terminated) => {
+    if (line.trim() !== "" && held.text === line) {
+      held.count++;
+      held.terminated = terminated;
+      return;
+    }
+    emitHeld(out);
+    if (line.trim() === "") out.push(terminated ? `${line}\n` : line);
+    else Object.assign(held, { text: line, count: 1, terminated });
+  }, emitHeld);
 }
 
 /** Streaming shell output pipeline: UTF-8 decode, ANSI strip, progress cleanup, repeat folding. */
-export function createShellOutput(onData: (data: Buffer) => void): ShellOutput {
-  const decoder = new TextDecoder();
-  const ansi = createTerminalStripper();
-  const progress = createProgressCleaner();
-  const repeats = createRepeatFolder();
-  const emit = (text: string) => {
-    if (text) onData(Buffer.from(text, "utf8"));
+export function createShellOutput(onData: (data: Buffer) => void) {
+  const pipeline = {
+    decoder: new TextDecoder(),
+    ansi: createTerminalStripper(),
+    progress: createProgressCleaner(),
+    repeats: createRepeatFolder(),
   };
-
   return {
-    push(data: Buffer | string) {
-      const text = ansi.push(typeof data === "string" ? data : decoder.decode(data, { stream: true }));
-      emit(repeats.push(progress.push(text)));
+    push: (data: Buffer | string) => {
+      const text = pipeline.ansi.push(typeof data === "string" ? data : pipeline.decoder.decode(data, { stream: true }));
+      const output = pipeline.repeats.push(pipeline.progress.push(text));
+      if (output) onData(Buffer.from(output, "utf8"));
     },
     flush() {
-      const tail = decoder.decode();
-      const ansiOut = ansi.push(tail) + ansi.flush();
-      const progressOut = progress.push(ansiOut) + progress.flush();
-      emit(repeats.push(progressOut) + repeats.flush());
+      const text =
+        pipeline.repeats.push(
+          pipeline.progress.push(pipeline.ansi.push(pipeline.decoder.decode()) + pipeline.ansi.flush()) + pipeline.progress.flush(),
+        ) + pipeline.repeats.flush();
+      if (text) onData(Buffer.from(text, "utf8"));
+    },
+  };
+}
+
+/** Wrap shell operations so streaming output passes through the cleanup pipeline. */
+export function withShellOutput(operations: BashOperations): BashOperations {
+  return {
+    async exec(command, cwd, options) {
+      const output = createShellOutput(options.onData);
+      try {
+        return await operations.exec(command, cwd, { ...options, onData: output.push });
+      } finally {
+        output.flush();
+      }
     },
   };
 }

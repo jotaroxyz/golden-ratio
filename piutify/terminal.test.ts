@@ -3,7 +3,7 @@ import childProcess, { type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
-import { openProjectTerminal } from "./terminal.ts";
+import { openProjectTerminal } from "./session-service.ts";
 
 const windowsCwd = "C:\\work space\\repo & %PATH% ! ^ (x) $value `name`; new-tab 界";
 const unixCwd = "/work space/-repo; $(touch unwanted) & `command` 'quoted' \"double\"\n界";

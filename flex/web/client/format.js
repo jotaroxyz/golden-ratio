@@ -1,6 +1,7 @@
 // @ts-check
 // Shared by the Node formatter (format.ts) and the assembled flex dashboard.
 
+/** @typedef {{ trimFallback?: boolean; collapseWhitespace?: boolean; maxLength?: number; truthyValue?: boolean }} InterpolateOptions */
 /** @param {unknown} value */
 export const num = (value) => {
 	const n = Number(value);
@@ -20,9 +21,7 @@ const COMPACT_SCALES = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]];
 /** @param {number} value */
 export const compactTokens = (value) => {
 	const magnitude = Math.abs(value);
-	for (const [scale, suffix] of COMPACT_SCALES) {
-		if (magnitude >= scale) return `${Number((value / scale).toFixed(scale === 1e3 ? 1 : 2))}${suffix}`;
-	}
+	for (const [scale, suffix] of COMPACT_SCALES) if (magnitude >= scale) return `${Number((value / scale).toFixed(scale === 1e3 ? 1 : 2))}${suffix}`;
 	return fullTokens(value);
 };
 /** @param {unknown} value */
@@ -32,10 +31,9 @@ export const compact = (value) => compactTokens(num(value));
 export const formatCost = (value) => {
 	if (!value) return "$0";
 	const magnitude = Math.abs(value);
-	return `$${value.toLocaleString("en-US", {
-		minimumFractionDigits: magnitude >= 1000 || magnitude < 0.01 ? 0 : 2,
-		maximumFractionDigits: magnitude >= 1000 ? 0 : magnitude < 0.01 ? 6 : 2,
-	})}`;
+	const minimumFractionDigits = magnitude >= 1000 || magnitude < 0.01 ? 0 : 2;
+	const maximumFractionDigits = magnitude >= 1000 ? 0 : magnitude < 0.01 ? 6 : 2;
+	return `$${value.toLocaleString("en-US", { minimumFractionDigits, maximumFractionDigits })}`;
 };
 /** @param {unknown} value */
 export const cost = (value) => formatCost(num(value));
@@ -62,8 +60,7 @@ export const formatDuration = (milliseconds) => {
 export const duration = (startedAt) => formatDuration(Date.now() - num(startedAt));
 
 /** @param {Date} date */
-export const dateKey = (date) =>
-	`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+export const dateKey = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 /** @param {Date} [date] */
 export const localDateKey = (date = new Date()) => dateKey(date);
 
@@ -73,11 +70,7 @@ export const parseLocalIso = (value) => {
 	return new Date(year, month - 1, day);
 };
 
-/**
- * @template {{ date: string }} T
- * @param {T[]} days
- * @returns {{ slots: (T | null)[], weeks: number }}
- */
+/** @template {{ date: string }} T @param {T[]} days @returns {{ slots: (T | null)[], weeks: number }} */
 export const buildHeatmapSlots = (days) => {
 	const first = days[0];
 	if (!first) return { slots: [], weeks: 0 };
@@ -85,7 +78,7 @@ export const buildHeatmapSlots = (days) => {
 	const weeks = Math.ceil((offset + days.length) / 7);
 	/** @type {(T | null)[]} */
 	const slots = new Array(weeks * 7).fill(null);
-	days.forEach((day, index) => { slots[offset + index] = day; });
+	for (const [index, day] of days.entries()) slots[offset + index] = day;
 	return { slots, weeks };
 };
 
@@ -95,11 +88,7 @@ export const heatmapLevel = (value, max) => {
 	return n > 0 ? Math.min(4, Math.max(1, Math.ceil((n / Math.max(1, num(max))) * 4))) : 0;
 };
 
-/**
- * @param {unknown} template
- * @param {Record<string, string | number | null | undefined> | null} [vars]
- * @param {{ trimFallback?: boolean; collapseWhitespace?: boolean; maxLength?: number; truthyValue?: boolean }} [options]
- */
+/** @param {unknown} template @param {Record<string, string | number | null | undefined> | null} [vars] @param {InterpolateOptions} [options] */
 export const interpolateTemplate = (template, vars = {}, options = {}) => {
 	const { trimFallback = false, collapseWhitespace = false, maxLength = Infinity, truthyValue = false } = options;
 	const source = vars ?? {};
@@ -118,10 +107,5 @@ export const interpolateTemplate = (template, vars = {}, options = {}) => {
 	return result;
 };
 
-/**
- * @param {unknown} template
- * @param {Record<string, string | number | null | undefined> | null} [vars]
- * @param {number} [maxLen]
- */
-export const substituteTemplate = (template, vars = {}, maxLen = 128) =>
-	interpolateTemplate(template, vars, { collapseWhitespace: true, maxLength: maxLen });
+/** @param {unknown} template @param {Record<string, string | number | null | undefined> | null} [vars] @param {number} [maxLen] */
+export const substituteTemplate = (template, vars = {}, maxLen = 128) => interpolateTemplate(template, vars, { collapseWhitespace: true, maxLength: maxLen });

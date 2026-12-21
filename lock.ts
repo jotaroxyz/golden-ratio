@@ -7,7 +7,6 @@ import { isAlive } from "./fs.ts";
  * holding a `pid:uuid` token. A lock is stale only when its content is corrupt or its owner
  * process is gone; a live owner is never displaced on age alone.
  */
-
 export const lockToken = (pid = process.pid): string => `${pid}:${randomUUID()}`;
 
 export interface LockSnapshot {
@@ -17,19 +16,27 @@ export interface LockSnapshot {
 }
 
 const tempSibling = (path: string): string => `${path}.${process.pid}.${randomUUID()}.tmp`;
+const isCode = (error: unknown, code: string): boolean => (error as NodeJS.ErrnoException).code === code;
 
 function readContent(path: string): string | undefined {
   try {
     return readFileSync(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
+    if (!isCode(error, "ENOENT")) throw error;
+    return undefined;
   }
 }
 
 export function lockOwner(content: string): number | undefined {
   const parsed = Number(content.trim().split(":", 1)[0]);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function discardTemp(path: string): void { try { unlinkSync(path); } catch {} }
+
+function restoreTemp(temp: string, path: string): void {
+  try { linkSync(temp, path); } catch {}
+  discardTemp(temp);
 }
 
 function createExclusive(path: string, content: string): boolean {
@@ -39,20 +46,20 @@ function createExclusive(path: string, content: string): boolean {
     linkSync(temp, path);
     return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
+    if (!isCode(error, "EEXIST")) throw error;
+    return false;
   } finally {
-    try { unlinkSync(temp); } catch {}
+    discardTemp(temp);
   }
 }
 
 export function inspectLock(path: string): LockSnapshot | undefined {
-  let info;
+  let info: ReturnType<typeof statSync>;
   try {
     info = statSync(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
+    if (!isCode(error, "ENOENT")) throw error;
+    return undefined;
   }
   const content = readContent(path);
   if (content === undefined) return undefined;
@@ -67,48 +74,39 @@ export function reclaimStaleLock(path: string, snapshot: LockSnapshot): boolean 
   try {
     renameSync(path, temp);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
+    return isCode(error, "ENOENT");
   }
-  let moved;
-  try { moved = statSync(temp); } catch {}
-  const sameFile = moved !== undefined && moved.dev === snapshot.dev && moved.ino === snapshot.ino;
-  if (!sameFile) {
-    try { linkSync(temp, path); } catch {}
-    try { unlinkSync(temp); } catch {}
+  let moved: ReturnType<typeof statSync> | undefined;
+  try {
+    moved = statSync(temp);
+  } catch {}
+  if (!moved || moved.dev !== snapshot.dev || moved.ino !== snapshot.ino) {
+    restoreTemp(temp, path);
     return false;
   }
-  try { unlinkSync(temp); } catch {}
+  discardTemp(temp);
   return true;
 }
 
 /** Remove our lock only when its content is still our token. */
 export function releaseLock(path: string, token: string): void {
-  const current = readContent(path);
-  if (current !== token) return;
+  if (readContent(path) !== token) return;
   const temp = tempSibling(path);
   try {
     renameSync(path, temp);
   } catch {
     return;
   }
-  const moved = readContent(temp);
-  if (moved !== token) {
-    try { linkSync(temp, path); } catch {}
-    try { unlinkSync(temp); } catch {}
-    return;
-  }
-  try { unlinkSync(temp); } catch {}
+  if (readContent(temp) !== token) return restoreTemp(temp, path);
+  discardTemp(temp);
 }
 
 /** Try once to acquire the lock, reclaiming a corrupt or dead-owner lock on the way. */
 export function tryAcquireLock(path: string, token: string): boolean {
   for (let attempt = 0; attempt < 4; attempt++) {
     const snapshot = inspectLock(path);
-    if (snapshot === undefined) {
-      if (createExclusive(path, token)) return true;
-      continue;
-    }
-    if (!snapshot.stale || !reclaimStaleLock(path, snapshot)) return false;
+    if (snapshot === undefined && createExclusive(path, token)) return true;
+    if (snapshot !== undefined && (!snapshot.stale || !reclaimStaleLock(path, snapshot))) return false;
   }
   return false;
 }

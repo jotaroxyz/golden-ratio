@@ -26,100 +26,70 @@ const amount = (totals: UsageTotals) => ({
 	messages: totals.messages.toLocaleString("en-US"),
 });
 
-export function cacheHitRate(stats: UsageStats): number | null {
-	const prompt = stats.allTime.input + stats.allTime.cacheRead;
-	return prompt > 0 ? stats.allTime.cacheRead / prompt : null;
-}
+const buildContext = (context: VariableContext, now: Date) => ({
+	...context,
+	now,
+	elapsed: Math.max(0, now.getTime() - context.startedAt),
+	allTime: amount(context.stats.allTime),
+	month: amount(context.stats.month),
+	week: amount(context.stats.week),
+	today: amount(context.stats.today),
+});
 
-function cacheHitPercent(stats: UsageStats): string {
+type Ready = ReturnType<typeof buildContext>;
+
+export const cacheHitRate = (stats: UsageStats): number | null =>
+	stats.allTime.input + stats.allTime.cacheRead > 0
+		? stats.allTime.cacheRead / (stats.allTime.input + stats.allTime.cacheRead)
+		: null;
+
+const cacheHitPercent = (stats: UsageStats): string => {
 	const rate = cacheHitRate(stats);
 	return rate === null ? "0%" : `${Math.round(rate * 100)}%`;
-}
+};
+
+const VARIABLES: Array<[name: string, description: string, value: (v: Ready) => string]> = [
+	["alltimeusage", "Total tokens ever recorded in your sessions", (v) => v.allTime.usage],
+	["alltimeusage_short", "Same, compact (1.24M)", (v) => v.allTime.usage_short],
+	["alltimecost", "All-time estimated cost", (v) => v.allTime.cost],
+	["alltimemessages", "Total assistant messages recorded", (v) => v.allTime.messages],
+	["monthlyusage", "Tokens in the last 30 days", (v) => v.month.usage],
+	["monthlyusage_short", "Tokens in the last 30 days, compact", (v) => v.month.usage_short],
+	["monthlycost", "Cost in the last 30 days", (v) => v.month.cost],
+	["weeklyusage", "Tokens in the last 7 days", (v) => v.week.usage],
+	["weeklyusage_short", "Tokens in the last 7 days, compact", (v) => v.week.usage_short],
+	["weeklycost", "Cost in the last 7 days", (v) => v.week.cost],
+	["dailyusage", "Tokens today", (v) => v.today.usage],
+	["dailyusage_short", "Tokens today, compact", (v) => v.today.usage_short],
+	["dailycost", "Cost today", (v) => v.today.cost],
+	["sessionusage", "Tokens in the running session", (v) => fullTokens(v.session.total)],
+	["sessionusage_short", "Tokens in the running session, compact", (v) => compactTokens(v.session.total)],
+	["sessioncost", "Cost of the running session", (v) => formatCost(v.session.cost)],
+	["sessions", "Total scanned session files", (v) => String(v.stats.sessions)],
+	["model", "Current model id", (v) => v.model || "none"],
+	["provider", "Current provider id", (v) => v.provider || "none"],
+	["project", "Name of the working folder", (v) => v.project],
+	["cwd", "Full working folder path", (v) => v.cwd],
+	["session", "Session id", (v) => v.sessionId || ""],
+	["sessionname", "Session name, if one was set", (v) => v.sessionName || ""],
+	["thinking", "Thinking level", (v) => v.thinking || "off"],
+	["processes", "Running Pi windows", (v) => String(v.processes ?? 1)],
+	["gitbranch", "Current git branch, or the short commit when detached", (v) => v.gitBranch || ""],
+	["monthname", "Current month name", (v) => v.now.toLocaleDateString(undefined, { month: "long" })],
+	["cachehitpercent", "All-time share of prompt tokens read from the cache", (v) => cacheHitPercent(v.stats)],
+	["streak", "Current consecutive active-day streak (e.g. 12d)", (v) => `${v.stats.streaks?.current ?? 0}d`],
+	["longeststreak", "Longest consecutive active-day streak", (v) => `${v.stats.streaks?.longest ?? 0}d`],
+	["contextpercent", "Context window used, in percent", (v) => v.context?.percent != null ? `${Math.round(v.context.percent)}%` : ""],
+	["contexttokens", "Context tokens in use", (v) => v.context?.tokens != null ? fullTokens(v.context.tokens) : ""],
+	["contextwindow", "Context window size", (v) => v.context && v.context.window > 0 ? compactTokens(v.context.window) : ""],
+	["elapsed", "Time since this Pi session started", (v) => formatDuration(v.elapsed)],
+	["date", "Today's date", (v) => v.now.toLocaleDateString()],
+	["time", "Current local time", (v) => clockTime(v.now)],
+];
+
+export const VARIABLE_INFO = VARIABLES.map(([name, description]) => ({ name, description }));
 
 export function buildVariables(context: VariableContext): Record<string, string> {
-	const { stats, session } = context;
-	const now = context.now ?? new Date();
-	const elapsed = Math.max(0, now.getTime() - context.startedAt);
-	const allTime = amount(stats.allTime);
-	const month = amount(stats.month);
-	const week = amount(stats.week);
-	const today = amount(stats.today);
-	const vars: Record<string, string> = {
-		alltimeusage: allTime.usage,
-		alltimeusage_short: allTime.usage_short,
-		alltimecost: allTime.cost,
-		alltimemessages: allTime.messages,
-		monthlyusage: month.usage,
-		monthlyusage_short: month.usage_short,
-		monthlycost: month.cost,
-		weeklyusage: week.usage,
-		weeklyusage_short: week.usage_short,
-		weeklycost: week.cost,
-		dailyusage: today.usage,
-		dailyusage_short: today.usage_short,
-		dailycost: today.cost,
-		sessionusage: fullTokens(session.total),
-		sessionusage_short: compactTokens(session.total),
-		sessioncost: formatCost(session.cost),
-		sessions: String(stats.sessions),
-		model: context.model || "none",
-		provider: context.provider || "none",
-		project: context.project,
-		cwd: context.cwd,
-		session: context.sessionId || "",
-		sessionname: context.sessionName || "",
-		thinking: context.thinking || "off",
-		processes: String(context.processes ?? 1),
-		gitbranch: context.gitBranch || "",
-		monthname: now.toLocaleDateString(undefined, { month: "long" }),
-		cachehitpercent: cacheHitPercent(stats),
-		streak: `${stats.streaks?.current ?? 0}d`,
-		longeststreak: `${stats.streaks?.longest ?? 0}d`,
-		contextpercent: context.context?.percent != null ? `${Math.round(context.context.percent)}%` : "",
-		contexttokens: context.context?.tokens != null ? fullTokens(context.context.tokens) : "",
-		contextwindow: context.context && context.context.window > 0 ? compactTokens(context.context.window) : "",
-		date: now.toLocaleDateString(),
-		time: clockTime(now),
-		elapsed: formatDuration(elapsed),
-	};
-	return vars;
+	const ready = buildContext(context, context.now ?? new Date());
+	return Object.fromEntries(VARIABLES.map(([name, , value]) => [name, value(ready)]));
 }
-
-export const VARIABLE_INFO: Array<{ name: string; description: string }> = [
-	{ name: "alltimeusage", description: "Total tokens ever recorded in your sessions" },
-	{ name: "alltimeusage_short", description: "Same, compact (1.24M)" },
-	{ name: "alltimecost", description: "All-time estimated cost" },
-	{ name: "alltimemessages", description: "Total assistant messages recorded" },
-	{ name: "monthlyusage", description: "Tokens in the last 30 days" },
-	{ name: "monthlyusage_short", description: "Tokens in the last 30 days, compact" },
-	{ name: "monthlycost", description: "Cost in the last 30 days" },
-	{ name: "weeklyusage", description: "Tokens in the last 7 days" },
-	{ name: "weeklyusage_short", description: "Tokens in the last 7 days, compact" },
-	{ name: "weeklycost", description: "Cost in the last 7 days" },
-	{ name: "dailyusage", description: "Tokens today" },
-	{ name: "dailyusage_short", description: "Tokens today, compact" },
-	{ name: "dailycost", description: "Cost today" },
-	{ name: "sessionusage", description: "Tokens in the running session" },
-	{ name: "sessionusage_short", description: "Tokens in the running session, compact" },
-	{ name: "sessioncost", description: "Cost of the running session" },
-	{ name: "sessions", description: "Total scanned session files" },
-	{ name: "model", description: "Current model id" },
-	{ name: "provider", description: "Current provider id" },
-	{ name: "project", description: "Name of the working folder" },
-	{ name: "cwd", description: "Full working folder path" },
-	{ name: "session", description: "Session id" },
-	{ name: "sessionname", description: "Session name, if one was set" },
-	{ name: "thinking", description: "Thinking level" },
-	{ name: "processes", description: "Running Pi windows" },
-	{ name: "gitbranch", description: "Current git branch, or the short commit when detached" },
-	{ name: "monthname", description: "Current month name" },
-	{ name: "cachehitpercent", description: "All-time share of prompt tokens read from the cache" },
-	{ name: "streak", description: "Current consecutive active-day streak (e.g. 12d)" },
-	{ name: "longeststreak", description: "Longest consecutive active-day streak" },
-	{ name: "contextpercent", description: "Context window used, in percent" },
-	{ name: "contexttokens", description: "Context tokens in use" },
-	{ name: "contextwindow", description: "Context window size" },
-	{ name: "elapsed", description: "Time since this Pi session started" },
-	{ name: "date", description: "Today's date" },
-	{ name: "time", description: "Current local time" },
-];

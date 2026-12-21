@@ -5,8 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { createBashqolOperations } from "./bash-process.ts";
-import type { BackgroundJob } from "./jobs.ts";
+import { createBashqolOperations, type BackgroundJob } from "./bash-process.ts";
 
 const unix = process.platform !== "win32";
 const linux = process.platform === "linux";

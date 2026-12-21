@@ -31,10 +31,7 @@ export interface ConfigSection<T> {
 
 const sections = new Map<ConfigSectionKey, ConfigSection<unknown>>();
 
-export function defineConfigSection<K extends ConfigSectionKey>(
-  key: K,
-  section: ConfigSection<ConfigSectionMap[K]>,
-): void {
+export function defineConfigSection<K extends ConfigSectionKey>(key: K, section: ConfigSection<ConfigSectionMap[K]>): void {
   sections.set(key, section);
 }
 
@@ -46,15 +43,13 @@ function schemaFor<K extends ConfigSectionKey>(key: K): ConfigSection<ConfigSect
 
 function parseConfigText(text: string | undefined, path: string): Config {
   if (text === undefined) return {};
-  let config: unknown;
   try {
-    config = JSON.parse(text);
+    const config: unknown = JSON.parse(text);
+    if (isRecord(config)) return config;
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(`invalid config: ${path}: ${reason}`, { cause: error });
+    throw new Error(`invalid config: ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
-  if (!isRecord(config)) throw new Error(`invalid config: ${path}`);
-  return config;
+  throw new Error(`invalid config: ${path}`);
 }
 
 export async function readConfig(): Promise<Config> {
@@ -66,69 +61,52 @@ export async function readSection<K extends ConfigSectionKey>(key: K): Promise<C
   return schemaFor(key).parse((await readConfig())[key]);
 }
 
-interface CachedDocument {
-  readonly path: string;
-  readonly signature: string;
-  readonly stamp: string;
-  readonly config: Config;
-}
-
-let documentCache: CachedDocument | undefined;
+let cache: { path: string; signature: string; stamp: string; config: Config } | undefined;
 
 function fileSignature(path: string): string | undefined {
   try {
     const info = statSync(path, { bigint: true });
     return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
 
 /**
- * Read a section and the content stamp of the same document snapshot. The parsed document and its
- * hash are cached by file stat signature so unchanged configs cost one stat instead of a full
- * read/parse/hash per poll.
+ * Read a section and the content stamp of one document snapshot; the parsed document and its hash cache by stat
+ * signature so unchanged configs cost one stat instead of read/parse/hash per poll.
  */
-export function readSectionSnapshotSync<K extends ConfigSectionKey>(
-  key: K,
-): { value: ConfigSectionMap[K]; stamp: string } {
+export function readSectionSnapshotSync<K extends ConfigSectionKey>(key: K) {
   const path = configPath();
   const signature = fileSignature(path);
-  let cached = documentCache;
-  if (cached?.path !== path || signature === undefined || cached.signature !== signature) {
-    const text = readTextFileSync(path);
-    if (text === undefined) return { value: schemaFor(key).parse(undefined), stamp: "" };
-    const config = parseConfigText(text, path);
-    const stamp = createHash("sha256").update(text).digest("hex");
-    if (signature !== undefined) {
-      cached = { path, signature, stamp, config };
-      documentCache = cached;
-    }
-    return { value: schemaFor(key).parse(config[key]), stamp };
+  if (cache && cache.path === path && signature !== undefined && cache.signature === signature) {
+    return { value: schemaFor(key).parse(cache.config[key]), stamp: cache.stamp };
   }
-  return { value: schemaFor(key).parse(cached.config[key]), stamp: cached.stamp };
+  const text = readTextFileSync(path);
+  if (text === undefined) return { value: schemaFor(key).parse(undefined), stamp: "" };
+  const config = parseConfigText(text, path);
+  const stamp = createHash("sha256").update(text).digest("hex");
+  if (signature !== undefined) cache = { path, signature, stamp, config };
+  return { value: schemaFor(key).parse(config[key]), stamp };
 }
 
-/**
- * Run a cross-process config transaction. The callback mutates the raw document and its result is
- * returned after the document is atomically written; a thrown error leaves config.json untouched.
- */
+/** Run a cross-process config transaction: the callback mutates the raw document and its result is returned after the atomic write; a throw leaves config.json untouched. */
 export async function withConfigTransaction<T>(run: (config: Record<string, unknown>) => Promise<T> | T): Promise<T> {
-  return await withPathMutationQueue(configPath(), () => withFileLock(`${configPath()}.lock`, async () => {
-    const config = await readConfig();
-    const result = await run(config);
-    await writeJsonFile(configPath(), config, 2);
-    documentCache = undefined;
-    return result;
-  }));
+  const path = configPath();
+  return await withPathMutationQueue(path, () =>
+    withFileLock(`${path}.lock`, async () => {
+      const config = await readConfig();
+      const result = await run(config);
+      await writeJsonFile(path, config, 2);
+      cache = undefined;
+      return result;
+    }));
 }
+
+type ConfigPatch = Record<string, unknown> | ((current: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>);
 
 /** Object patches merge into the section; a function patch returns the complete replacement section. */
-export async function updateConfig(
-  section: string,
-  patch: Record<string, unknown> | ((current: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>),
-): Promise<void> {
+export async function updateConfig(section: string, patch: ConfigPatch): Promise<void> {
   await withConfigTransaction(async (config) => {
     const stored = config[section];
     const current = isRecord(stored) ? stored : {};
@@ -136,14 +114,11 @@ export async function updateConfig(
   });
 }
 
-/**
- * Typed update through the section's schema. Object patches merge into the stored section and are
- * validated by parsing the result; function patches replace the section and serialize the new value.
- */
-export async function updateSection<K extends ConfigSectionKey>(
-  key: K,
-  update: Partial<ConfigSectionMap[K]> | ((current: ConfigSectionMap[K]) => ConfigSectionMap[K] | Promise<ConfigSectionMap[K]>),
-): Promise<ConfigSectionMap[K]> {
+type SectionUpdate<K extends ConfigSectionKey> = Partial<ConfigSectionMap[K]>
+  | ((current: ConfigSectionMap[K]) => ConfigSectionMap[K] | Promise<ConfigSectionMap[K]>);
+
+/** Typed update through the section schema: object patches merge and parse-validate; function patches replace and serialize the new value. */
+export async function updateSection<K extends ConfigSectionKey>(key: K, update: SectionUpdate<K>): Promise<ConfigSectionMap[K]> {
   const section = schemaFor(key);
   let result!: ConfigSectionMap[K];
   await updateConfig(key, async (stored) => {

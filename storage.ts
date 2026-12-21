@@ -5,21 +5,19 @@ import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { atomicWriteFile, atomicWriteFileSync } from "./fs.ts";
 import { lockToken, releaseLock, tryAcquireLock } from "./lock.ts";
 
+export { withFileMutationQueue as withPathMutationQueue };
+
 // A waiter outlives dead-owner lock recovery so a crashed holder's lock is reclaimed in one call.
 const LOCK_WAIT_MS = 10_000;
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * Serialize read-merge-write across processes with a token lock file. The in-process mutation queue
- * only covers this process; every read-merge-write section needs the cross-process lock too.
- */
+/** Serialize read-merge-write across processes with a token lock file; the in-process queue only covers this process, so every read-merge-write section needs this lock too. */
 export async function withFileLock<T>(lockPath: string, run: () => Promise<T>): Promise<T> {
   await mkdir(dirname(lockPath), { recursive: true });
   const token = lockToken();
   const deadline = Date.now() + LOCK_WAIT_MS;
   while (!tryAcquireLock(lockPath, token)) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${lockPath}`);
-    await sleep(5 + Math.random() * 15);
+    await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 15));
   }
   try {
     return await run();
@@ -28,47 +26,39 @@ export async function withFileLock<T>(lockPath: string, run: () => Promise<T>): 
   }
 }
 
-/** Serialize in-process mutations targeting the same path through the host file mutation queue. */
-export function withPathMutationQueue<T>(path: string, run: () => Promise<T>): Promise<T> {
-  return withFileMutationQueue(path, run);
+function rethrowUnlessMissing(error: unknown): undefined {
+  if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+  throw error;
 }
 
 /** Read UTF-8 text for an authoritative document: only a missing file reads as undefined. */
-export async function readTextFile(path: string): Promise<string | undefined> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
+export function readTextFile(path: string): Promise<string | undefined> {
+  return readFile(path, "utf8").catch(rethrowUnlessMissing);
 }
 
 export function readTextFileSync(path: string): string | undefined {
   try {
     return readFileSync(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
+    return rethrowUnlessMissing(error);
   }
 }
 
-/**
- * Read an authoritative JSON document. A missing file reads as undefined and a value that fails the
- * caller's validator is treated as absent, but unreadable files and malformed JSON throw instead of
- * masquerading as missing state.
- */
-export async function readJsonFile<T>(path: string, validate: (value: unknown) => value is T): Promise<T | undefined> {
-  const text = await readTextFile(path);
-  if (text === undefined) return undefined;
+function parseJson<T>(text: string, validate: (value: unknown) => value is T): T | undefined {
   const value: unknown = JSON.parse(text);
   return validate(value) ? value : undefined;
+}
+
+/** Authoritative JSON read: a missing file or invalid value is absent; unreadable files and malformed JSON throw instead of masquerading as missing state. */
+export async function readJsonFile<T>(path: string, validate: (value: unknown) => value is T): Promise<T | undefined> {
+  const text = await readTextFile(path);
+  return text === undefined ? undefined : parseJson(text, validate);
 }
 
 /** Read a disposable cache/snapshot: any read, parse, or validation failure is a cache miss. */
 export async function readCachedJsonFile<T>(path: string, validate: (value: unknown) => value is T): Promise<T | undefined> {
   try {
-    const value: unknown = JSON.parse(await readFile(path, "utf8"));
-    return validate(value) ? value : undefined;
+    return parseJson(await readFile(path, "utf8"), validate);
   } catch {
     return undefined;
   }
@@ -76,8 +66,7 @@ export async function readCachedJsonFile<T>(path: string, validate: (value: unkn
 
 export function readCachedJsonFileSync<T>(path: string, validate: (value: unknown) => value is T): T | undefined {
   try {
-    const value: unknown = JSON.parse(readFileSync(path, "utf8"));
-    return validate(value) ? value : undefined;
+    return parseJson(readFileSync(path, "utf8"), validate);
   } catch {
     return undefined;
   }
@@ -92,11 +81,14 @@ export function writeJsonFileSync(path: string, value: unknown): void {
   atomicWriteFileSync(path, `${JSON.stringify(value)}\n`);
 }
 
-const directoryEntries = (path: string) => readdir(path, { withFileTypes: true }).catch(() => []);
+interface DirectoryEntry {
+  stamp?: string;
+  value: unknown;
+}
 
 /** JSON records watched by inode/mtime signature so repeated reads skip unchanged files. */
 export class JsonDirectory {
-  private readonly cache = new Map<string, { stamp?: string; value: unknown }>();
+  private readonly cache = new Map<string, DirectoryEntry>();
   private readonly changed = new Set<string>();
   private scan = true;
   private watcher?: FSWatcher;
@@ -110,7 +102,9 @@ export class JsonDirectory {
     try {
       await mkdir(this.directory, { recursive: true });
       this.observe(await this.signature(this.directory));
-    } catch { /* directory metadata provides a fallback when watching is unavailable. */ }
+    } catch {
+      /* directory metadata provides a fallback when watching is unavailable. */
+    }
   }
 
   private observe(stamp: string | undefined): void {
@@ -132,9 +126,7 @@ export class JsonDirectory {
     watcher.on("error", () => {
       if (detach()) watcher.close();
     });
-    watcher.on("close", () => {
-      detach();
-    });
+    watcher.on("close", detach);
   }
 
   private flushScan(): boolean {
@@ -144,18 +136,17 @@ export class JsonDirectory {
     return true;
   }
 
-  async all(): Promise<Map<string, { stamp?: string; value: unknown }>> {
-    if (!this.closed) {
-      const scanned = this.flushScan();
-      const changed = new Set(this.changed);
-      this.changed.clear();
-      if (scanned) {
-        for (const entry of await directoryEntries(this.directory)) {
-          if (entry.isFile() && entry.name.endsWith(".json")) changed.add(entry.name);
-        }
+  async all(): Promise<Map<string, DirectoryEntry>> {
+    if (this.closed) return this.cache;
+    const scanned = this.flushScan();
+    const changed = new Set(this.changed);
+    this.changed.clear();
+    if (scanned) {
+      for (const entry of await readdir(this.directory, { withFileTypes: true }).catch(() => [])) {
+        if (entry.isFile() && entry.name.endsWith(".json")) changed.add(entry.name);
       }
-      await Promise.all([...changed].map((name) => this.load(name)));
     }
+    await Promise.all([...changed].map((name) => this.load(name)));
     return this.cache;
   }
 
@@ -169,13 +160,11 @@ export class JsonDirectory {
   }
 
   async remember(name: string, value: unknown): Promise<void> {
-    const stamp = await this.signature(join(this.directory, name));
-    this.cache.set(name, { stamp, value });
+    this.cache.set(name, { stamp: await this.signature(join(this.directory, name)), value });
   }
 
   forget(name: string): void {
-    this.cache.delete(name);
-    this.changed.delete(name);
+    for (const names of [this.cache, this.changed]) names.delete(name);
   }
 
   close(): void {
@@ -186,19 +175,15 @@ export class JsonDirectory {
 
   private async signature(path: string): Promise<string | undefined> {
     const info = await stat(path, { bigint: true }).catch(() => undefined);
-    if (!info || (!info.isDirectory() && !info.isFile())) return undefined;
+    if (!info?.isDirectory() && !info?.isFile()) return undefined;
     return `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}:${info.size}`;
-  }
-
-  private async read(path: string): Promise<unknown> {
-    try { return JSON.parse(await readFile(path, "utf8")) as unknown; } catch { return undefined; }
   }
 
   private async load(name: string): Promise<void> {
     const path = join(this.directory, name);
     const stamp = await this.signature(path);
-    const previous = this.cache.get(name);
-    if (previous && previous.stamp === stamp) return;
-    this.cache.set(name, { stamp, value: stamp === undefined ? undefined : await this.read(path) });
+    if (this.cache.get(name)?.stamp === stamp) return;
+    const value = stamp === undefined ? undefined : await readFile(path, "utf8").then((text) => JSON.parse(text) as unknown).catch(() => undefined);
+    this.cache.set(name, { stamp, value });
   }
 }

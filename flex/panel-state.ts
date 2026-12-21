@@ -4,92 +4,21 @@ import { emptyTotals } from "../session.ts";
 import type { FlexConfig } from "./config.ts";
 import type { ModelUsage } from "./usage-parser.ts";
 import type { ByPeriod, ProjectUsage, UsageStats } from "./usage-aggregate.ts";
-import { emptySessionReview, type SessionReview } from "./session-stats.ts";
+import { emptySessionReview } from "./session-stats.ts";
 import { buildVariables, VARIABLE_INFO, type VariableContext } from "./variables.ts";
 import { widgetLocalUrl } from "./widget.ts";
-
-export interface PanelModelRow extends ModelUsage {
-	model: string;
-}
-
-export interface PanelProjectRow extends ProjectUsage {
-	project: string;
-}
-
-export interface PanelWindowRow {
-	pid: number;
-	project: string;
-	branch: string;
-	model: string;
-	contextPercent: number | null;
-	sessionTokens: number;
-	sessionCost: number;
-	streaming: boolean;
-	selected: boolean;
-}
-
-export type PanelWidgetState = FlexConfig["widget"] & {
-	running: boolean;
-	error?: string;
-	snapshotAt?: number;
-	/** Loopback endpoint; swap the host for the tunnel host before pasting it into the widget site. */
-	url: string;
-};
-
-export type PanelStats = {
-	periods: Pick<UsageStats, "today" | "week" | "month" | "allTime">;
-	models: PanelModelRow[];
-	modelsByPeriod?: ByPeriod<PanelModelRow[]>;
-	modelCount: number;
-	projects: PanelProjectRow[];
-	projectsByPeriod?: ByPeriod<PanelProjectRow[]>;
-	projectCount: number;
-} & Omit<UsageStats, "today" | "week" | "month" | "allTime" | "models" | "modelsByPeriod" | "projects" | "projectsByPeriod" | "sessionReview">;
-
-export interface PanelState {
-	config: FlexConfig["presence"];
-	widget: PanelWidgetState;
-	usage: FlexConfig["usage"];
-	vars: Record<string, string>;
-	varInfo: typeof VARIABLE_INFO;
-	stats: PanelStats;
-	sessions: SessionReview;
-	presence: {
-		status: PresenceState;
-		error?: string;
-		startedAt: number;
-	};
-	meta: {
-		configPath: string;
-		cachePath: string;
-		sessionDirs: string[];
-		source: FlexConfig["source"];
-		processes: number;
-		isLocal: boolean;
-		selectedPid: number;
-		model?: string;
-		provider?: string;
-		project: string;
-		branch: string;
-		thinking?: string;
-		contextPercent: number | null;
-		sessionTokens: number;
-		sessionCost: number;
-		sessionName: string;
-		streaming: boolean;
-		startedAt: number;
-		windows: PanelWindowRow[];
-	};
-}
 
 const sortByTotal = <T extends { total: number }>(map: Record<string, T> | undefined): [string, T][] =>
 	Object.entries(map ?? {}).sort((a, b) => b[1].total - a[1].total);
 
-const sortModels = (map: Record<string, ModelUsage> | undefined): PanelModelRow[] =>
+const sortModels = (map: Record<string, ModelUsage> | undefined) =>
 	sortByTotal(map).map(([model, usage]) => ({ model, ...usage }));
 
-const sortProjects = (map: Record<string, ProjectUsage> | undefined): PanelProjectRow[] =>
+const sortProjects = (map: Record<string, ProjectUsage> | undefined) =>
 	sortByTotal(map).map(([project, usage]) => ({ ...usage, project: usage.label || project }));
+
+const periodRows = <T, R>(byPeriod: ByPeriod<T> | undefined, map: (value: T) => R, allTime: R): ByPeriod<R> | undefined =>
+	byPeriod && { today: map(byPeriod.today), week: map(byPeriod.week), month: map(byPeriod.month), allTime };
 
 export function buildPanelState(input: {
 	config: FlexConfig;
@@ -106,36 +35,41 @@ export function buildPanelState(input: {
 	configPath: string;
 	cachePath: string;
 	sessionDirs: string[];
-}): PanelState {
+}) {
 	const { config, stats, processes, selected, local, localContext, cwd } = input;
-	const vars = buildVariables(
-		localContext ?? {
-			stats,
-			model: selected?.model,
-			provider: selected?.provider,
-			project: selected?.project || (cwd ? basename(cwd) : ""),
-			cwd: selected?.cwd || cwd || "",
-			sessionId: selected?.sessionId,
-			sessionName: selected?.sessionName,
-			session: { ...emptyTotals(), total: selected?.sessionTokens ?? 0, cost: selected?.sessionCost ?? 0 },
-			context: selected ? { tokens: null, percent: selected.contextPercent, window: 0 } : undefined,
-			thinking: selected?.thinking,
-			gitBranch: selected?.branch,
-			processes: processes.length,
-			startedAt: selected?.startedAt ?? input.startOfSession,
-		},
-	);
-	const {
-		today, week, month, allTime,
-		models: modelMap,
-		modelsByPeriod,
-		projects: projectMap,
-		projectsByPeriod,
-		sessionReview,
-		...metrics
-	} = stats;
+	const fallbackContext: VariableContext = {
+		stats,
+		model: selected?.model,
+		provider: selected?.provider,
+		project: selected?.project || (cwd ? basename(cwd) : ""),
+		cwd: selected?.cwd || cwd || "",
+		sessionId: selected?.sessionId,
+		sessionName: selected?.sessionName,
+		session: { ...emptyTotals(), total: selected?.sessionTokens ?? 0, cost: selected?.sessionCost ?? 0 },
+		context: selected ? { tokens: null, percent: selected.contextPercent, window: 0 } : undefined,
+		thinking: selected?.thinking,
+		gitBranch: selected?.branch,
+		processes: processes.length,
+		startedAt: selected?.startedAt ?? input.startOfSession,
+	};
+	const vars = buildVariables(localContext ?? fallbackContext);
+
+	const { today, week, month, allTime, models: modelMap, modelsByPeriod, projects: projectMap, projectsByPeriod, sessionReview, ...metrics } = stats;
 	const models = sortModels(modelMap);
 	const projects = sortProjects(projectMap);
+
+	const windows = [...processes].sort((a, b) => b.lastActivity - a.lastActivity || b.sessionTokens - a.sessionTokens).map((entry) => ({
+		pid: entry.pid,
+		project: entry.project,
+		branch: entry.branch,
+		model: entry.model,
+		contextPercent: entry.contextPercent,
+		sessionTokens: entry.sessionTokens,
+		sessionCost: entry.sessionCost,
+		streaming: !!entry.streaming,
+		selected: entry.pid === selected?.pid,
+	}));
+
 	return {
 		config: config.presence,
 		widget: {
@@ -143,6 +77,7 @@ export function buildPanelState(input: {
 			running: input.widgetStatus?.running ?? false,
 			error: input.widgetStatus?.error,
 			snapshotAt: input.widgetStatus?.snapshotAt,
+			/** Loopback endpoint; swap the host for the tunnel host before pasting it into the widget site. */
 			url: config.widget.key ? widgetLocalUrl(config.widget.port, config.widget.key) : "",
 		},
 		usage: config.usage,
@@ -151,24 +86,10 @@ export function buildPanelState(input: {
 		stats: {
 			periods: { today, week, month, allTime },
 			models,
-			modelsByPeriod: modelsByPeriod
-				? {
-						today: sortModels(modelsByPeriod.today),
-						week: sortModels(modelsByPeriod.week),
-						month: sortModels(modelsByPeriod.month),
-						allTime: models,
-					}
-				: undefined,
+			modelsByPeriod: periodRows(modelsByPeriod, sortModels, models),
 			modelCount: models.length,
 			projects,
-			projectsByPeriod: projectsByPeriod
-				? {
-						today: sortProjects(projectsByPeriod.today),
-						week: sortProjects(projectsByPeriod.week),
-						month: sortProjects(projectsByPeriod.month),
-						allTime: projects,
-					}
-				: undefined,
+			projectsByPeriod: periodRows(projectsByPeriod, sortProjects, projects),
 			projectCount: projects.length,
 			...metrics,
 		},
@@ -197,19 +118,13 @@ export function buildPanelState(input: {
 			sessionName: selected?.sessionName ?? "",
 			streaming: Boolean(selected?.streaming),
 			startedAt: selected?.startedAt ?? input.startOfSession,
-			windows: [...processes]
-				.sort((a, b) => b.lastActivity - a.lastActivity || b.sessionTokens - a.sessionTokens)
-				.map((entry) => ({
-					pid: entry.pid,
-					project: entry.project,
-					branch: entry.branch,
-					model: entry.model,
-					contextPercent: entry.contextPercent,
-					sessionTokens: entry.sessionTokens,
-					sessionCost: entry.sessionCost,
-					streaming: !!entry.streaming,
-					selected: entry.pid === selected?.pid,
-				})),
+			windows,
 		},
 	};
 }
+
+export type PanelState = ReturnType<typeof buildPanelState>;
+
+export type PanelModelRow = PanelState["stats"]["models"][number];
+
+export type PanelProjectRow = PanelState["stats"]["projects"][number];

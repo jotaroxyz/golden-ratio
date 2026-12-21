@@ -15,7 +15,7 @@ import { InteractiveThemeController } from "../node_modules/@earendil-works/pi-c
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
 import piutify, { footerLine, footerShimmer } from "./index.ts";
-import { TerminalCanvas } from "./canvas.ts";
+import { TerminalCanvas } from "./session-service.ts";
 import { installThinCursor, PiutifyEditor } from "./editor.ts";
 
 initTheme("dark");

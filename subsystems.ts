@@ -24,10 +24,8 @@ export const SUBSYSTEMS: readonly Subsystem[] = [
 ];
 
 /**
- * The bundle composition root. It constructs the shared runtime capabilities once and hands the
- * same explicit runtime to each subsystem in manifest order. Subsystems never discover shared
- * capabilities through module state; session-scoped resources are owned and released by each
- * subsystem from that runtime's session events.
+ * Composition root: construct shared runtime capabilities once and hand the same runtime to each subsystem in
+ * manifest order; session-scoped resources are owned and released through runtime session events.
  */
 export function initSubsystems(pi: ExtensionAPI): PluginRuntime {
   const runtime = createRuntime(pi);

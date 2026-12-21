@@ -1,43 +1,18 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createSessionRuntime, type SessionRuntime } from "../session-facts.ts";
+import {createSessionRuntime, type SessionRuntime} from "../session-facts.ts";
 import type { Subsystem } from "../subsystems.ts";
-import { PiutifyActions } from "./actions.ts";
-import { registerPiutifySettings } from "./commands.ts";
-import { PiutifyConfigStore } from "./config.ts";
-import { SidebarProjects } from "./projects.ts";
-import { SessionService } from "./session-service.ts";
-import { SidebarService } from "./sidebar-service.ts";
-import { TerminalService } from "./terminal-service.ts";
-import { registerToolReceipts } from "./tools.ts";
+import {SessionService} from "./session-service.ts";
 
 export type { PiutifyConfig } from "./config.ts";
-export { footerLine, footerShimmer } from "./footer.ts";
+export { footerLine, footerShimmer } from "./session-service.ts";
 
 export default function piutify(pi: ExtensionAPI): void {
   installPiutify(createSessionRuntime(pi));
 }
 
 export function installPiutify(runtime: SessionRuntime): void {
-  const { pi, facts, scope } = runtime;
-  const wiring: { session?: SessionService } = {};
-  const config = new PiutifyConfigStore((error) => { wiring.session?.reportError(error); });
-  registerToolReceipts(pi, () => config.cached().toolPreviews);
-
-  const terminal = new TerminalService();
-  const projects = new SidebarProjects();
-  const actions = new PiutifyActions({ pi, projects, session: facts });
-  const sidebar = new SidebarService({
-    projects,
-    config: () => config.cached(),
-    active: () => wiring.session?.context() !== undefined,
-    theme: () => wiring.session!.getRenderTheme(),
-    getTui: () => terminal.tui,
-    dispatch: (action) => { wiring.session?.dispatch(action); },
-  });
-  const session = new SessionService({ pi, facts, config, projects, terminal, sidebar, actions });
-  wiring.session = session;
-  registerPiutifySettings({ pi, config, sidebar, session, terminal });
-  scope.onDispose(() => session.dispose());
+  const session = new SessionService(runtime.pi, runtime.facts);
+  runtime.scope.onDispose(() => session.dispose());
 }
 
 export const subsystem: Subsystem = { id: "piutify", init: (runtime) => installPiutify(runtime) };

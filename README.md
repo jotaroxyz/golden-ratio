@@ -36,6 +36,8 @@ To add a subsystem, export its descriptor from its entry module and add it to `S
 | `/persona` | select the main-agent persona; `/persona <name>` applies one, `none` clears it |
 | `/subagents` | view, resume, or interrupt subagents |
 | `/jobs` | list background jobs; `/jobs kill [pid]` terminates them |
+| `/copy` | choose a previous user or assistant message and copy it to the clipboard |
+| `/continue` | resume the last run without adding a user message |
 | `/system-prompt` | open the system prompt workbench |
 | `ctrl+shift+b` | focus or unfocus the piutify sidebar, enabling it if needed |
 

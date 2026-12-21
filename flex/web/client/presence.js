@@ -1,73 +1,88 @@
 // @ts-check
-/** @import { FlexEnv, PresenceForm, WidgetForm } from './client.js' */
-/** @import { createStore } from './state.js' */
-/** @typedef {ReturnType<typeof import("./ui.js").createUi>} Ui */
+/** @import { PageContext, DashboardPage, PresenceForm, WidgetForm } from "./client.js" */
 import { clock } from "./format.js";
 
-/** @typedef {ReturnType<typeof createStore>} Store */
 /** @type {Record<number, string>} */
 const ACTIVITY_VERB = { 0: "playing", 2: "listening to", 3: "watching", 5: "competing in" };
 
-/**
- * @param {{ env: FlexEnv; store: Store; ui: Ui; readForm: () => PresenceForm }} ctx
- */
-export function createPresence(ctx) {
-	const { store, ui, readForm } = ctx;
-	const { $, el, edit, substitute } = ui;
+/** @param {PageContext} ctx @returns {DashboardPage} */
+export function createPresencePage(ctx) {
+	const { env, store, ui } = ctx;
+	const { $, el, edit, substitute, flush, onRadios } = ui;
 
+	/** @returns {PresenceForm} */
+	const readForm = () => {
+		const entries = ui.fields.flatMap((field) => field.dataset.key ? [[field.dataset.key, field.type === "checkbox" ? field.checked : field.value]] : []);
+		const form = /** @type {Record<string, unknown>} */ (Object.fromEntries(entries));
+		form.updateIntervalSec = Number(form.updateIntervalSec) || 20;
+		form.activityType = Number(ui.radios.find((radio) => radio.checked)?.value) || 0;
+		form.buttons = [{ label: $("btn1Label").value, url: $("btn1Url").value }, { label: $("btn2Label").value, url: $("btn2Url").value }]
+			.filter((button) => button.label.trim() && button.url.trim());
+		return /** @type {PresenceForm} */ (/** @type {unknown} */ (form));
+	};
+
+	/** @param {Partial<PresenceForm> | undefined} config */
+	const writeForm = (config) => {
+		const values = /** @type {Record<string, unknown>} */ (config ?? {});
+		for (const field of ui.fields) {
+			const key = field.dataset.key;
+			if (!key) continue;
+			const value = values[key];
+			if (field.type === "checkbox") field.checked = value === true;
+			else field.value = typeof value === "string" ? value : value == null ? "" : String(value);
+		}
+		for (const radio of ui.radios) radio.checked = String(values.activityType ?? 0) === radio.value;
+		const buttons = Array.isArray(values.buttons) ? /** @type {Partial<PresenceForm["buttons"][number]>[]} */ (values.buttons) : [];
+		const [first, second] = buttons;
+		/** @type {readonly (readonly ["btn1Label" | "btn1Url" | "btn2Label" | "btn2Url", string | undefined])[]} */
+		const buttonValues = [["btn1Label", first?.label], ["btn1Url", first?.url], ["btn2Label", second?.label], ["btn2Url", second?.url]];
+		for (const [id, value] of buttonValues) $(id).value = value || "";
+	};
+
+	const showElapsed = ui.fields.find((field) => field.dataset.key === "showElapsed");
 	const renderPresence = () => {
 		const presence = store.panel?.presence;
 		const status = presence?.status || "off";
-		$("presence-pill").className = `pill ${status}`;
+		Object.assign($("presence-pill"), { className: `pill ${status}`, title: presence?.error || "" });
 		$("presence-text").textContent = `presence ${status}`;
-		$("presence-pill").title = presence?.error || "";
 		$("presence-error").textContent = presence?.error || "";
 	};
 
 	/** @param {HTMLElement} node */
 	const flash = (node) => {
 		node.classList.remove("flash");
-		void node.offsetWidth;
-		node.classList.add("flash");
+		flush(node, "flash");
 	};
 
 	/** @param {string} source */
 	const renderPreview = (source) => {
 		const presence = readForm();
-		/** @param {unknown} template */
-		const field = (template) => {
+		/** @param {unknown} template */ const field = (template) => {
 			const value = substitute(template);
 			return value.length >= 2 ? value : "";
 		};
-		const details = field(presence.details);
-		const stateLine = field(presence.state);
+		const [details, stateLine] = [field(presence.details), field(presence.state)];
+
 		$("preview-details").textContent = details || "\u00a0";
 		$("preview-state").textContent = stateLine || "\u00a0";
-		const activityType = Number(presence.activityType) || 0;
-		$("preview-verb").textContent = ACTIVITY_VERB[activityType] || "playing";
+		$("preview-verb").textContent = ACTIVITY_VERB[Number(presence.activityType) || 0] || "playing";
 		$("preview-time").textContent = presence.showElapsed ? elapsed() : "";
 
 		const assetsBox = $("preview-assets");
 		assetsBox.textContent = "";
-		const largeImg = substitute(presence.largeImage, 256);
-		const smallImg = substitute(presence.smallImage, 256);
+		const [largeImg, smallImg] = [substitute(presence.largeImage, 256), substitute(presence.smallImage, 256)];
 		if (largeImg) assetsBox.append(el("span", "preview-asset", `large: ${largeImg}`));
 		if (smallImg) assetsBox.append(el("span", "preview-asset", `small: ${smallImg}`));
 
-		const presenceButtons = presence.buttons;
-		const buttons = presenceButtons
-			.map((button) => ({ label: substitute(button.label, 32), url: substitute(button.url, 512) }))
-			.filter((button) => button.label && /^https?:\/\/\S+$/i.test(button.url))
-			.slice(0, 2);
+		const buttons = presence.buttons.map((button) => ({ label: substitute(button.label, 32), url: substitute(button.url, 512) }))
+			.filter((button) => button.label && /^https?:\/\/\S+$/i.test(button.url)).slice(0, 2);
+
 		const row = $("preview-buttons");
-		row.textContent = "";
-		for (const button of buttons) row.append(el("span", "", button.label));
+		row.replaceChildren(...buttons.map((button) => el("span", "", button.label)));
 		row.style.display = buttons.length ? "flex" : "none";
 		$("preview-empty").style.display = buttons.length || details || stateLine ? "none" : "block";
-
-		const callout = $("client-callout");
-		callout.textContent = "";
-		if (presence.enabled && !presence.clientId.trim()) callout.append(el("p", "callout", "presence stays off until you add a Discord application id."));
+		const callout = presence.enabled && !presence.clientId.trim() ? [el("p", "callout", "presence stays off until you add a Discord application id.")] : [];
+		$("client-callout").replaceChildren(...callout);
 
 		if (source === "state") {
 			if (store.shown.details && store.shown.details !== details) flash($("preview-details"));
@@ -77,47 +92,37 @@ export function createPresence(ctx) {
 	};
 
 	const elapsed = () => {
-		const start = store.panel?.presence?.startedAt || Date.now();
-		const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
-		const h = Math.floor(seconds / 3600);
-		const m = Math.floor((seconds % 3600) / 60);
-		return `${h}:${String(m).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+		const seconds = Math.max(0, Math.floor((Date.now() - (store.panel?.presence?.startedAt || Date.now())) / 1000));
+		return `${Math.floor(seconds / 3600)}:${String(Math.floor((seconds % 3600) / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
 	};
 
 	const renderChips = () => {
 		const box = $("chips");
-		box.textContent = "";
 		/** @type {Array<{ name: string; description: string }>} */
 		const varInfo = store.panel?.varInfo ?? [];
 		const info = new Map(varInfo.map((entry) => /** @type {[string, string]} */ ([entry.name, entry.description])));
-		const names = [...new Set([...varInfo.map((entry) => entry.name), ...Object.keys(store.panel?.vars || {})])];
-		for (const name of names) {
+		box.replaceChildren(...[...new Set([...varInfo.map((entry) => entry.name), ...Object.keys(store.panel?.vars || {})])].map((name) => {
 			const chip = el("button", "chip", `{{${name}}}`);
-			chip.type = "button";
-			chip.title = info.get(name) || `current value: ${store.panel?.vars?.[name] ?? ""}`;
+			Object.assign(chip, { type: "button", title: info.get(name) || `current value: ${store.panel?.vars?.[name] ?? ""}` });
 			chip.addEventListener("click", () => insert(`{{${name}}}`));
-			box.append(chip);
-		}
+			return chip;
+		}));
 	};
 
 	/** @param {string} text */
 	const insert = (text) => {
-		const target = store.lastTarget && ctx.env.document.body.contains(store.lastTarget) ? store.lastTarget : $("details");
-		const start = target.selectionStart ?? target.value.length;
-		const end = target.selectionEnd ?? target.value.length;
+		const target = store.lastTarget && env.document.body.contains(store.lastTarget) ? store.lastTarget : $("details");
+		const [start, end] = [target.selectionStart ?? target.value.length, target.selectionEnd ?? target.value.length];
 		target.value = target.value.slice(0, start) + text + target.value.slice(end);
 		target.focus();
-		target.selectionStart = target.selectionEnd = start + text.length;
+		const caret = start + text.length;
+		Object.assign(target, { selectionStart: caret, selectionEnd: caret });
 		edit();
 		renderPreview("input");
 	};
 
 	/** @returns {WidgetForm} */
-	const readWidget = () => ({
-		enabled: $("widget-enabled").checked,
-		port: Number($("widget-port").value) || 8787,
-		key: $("widget-key").value.trim(),
-	});
+	const readWidget = () => ({ enabled: $("widget-enabled").checked, port: Number($("widget-port").value) || 8787, key: $("widget-key").value.trim() });
 
 	/** @param {Partial<WidgetForm> | undefined} widget */
 	const writeWidgetForm = (widget) => {
@@ -130,15 +135,64 @@ export function createPresence(ctx) {
 	const renderWidget = () => {
 		const widget = store.panel?.widget;
 		$("widget-url").value = widget?.url || "";
-		const snapshotAt = widget?.snapshotAt;
-		$("widget-status").textContent = !widget || !widget.enabled
-			? "off"
-			: widget.error
-				? `error: ${widget.error}`
-				: widget.running
-					? (snapshotAt ? `running · snapshot ${clock(snapshotAt)}` : "running · snapshot pending")
-					: "starting";
+		let status = "off";
+		if (widget?.enabled) {
+			status = widget.error ? `error: ${widget.error}`
+				: widget.running ? (widget.snapshotAt ? `running · snapshot ${clock(widget.snapshotAt)}` : "running · snapshot pending")
+				: "starting";
+		}
+		$("widget-status").textContent = status;
 	};
 
-	return { renderPresence, renderPreview, elapsed, renderChips, readWidget, writeWidgetForm, renderWidget };
+	/** @param {Element} target @param {() => void} handler */
+	const onEdit = (target, handler) => {
+		for (const type of ["input", "change"]) target.addEventListener(type, handler);
+	};
+
+	return {
+		id: "presence",
+		label: "presence",
+		title: "Discord rich presence",
+		hash: "#presence",
+		viewId: "page-presence",
+		render() {
+			for (const renderFn of [renderPresence, renderWidget, renderChips, () => renderPreview("state")]) renderFn();
+		},
+		bind() {
+			const onFieldEdit = () => {
+				ui.edit();
+				renderPreview("input");
+			};
+			for (const field of ui.fields) onEdit(field, onFieldEdit);
+			onRadios(ui.radios, (radio) => {
+				ui.syncSegInk(radio.closest(".seg"), true);
+				ui.edit();
+				renderPreview("input");
+			});
+			for (const target of ui.targets) target.addEventListener("focus", () => (store.lastTarget = target));
+			const onWidgetEdit = () => ui.edit();
+			for (const id of /** @type {const} */ (["widget-enabled", "widget-port", "widget-key"])) onEdit($(id), onWidgetEdit);
+			$("widget-url").addEventListener("click", () => $("widget-url").select());
+			/** @param {() => Promise<void>} work */
+			const attempt = (work) => work().catch(ctx.reportError);
+			$("widget-regenerate").addEventListener("click", () => attempt(async () => {
+				const result = await ctx.api.widget({ action: "regenerate" });
+				if (result.ok === false) throw new Error(result.error || "could not rotate the key");
+				if (result.key) $("widget-key").value = result.key;
+				await ctx.loadState(store.dirty);
+			}));
+			$("reconnect").addEventListener("click", () => attempt(async () => {
+				await ctx.api.reconnect();
+				env.setTimeout(() => void ctx.loadState(store.dirty).catch(() => {}), 1500);
+			}));
+		},
+		writeConfig(panel) {
+			writeForm(panel.config);
+			writeWidgetForm(panel.widget);
+		},
+		readConfig() { return { presence: readForm(), widget: readWidget() }; },
+		tick() {
+			if (showElapsed?.checked) $("preview-time").textContent = elapsed();
+		},
+	};
 }

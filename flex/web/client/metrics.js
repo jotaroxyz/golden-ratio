@@ -1,18 +1,14 @@
 // @ts-check
-/** @import { Period } from './client.js' */
-/** @import { SessionScopeId } from '../../session-stats.ts' */
-/** @typedef {readonly ["cacheRead" | "input" | "output" | "cacheWrite" | "reasoning", string, string]} MixEntry */
+/** @import { Period } from "./client.js" */
+/** @import { SessionScopeId } from "../../session-stats.ts" */
 import { num } from "./format.js";
 
+/** @typedef {readonly ["cacheRead" | "input" | "output" | "cacheWrite" | "reasoning", string, string]} MixEntry */
 /** @typedef {{ key: Period; label: string; description: string; range: { left: string; right: string; empty: string; unit: "hour" | "day" } }} PeriodDefinition */
-
-/** @type {PeriodDefinition} */
-const ALL_TIME = {
-	key: "allTime",
-	label: "all time",
-	description: "all time",
+const ALL_TIME = /** @type {PeriodDefinition} */ ({
+	key: "allTime", label: "all time", description: "all time",
 	range: { left: "start", right: "today", empty: "no activity recorded", unit: "day" },
-};
+});
 
 /** @type {readonly PeriodDefinition[]} */
 export const PERIODS = [
@@ -60,15 +56,11 @@ export const promptTokenCount = (totals) => {
 /** @param {object | null | undefined} totals */
 export const cacheHitRate = (totals) => {
 	const prompt = promptTokenCount(totals);
-	const source = /** @type {Record<string, unknown>} */ (totals ?? {});
-	return prompt > 0 ? (num(source.cacheRead) / prompt) * 100 : 0;
+	return prompt > 0 ? (num((/** @type {Record<string, unknown>} */ (totals ?? {})).cacheRead) / prompt) * 100 : 0;
 };
 
 /** @param {unknown} value @param {unknown} total */
-export const sharePercent = (value, total) => {
-	const denominator = num(total);
-	return denominator > 0 ? Math.round((num(value) / denominator) * 100) : 0;
-};
+export const sharePercent = (value, total) => num(total) > 0 ? Math.round((num(value) / num(total)) * 100) : 0;
 
 /** @type {readonly (readonly [SessionScopeId, string])[]} */
 export const SESSION_TIME_META = PERIODS.map((entry) => /** @type {readonly [SessionScopeId, string]} */ ([entry.key, entry.label]));
@@ -80,5 +72,4 @@ export const SESSION_COUNT_META = [
 	["last90", "last 90 sessions"],
 ];
 
-/** @type {Map<string, string>} */
 export const SESSION_SCOPE_META = new Map(/** @type {readonly (readonly [string, string])[]} */ ([...SESSION_TIME_META, ...SESSION_COUNT_META]));

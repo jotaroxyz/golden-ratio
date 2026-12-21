@@ -4,105 +4,95 @@ export interface ShellEditSummary {
   removed?: number;
 }
 
-type Count = "added" | "removed";
-
-function lines(text: string): number {
-  text = text.replace(/\r\n?/g, "\n");
-  return text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
-}
-
-function count(summary: ShellEditSummary, key: Count, text: string | undefined): void {
-  if (text !== undefined) summary[key] = (summary[key] ?? 0) + lines(text);
+function count(summary: ShellEditSummary, key: "added" | "removed", text: string | undefined): void {
+  if (text !== undefined) {
+    summary[key] = (summary[key] ?? 0) + (text.match(/\r\n|\r|\n/g)?.length ?? 0) + (/[^\r\n]$/.test(text) ? 1 : 0);
+  }
 }
 
 function onlyPath(values: Iterable<string | undefined>): string | undefined {
   const unique = new Set(values);
-  const [path] = unique;
-  return unique.size === 1 ? path : undefined;
+  return unique.size === 1 ? unique.values().next().value : undefined;
 }
 
 function merge(summaries: ShellEditSummary[]): ShellEditSummary | undefined {
-  if (!summaries.length) return undefined;
-  const result: ShellEditSummary = {};
-  const path = onlyPath(summaries.map((s) => s.path));
-  if (path !== undefined) result.path = path;
+  const path = onlyPath(summaries.map(({ path }) => path));
+  const result: ShellEditSummary = path === undefined ? {} : { path };
   for (const summary of summaries) {
-    for (const key of ["added", "removed"] as const) {
-      if (summary[key] !== undefined) result[key] = (result[key] ?? 0) + summary[key];
-    }
+    if (summary.added !== undefined) result.added = (result.added ?? 0) + summary.added;
+    if (summary.removed !== undefined) result.removed = (result.removed ?? 0) + summary.removed;
   }
-  return result;
+  return summaries.length ? result : undefined;
 }
 
-function unescape(text: string): string {
-  const escapes: Record<string, string> = { n: "\n", r: "\r", t: "\t", "\n": "", "\r\n": "" };
-  return text.replace(/\\(\r\n|[\s\S])/g, (_match: string, escaped: string) => escapes[escaped] ?? escaped);
-}
+const ESCAPES: Record<string, string> = { n: "\n", r: "\r", t: "\t", "\n": "", "\r\n": "" };
+const unescape = (text: string) => text.replace(/\\(\r\n|[\s\S])/g, (_match, escaped: string) => ESCAPES[escaped] ?? escaped);
 
-// hide strings and comments before looking for script operations.
-function mask(source: string, python: boolean): { code: string; values: Map<string, string | undefined> } {
-  const tokens = python ? /#[^\n]*|(?:\b([bruf]{1,2}))?("""|'''|["'])/gi : /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(["'`])/g;
-  const values = new Map<string, string | undefined>();
-  const parts: string[] = [];
-  let cursor = 0;
-  for (let match; (match = tokens.exec(source));) {
-    parts.push(source.slice(cursor, match.index));
-    const quote = match[python ? 2 : 1];
-    cursor = tokens.lastIndex;
-    if (!quote) continue;
-    const start = cursor;
-    while (cursor < source.length && !source.startsWith(quote, cursor)) {
-      cursor += source[cursor] === "\\" ? 2 : 1;
-    }
-    const body = source.slice(start, cursor);
-    const prefix = python ? (match[1] ?? "").toLowerCase() : "";
-    const token = `§${values.size}`;
-    const dynamic = cursor >= source.length || prefix.includes("f") || (quote === "`" && body.includes("${"));
-    values.set(token, dynamic ? undefined : prefix.includes("r") ? body : unescape(body));
-    parts.push(token);
-    cursor = Math.min(source.length, cursor + quote.length);
-    tokens.lastIndex = cursor;
-  }
-  parts.push(source.slice(cursor));
-  return { code: parts.join(""), values };
-}
-
-// strings are masked; only balance argument brackets, without interpreting expressions.
-function argumentsAt(code: string, start: number): { args: string[]; end: number } {
+// Strings are masked; only balance argument brackets, without interpreting expressions.
+function argumentsAt(code: string, start: number) {
   const args: string[] = [];
-  let depth = 0;
-  let cursor = start;
+  const state = { depth: 0, cursor: start };
   for (let index = start; index < code.length; index++) {
-    const char = code[index];
-    if (char === ")" && depth === 0) return { args: [...args, code.slice(cursor, index).trim()], end: index + 1 };
-    if (char === "," && depth === 0) {
-      args.push(code.slice(cursor, index).trim());
-      cursor = index + 1;
-    } else if (char === "(" || char === "[" || char === "{") depth++;
-    else if (char === ")" || char === "]" || char === "}") depth--;
+    if (state.depth === 0 && (code[index] === "," || code[index] === ")")) {
+      args.push(code.slice(state.cursor, index).trim());
+      state.cursor = index + 1;
+      if (code[index] === ")") return { args, end: state.cursor };
+    } else state.depth += "([{".includes(code[index] ?? "") ? 1 : ")]}".includes(code[index] ?? "") ? -1 : 0;
   }
   return { args: [], end: code.length };
 }
 
 function scriptSummary(source: string, python: boolean): ShellEditSummary | undefined {
-  const { code, values } = mask(source, python);
+  // Hide strings and comments before looking for script operations.
+  const tokens = python
+    ? /#[^\n]*|(?:\b([bruf]{1,2}))?("""|'''|["'])((?:\\[\s\S]|(?!\2)[\s\S])*?)(?:(\2)|$)/gi
+    : /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(["'`])((?:\\[\s\S]|(?!\1)[\s\S])*?)(?:(\1)|$)/g;
+  const values = new Map<string, string | undefined>();
+  const code = source.replace(tokens, (match, ...groups: (string | undefined)[]) => {
+    if (match[0] === "#" || match[0] === "/") return "";
+    const quote = String(python ? groups[1] : groups[0]);
+    const body = String(python ? groups[2] : groups[1]);
+    const prefix = python ? (groups[0] ?? "").toLowerCase() : "";
+    const token = `§${values.size}`;
+    values.set(
+      token,
+      (python ? groups[3] : groups[2]) === undefined || prefix.includes("f") || (quote === "`" && body.includes("${"))
+        ? undefined
+        : prefix.includes("r")
+          ? body
+          : unescape(body),
+    );
+    return token;
+  });
+
   const handles = new Map<string, string | undefined>();
   const targets = new Set<string | undefined>();
   const result: ShellEditSummary = {};
-  const value = (expression: string | undefined): string | undefined => {
-    const text = expression?.trim() ?? "";
-    const path = /^(?:pathlib\.)?Path\s*\(\s*([^()]*)\s*\)$/.exec(text);
-    return values.get(path ? (path[1] ?? "").trim() : text);
+  const value = (expression: string | undefined) =>
+    values.get(
+      /^(?:pathlib\.)?Path\s*\(\s*([^()]*)\s*\)$/.exec(expression?.trim() ?? "")?.[1]?.trim() ?? expression?.trim() ?? "",
+    );
+  const record = (path: string | undefined, added: string | undefined) => {
+    targets.add(path);
+    count(result, "added", added);
   };
-  const calls = /\b([A-Za-z_$][\w$]*)\s*(?:[+*/%-]=|=(?!=))[ \t]*|(?:(\b(?:pathlib\.)?Path\s*\([^()]*\)|\bopen\s*\([^()]*\)|§\d+|\b[\w$]+(?:\.promises)?)\s*)?\.\s*(replaceAll|replace|write_text|write_bytes|write|writeFileSync|writeFile|appendFileSync|appendFile)\s*\(|\b(open|writeFileSync|writeFile|appendFileSync|appendFile)\s*\(/g;
+  const calls = new RegExp(
+    [
+      String.raw`\b([A-Za-z_$][\w$]*)\s*(?:[+*/%-]=|=(?!=))[ \t]*`,
+      String.raw`|(?:(\b(?:pathlib\.)?Path\s*\([^()]*\)|\bopen\s*\([^()]*\)|§\d+|\b[\w$]+(?:\.promises)?)\s*)?`,
+      String.raw`\.\s*(replaceAll|replace|write_text|write_bytes|write|writeFileSync|writeFile|appendFileSync|appendFile)\s*\(`,
+      String.raw`|\b(open|writeFileSync|writeFile|appendFileSync|appendFile)\s*\(`,
+    ].join(""),
+    "g",
+  );
   for (let match; (match = calls.exec(code));) {
     const name = match[1];
     if (name) {
       const expression = /^[^\n;]*/.exec(code.slice(calls.lastIndex))?.[0] ?? "";
       values.set(name, /[+*/%-]=/.test(match[0]) ? undefined : value(expression));
       handles.delete(name);
-      const open = /^open\s*\(/.exec(expression);
-      if (python && open) handles.set(name, value(argumentsAt(expression, open[0].length).args[0]));
+      const open = python ? /^open\s*\(/.exec(expression) : null;
+      if (open) handles.set(name, value(argumentsAt(expression, open[0].length).args[0]));
       continue;
     }
     const receiver = match[2]?.trim();
@@ -117,84 +107,74 @@ function scriptSummary(source: string, python: boolean): ShellEditSummary | unde
       const alias = /^\s+as\s+([A-Za-z_]\w*)/.exec(code.slice(end))?.[1];
       if (alias) handles.set(alias, path);
     } else if (method === "write_text" || method === "write_bytes") {
-      targets.add(value(receiver));
-      count(result, "added", value(args[0]));
+      record(value(receiver), value(args[0]));
     } else if (method === "write" && python) {
       const open = /^open\s*\(/.exec(receiver ?? "");
-      if (open || (receiver !== undefined && handles.has(receiver))) {
-        targets.add(open ? value(argumentsAt(receiver ?? "", open[0].length).args[0]) : handles.get(receiver ?? ""));
-        count(result, "added", value(args[0]));
-      }
+      const path = open ? value(argumentsAt(receiver ?? "", open[0].length).args[0]) : handles.get(receiver ?? "");
+      if (open || (receiver !== undefined && handles.has(receiver))) record(path, value(args[0]));
     } else if (!python && method !== undefined && /^(?:write|append)File/.test(method)) {
-      targets.add(value(args[0]));
-      count(result, "added", value(args[1]));
+      record(value(args[0]), value(args[1]));
     }
   }
-  if (!targets.size) return undefined;
   const path = onlyPath(targets);
-  if (path !== undefined) result.path = path;
-  return result;
+  return targets.size === 0 ? undefined : path === undefined ? result : { ...result, path };
 }
 
 function shellLiteral(word: string | undefined): string | undefined {
   if (word === undefined) return undefined;
   if (word.startsWith("'") && word.endsWith("'")) return word.slice(1, -1);
-  if (word.startsWith('"') && word.endsWith('"')) {
-    const text = word.slice(1, -1);
-    if (/(^|[^\\])(?:\\\\)*[$`]/.test(text)) return undefined;
-    return text.replace(/\\([$`"\\])|\\\r?\n/g, (_match: string, escaped: string | undefined) => escaped ?? "");
-  }
-  return /[$`\\*?()[\]{}~]/.test(word) ? undefined : word;
+  if (!word.startsWith('"') || !word.endsWith('"')) return /[$`\\*?()[\]{}~]/.test(word) ? undefined : word;
+  const text = word.slice(1, -1);
+  return /(^|[^\\])(?:\\\\)*[$`]/.test(text)
+    ? undefined
+    : text.replace(/\\([$`"\\])|\\\r?\n/g, (_match: string, escaped: string | undefined) => escaped ?? "");
 }
 
 function patchSummary(patch: string | undefined): ShellEditSummary {
   if (patch === undefined || !patch.startsWith("*** Begin Patch")) return {};
   const paths = [...patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)\r?$/gm)].map((match) => match[1]);
-  const result: ShellEditSummary = {};
-  if (paths.length === 1 && paths[0] !== undefined) result.path = paths[0].trim();
-  for (const line of patch.split("\n")) {
-    if (line.startsWith("+")) result.added = (result.added ?? 0) + 1;
-    if (line.startsWith("-")) result.removed = (result.removed ?? 0) + 1;
+  const result: ShellEditSummary = paths.length === 1 && paths[0] !== undefined ? { path: paths[0].trim() } : {};
+  for (const match of patch.matchAll(/^([+-])/gm)) {
+    if (match[1] === "+") result.added = (result.added ?? 0) + 1;
+    else result.removed = (result.removed ?? 0) + 1;
   }
   return result;
 }
 
-function substitution(expression: string, result: ShellEditSummary): void {
-  const delimiter = expression[1];
-  if (expression[0] !== "s" || !delimiter || /[\w\s\\]/.test(delimiter)) return;
-  const parts: string[] = [];
-  let part = "";
-  for (let index = 2; index < expression.length; index++) {
-    const char = expression[index] ?? "";
-    if (char === "\\" && expression[index + 1] === delimiter) {
-      part += delimiter;
-      index++;
-    } else if (char === delimiter) {
-      parts.push(part);
-      part = "";
-      if (parts.length === 2) break;
-    } else part += char;
-  }
-  if (parts.length !== 2) return;
-  const [oldText = "", newText = ""] = parts;
-  if (!/[.[\]*+?(){}^$|]/.test(oldText)) count(result, "removed", unescape(oldText));
-  if (!/[&$]|\\[1-9]/.test(newText)) count(result, "added", unescape(newText));
-}
-
-function redirectSpec(word: string): { file: boolean; stdout: boolean } | undefined {
-  if (/^[0-9]*>&[0-9-]+$/.test(word)) return { file: false, stdout: false };
-  if (/^&>>?$/.test(word)) return { file: true, stdout: true };
+function redirectSpec(word: string): [file: boolean, stdout: boolean] | undefined {
   const match = /^([0-9]*)(>>?)$/.exec(word);
-  if (!match) return undefined;
-  return { file: true, stdout: (match[1] || "1") === "1" };
+  return /^[0-9]*>&[0-9-]+$/.test(word)
+    ? [false, false]
+    : /^&>>?$/.test(word)
+      ? [true, true]
+      : match
+        ? [true, (match[1] || "1") === "1"]
+        : undefined;
 }
 
-function shellSummary(input: string[], body?: string): ShellEditSummary | undefined {
-  const markerIndex = input.findIndex((word) => word === "<<" || word === "<<-");
-  const marker = markerIndex < 0 ? "" : (input[markerIndex + 1] ?? "");
-  let stdoutRedirect: string | undefined;
-  let hasStdoutRedirect = false;
-  const words: string[] = input[0] === undefined ? [] : [input[0]];
+function writeContent(executable: string, args: string[], body: string | undefined, marker: string): string | undefined {
+  if (executable === "cat" && body !== undefined) return /^['"]/.test(marker) || !/[$`\\]/.test(body) ? body : undefined;
+  if (executable !== "echo" && executable !== "printf") return undefined;
+  const literals = args.map(shellLiteral);
+  if (literals.includes(undefined)) return undefined;
+  if (executable === "printf") {
+    const [format = "", ...values] = literals;
+    return !format.includes("%")
+      ? unescape(format)
+      : !/^%[sb](?:\\n)?$/.test(format)
+        ? undefined
+        : values
+            .map((text) => (format.startsWith("%b") ? unescape(text!) : text) + (format.endsWith("\\n") ? "\n" : ""))
+            .join("");
+  }
+  const noNewline = literals[0] === "-n";
+  if (noNewline) literals.shift();
+  return literals[0]?.startsWith("-") ? undefined : literals.join(" ") + (noNewline ? "" : "\n");
+}
+
+function shellSummary(input: string[], body: string | undefined, marker = ""): ShellEditSummary | undefined {
+  const stdout: [has: boolean, target: string | undefined] = [false, undefined];
+  const words = input[0] === undefined ? [] : [input[0]];
   for (let index = 1; index < input.length; index++) {
     const word = input[index] ?? "";
     if (word === "<<" || word === "<<-") {
@@ -202,94 +182,72 @@ function shellSummary(input: string[], body?: string): ShellEditSummary | undefi
       continue;
     }
     const redirect = redirectSpec(word);
-    if (redirect !== undefined) {
-      if (redirect.file) {
-        const target = input[index + 1];
-        index++;
-        if (redirect.stdout) {
-          hasStdoutRedirect = true;
-          stdoutRedirect = target;
-        }
-      }
-      continue;
+    if (redirect === undefined) words.push(word);
+    else if (redirect[0]) {
+      const target = input[++index];
+      stdout[0] ||= redirect[1];
+      if (redirect[1]) stdout[1] = target;
     }
-    words.push(word);
   }
   const executable = shellLiteral(words[0])?.split("/").at(-1) ?? "";
   const python = /^python(?:\d+(?:\.\d+)*)?$/.test(executable);
-  const node = executable === "node";
   let script: ShellEditSummary | undefined;
-  if (python || node) {
-    const flag = words.findIndex((word) => python ? word === "-c" : word === "-e" || word === "--eval");
+  if (python || executable === "node") {
+    const flag = words.findIndex((word) => (python ? word === "-c" : word === "-e" || word === "--eval"));
     const raw = flag < 0 ? undefined : words[flag + 1];
     const source = body ?? shellLiteral(raw);
-    const dynamic = source === undefined || (body !== undefined && !/^['"]/.test(marker) && /[$`\\]/.test(body));
     const candidate = source ?? (raw?.startsWith('"') ? raw.slice(1, -1) : undefined);
     if (candidate !== undefined) {
       script = scriptSummary(candidate, python);
-      if (dynamic && script !== undefined) script = {};
+      if (
+        script !== undefined &&
+        (source === undefined || (body !== undefined && !/^['"]/.test(marker) && /[$`\\]/.test(body)))
+      ) {
+        script = {};
+      }
     }
   }
   if (executable === "apply_patch") script = patchSummary(body ?? shellLiteral(words[1]));
-  if ((executable === "sed" || executable === "perl") && words.some((word) => /^-(?:[^-]*i|-in-place(?:=|$))/.test(word))) {
-    script = {};
+  if ((executable === "sed" || executable === "perl") && /(?:^|\0)(?:-[^-\0]*i|--in-place(?:=|\0|$))/.test(words.join("\0"))) {
     const expressions: string[] = [];
     const files: string[] = [];
     for (let index = 1; index < words.length; index++) {
       const word = words[index] ?? "";
       if (word === "-i" && shellLiteral(words[index + 1]) === "") {
         index++;
-      } else if (word === "-e" || word === "--expression" || (executable === "perl" && word === "-E")) {
-        const expression = shellLiteral(words[++index]);
-        if (expression !== undefined) expressions.push(expression);
-      } else if (word.startsWith("--expression=")) {
-        const expression = shellLiteral(word.slice(13));
-        if (expression !== undefined) expressions.push(expression);
-      } else if (executable === "perl" && /^-[^-]*[eE]/.test(word)) {
-        const bundle = word.slice(1);
-        const flag = bundle.search(/[eE]/);
-        const attached = bundle.slice(flag + 1);
-        const expression = shellLiteral(attached || words[++index]);
-        if (expression !== undefined) expressions.push(expression);
-      } else if (!word.startsWith("-")) {
-        const literal = shellLiteral(word);
-        if (executable === "sed" && !expressions.length) {
-          if (literal !== undefined) expressions.push(literal);
-        } else if (literal !== undefined) files.push(literal);
+        continue;
       }
+      const expression =
+        word === "-e" || word === "--expression" || (executable === "perl" && word === "-E")
+          ? shellLiteral(words[++index])
+          : word.startsWith("--expression=")
+            ? shellLiteral(word.slice(13))
+            : executable === "perl" && /^-[^-]*[eE]/.test(word)
+              ? shellLiteral(word.slice(1).slice(word.slice(1).search(/[eE]/) + 1) || words[++index])
+              : undefined;
+      const literal = expression === undefined && !word.startsWith("-") ? shellLiteral(word) : undefined;
+      if (expression !== undefined) expressions.push(expression);
+      else if (literal !== undefined) (executable === "sed" && !expressions.length ? expressions : files).push(literal);
     }
     const path = onlyPath(files);
-    if (path !== undefined) script.path = path;
-    for (const expression of expressions) {
-      for (const part of expression.split(";")) substitution(part.trim(), script);
+    script = path === undefined ? {} : { path };
+    for (const part of expressions.join(";").split(";")) {
+      const text = part.trim();
+      const delimiter = text[1];
+      if (text[0] !== "s" || !delimiter || /[\w\s\\]/.test(delimiter)) continue;
+      const parts = text.slice(2).split(new RegExp(`(?<!\\\\)${delimiter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+      if (parts.length < 3) continue;
+      const oldText = parts[0]?.split(`\\${delimiter}`).join(delimiter) ?? "";
+      const newText = parts[1]?.split(`\\${delimiter}`).join(delimiter) ?? "";
+      if (!/[.[\]*+?(){}^$|]/.test(oldText)) count(script, "removed", unescape(oldText));
+      if (!/[&$]|\\[1-9]/.test(newText)) count(script, "added", unescape(newText));
     }
   }
-  if (!hasStdoutRedirect) return script;
+  const path = shellLiteral(stdout[1]);
+  if (!stdout[0] || path === "/dev/null" || path === "/dev/stdout" || path === "/dev/stderr") return script;
   const result: ShellEditSummary = {};
-  const path = shellLiteral(stdoutRedirect);
-  if (path === "/dev/null" || path === "/dev/stdout" || path === "/dev/stderr") return script;
   if (path !== undefined) result.path = path;
-  const args = words.slice(1);
-  let content: string | undefined;
-  if (executable === "cat" && body !== undefined) {
-    if (/^['"]/.test(marker) || !/[$`\\]/.test(body)) content = body;
-  } else if (executable === "echo" || executable === "printf") {
-    const literals = args.map(shellLiteral);
-    if (literals.every((literal) => literal !== undefined)) {
-      if (executable === "echo") {
-        const newline = literals[0] === "-n" ? "" : "\n";
-        if (literals[0] === "-n") literals.shift();
-        if (!literals[0]?.startsWith("-")) content = literals.join(" ") + newline;
-      } else {
-        const [format = "", ...values] = literals;
-        if (!format.includes("%")) content = unescape(format);
-        else if (/^%[sb](?:\\n)?$/.test(format)) {
-          content = values.map((text) => (format.startsWith("%b") ? unescape(text) : text) + (format.endsWith("\\n") ? "\n" : "")).join("");
-        }
-      }
-    }
-  }
-  count(result, "added", content);
+  count(result, "added", writeContent(executable, words.slice(1), body, marker));
   return merge(script === undefined ? [result] : [script, result]);
 }
 
@@ -297,17 +255,16 @@ export function summarizeShellEdit(command: string): ShellEditSummary | undefine
   const tokens = /#[^\n]*|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[0-9]*>&[0-9-]+|&>>?|(?:[0-9]+)?>>?|<<-?|[^\s'"<>;&|]+|[;&|\n]/g;
   const summaries: ShellEditSummary[] = [];
   let words: string[] = [];
-  for (let match; (match = tokens.exec(command));) {
-    const word = match[0];
-    if (word.startsWith("#")) continue;
-    if (!/^[;&|\n]$/.test(word)) {
-      words.push(word);
+  for (let match; (match = tokens.exec(command + "\n"));) {
+    if (match[0].startsWith("#")) continue;
+    if (!/^[;&|\n]$/.test(match[0])) {
+      words.push(match[0]);
       continue;
     }
     let body: string | undefined;
     const heredoc = words.findIndex((token) => token === "<<" || token === "<<-");
     const marker = shellLiteral(words[heredoc + 1]);
-    if (word === "\n" && heredoc >= 0 && marker !== undefined && /^\w+$/.test(marker)) {
+    if (match[0] === "\n" && heredoc >= 0 && marker !== undefined && /^\w+$/.test(marker)) {
       const end = new RegExp(`^${words[heredoc] === "<<-" ? "\\t*" : ""}${marker}\\r?$`, "gm");
       end.lastIndex = tokens.lastIndex;
       const closing = end.exec(command);
@@ -317,11 +274,9 @@ export function summarizeShellEdit(command: string): ShellEditSummary | undefine
         tokens.lastIndex = end.lastIndex;
       }
     }
-    const summary = shellSummary(words, body);
+    const summary = shellSummary(words, body, words[heredoc + 1]);
     if (summary !== undefined) summaries.push(summary);
     words = [];
   }
-  const last = shellSummary(words);
-  if (last !== undefined) summaries.push(last);
   return merge(summaries);
 }

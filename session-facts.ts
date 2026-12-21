@@ -4,27 +4,9 @@ import { sessionMetrics } from "./session.ts";
 
 type SessionMode = ExtensionContext["mode"];
 type SessionModel = ExtensionContext["model"];
+type FactListener<K extends keyof SessionFactEvents> = (event: SessionFactEvents[K]) => void | Promise<void>;
+type StoredListener = (event: never) => void | Promise<void>;
 
-export interface SessionSnapshot {
-  active: boolean;
-  tracking: boolean;
-  working: boolean;
-  interactive: boolean;
-  sessionId: string;
-  sessionName: string;
-  sessionFile?: string;
-  sessionDir: string;
-  cwd: string;
-  mode: SessionMode;
-  model?: SessionModel;
-  modelId: string;
-  provider: string;
-  thinking: string;
-  startedAt: number;
-  lastActivity: number;
-  elapsedMs: number;
-  turns: number;
-}
 
 export interface SessionFactEvents {
   session_start: { ctx: ExtensionContext };
@@ -41,8 +23,6 @@ export interface SessionFactEvents {
   thinking_level_select: { level: string; ctx: ExtensionContext | undefined };
   session_info_changed: { name: string | undefined; ctx: ExtensionContext | undefined };
 }
-
-type FactListener<K extends keyof SessionFactEvents> = (event: SessionFactEvents[K]) => void | Promise<void>;
 
 export interface ContextMessage {
   role: string;
@@ -82,38 +62,18 @@ let nextManagerToken = 1;
 /** Derive a stable session key from the session manager (or its session id), never the wrapper. */
 export function sessionKey(ctx: ExtensionContext): string {
   const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
-  if (manager && typeof manager === "object") {
-    if (typeof manager.getSessionId === "function") {
-      const id = manager.getSessionId();
-      if (typeof id === "string" && id) return `id:${id}`;
-    }
-    let token = managerTokens.get(manager);
-    if (token === undefined) {
-      token = nextManagerToken++;
-      managerTokens.set(manager, token);
-    }
-    return `manager:${token}`;
-  }
-  return "";
+  if (!manager || typeof manager !== "object") return "";
+  const id = typeof manager.getSessionId === "function" ? manager.getSessionId() : undefined;
+  if (typeof id === "string" && id) return `id:${id}`;
+  const token = managerTokens.get(manager) ?? nextManagerToken++;
+  managerTokens.set(manager, token);
+  return `manager:${token}`;
 }
 
 /** Shared session state and event fan-out, installed once per runtime by the composition root. */
 export class SessionFacts implements SessionGuard {
-  private readonly listeners: { [K in keyof SessionFactEvents]: Set<FactListener<K>> } = {
-    session_start: new Set(),
-    session_shutdown: new Set(),
-    input: new Set(),
-    before_agent_start: new Set(),
-    agent_start: new Set(),
-    agent_settled: new Set(),
-    turn_start: new Set(),
-    turn_end: new Set(),
-    message_end: new Set(),
-    session_compact_failed: new Set(),
-    model_select: new Set(),
-    thinking_level_select: new Set(),
-    session_info_changed: new Set(),
-  };
+  private readonly listeners: Partial<Record<string, Set<StoredListener>>> = {};
+  private readonly offs: (() => void)[] = [];
   private active = false;
   private disposed = false;
   private runStarted?: number;
@@ -129,60 +89,90 @@ export class SessionFacts implements SessionGuard {
   private sessionDir = "";
   private cwd = "";
   private mode: SessionMode = "tui";
-  private interactive = false;
   private model?: SessionModel;
   private thinking = "";
   private startedAt = 0;
   private lastActivity = 0;
-  private readonly offs: (() => void)[] = [];
 
   constructor(private readonly pi: ExtensionAPI) {
-    const track = (off: unknown): void => { if (typeof off === "function") this.offs.push(off as () => void); };
-    track(pi.on("session_start", (_event, ctx) => this.handleSessionStart(ctx)));
-    track(pi.on("session_shutdown", (_event, ctx) => this.handleSessionShutdown(ctx)));
-    track(pi.on("input", (event) => {
-      if (this.active && event.source !== "extension") this.lastActivity = Date.now();
-      return this.emit("input", { source: event.source });
-    }));
-    track(pi.on("before_agent_start", (event, ctx) => {
-      this.syncContext(ctx);
-      return this.emit("before_agent_start", { messageType: event.messageType, ctx });
-    }));
-    track(pi.on("agent_start", (_event, ctx) => {
-      this.syncContext(ctx);
-      if (this.active && this.runStarted === undefined) {
-        this.runStarted = Date.now();
+    const subscriptions = [
+      pi.on("session_start", (_event, ctx) => {
+        this.active = true;
         this.failed = false;
-      }
-      return this.emit("agent_start", { ctx });
-    }));
-    track(pi.on("turn_start", (_event, ctx) => {
-      this.syncContext(ctx);
-      if (!this.active) return;
-      this.turns++;
-      return this.emit("turn_start", { ctx });
-    }));
-    track(pi.on("turn_end", (_event, ctx) => {
-      this.syncContext(ctx);
-      return this.emit("turn_end", { ctx });
-    }));
-    track(pi.on("message_end", (event) => {
-      if (event.message.role !== "assistant") return;
-      this.failed = event.message.stopReason === "error";
-      return this.emit("message_end", { role: event.message.role, stopReason: event.message.stopReason });
-    }));
-    track(pi.on("session_compact_failed", (event) => {
-      if (!event.willRetry && !event.aborted) this.failed = true;
-      return this.emit("session_compact_failed", { willRetry: event.willRetry, aborted: event.aborted });
-    }));
-    track(pi.on("model_select", (event, ctx?: ExtensionContext) => this.handleModelSelect(event.model, ctx)));
-    track(pi.on("thinking_level_select", (event, ctx?: ExtensionContext) => this.handleThinkingSelect(event.level, ctx)));
-    track(pi.on("session_info_changed", (event, ctx?: ExtensionContext) => {
-      if (ctx !== undefined) this.syncContext(ctx);
-      if (event.name !== undefined) this.sessionName = event.name;
-      return this.emit("session_info_changed", { name: event.name, ctx });
-    }));
-    track(pi.on("agent_settled", (event, ctx) => this.handleAgentSettled(event.aborted, ctx)));
+        this.runStarted = undefined;
+        this.startedAt = Date.now();
+        this.lastActivity = 0;
+        this.sessionGeneration++;
+        this.sessionKeyValue = sessionKey(ctx);
+        this.syncContext(ctx);
+        this.model = ctx.model;
+        this.thinking = ctx.thinkingLevel ?? this.pi.getThinkingLevel();
+        const metrics = sessionMetrics(ctx.sessionManager.getEntries());
+        this.elapsed = metrics.elapsed;
+        this.turns = metrics.turns;
+        return this.emit("session_start", { ctx });
+      }),
+      pi.on("session_shutdown", (_event, ctx) => {
+        const finalized = this.checkpointRun();
+        const eventContext = (ctx as ExtensionContext | undefined) ?? this.currentContext;
+        this.active = false;
+        this.currentContext = undefined;
+        return this.emit("session_shutdown", { ctx: eventContext, finalized });
+      }),
+      pi.on("input", (event) => {
+        if (this.active && event.source !== "extension") this.lastActivity = Date.now();
+        return this.emit("input", { source: event.source });
+      }),
+      pi.on("before_agent_start", (event, ctx) =>
+        this.syncContext(ctx).emit("before_agent_start", { messageType: event.messageType, ctx })),
+      pi.on("agent_start", (_event, ctx) => {
+        this.syncContext(ctx);
+        if (this.active && this.runStarted === undefined) {
+          this.runStarted = Date.now();
+          this.failed = false;
+        }
+        return this.emit("agent_start", { ctx });
+      }),
+      pi.on("turn_start", (_event, ctx) => {
+        if (!this.syncContext(ctx).active) return;
+        this.turns++;
+        return this.emit("turn_start", { ctx });
+      }),
+      pi.on("turn_end", (_event, ctx) => this.syncContext(ctx).emit("turn_end", { ctx })),
+      pi.on("message_end", (event) => {
+        if (event.message.role !== "assistant") return;
+        this.failed = event.message.stopReason === "error";
+        return this.emit("message_end", { role: event.message.role, stopReason: event.message.stopReason });
+      }),
+      pi.on("session_compact_failed", (event) => {
+        if (!event.willRetry && !event.aborted) this.failed = true;
+        return this.emit("session_compact_failed", { willRetry: event.willRetry, aborted: event.aborted });
+      }),
+      pi.on("model_select", (event, ctx?: ExtensionContext) => {
+        if (ctx !== undefined) this.syncContext(ctx);
+        this.model = event.model;
+        return this.emit("model_select", { model: event.model, ctx });
+      }),
+      pi.on("thinking_level_select", (event, ctx?: ExtensionContext) => {
+        if (ctx !== undefined) this.syncContext(ctx);
+        this.thinking = event.level;
+        return this.emit("thinking_level_select", { level: event.level, ctx });
+      }),
+      pi.on("session_info_changed", (event, ctx?: ExtensionContext) => {
+        if (ctx !== undefined) this.syncContext(ctx);
+        this.sessionName = event.name ?? this.sessionName;
+        return this.emit("session_info_changed", { name: event.name, ctx });
+      }),
+      pi.on("agent_settled", (event, ctx) => {
+        this.syncContext(ctx);
+        const checkpoint = this.checkpointRun();
+        // A user abort is a stop, not a failure; only an error or failed compaction marks the run failed.
+        const outcome = this.failed ? "failed" : "done";
+        this.failed = false;
+        return this.emit("agent_settled", { ctx, aborted: event.aborted, outcome, checkpoint });
+      }),
+    ];
+    this.offs.push(...subscriptions.filter((off): off is () => void => typeof off === "function"));
   }
 
   context(): ExtensionContext | undefined {
@@ -199,86 +189,62 @@ export class SessionFacts implements SessionGuard {
   }
 
   isCurrent(identity: SessionIdentity | undefined): boolean {
-    return identity !== undefined
-      && this.active
-      && identity.generation === this.sessionGeneration
-      && identity.key === this.sessionKeyValue;
+    return identity !== undefined && this.active
+      && identity.generation === this.sessionGeneration && identity.key === this.sessionKeyValue;
   }
 
-  snapshot(): SessionSnapshot {
-    const elapsedMs = this.elapsed + (this.runStarted === undefined ? 0 : Math.max(0, Date.now() - this.runStarted));
-    const model = this.model;
+  snapshot() {
     return {
       active: this.active,
       tracking: this.active,
       working: this.runStarted !== undefined,
-      interactive: this.interactive,
+      interactive: this.active && (this.mode === "tui" || this.mode === "rpc"),
       sessionId: this.sessionId,
       sessionName: this.sessionName,
       sessionFile: this.sessionFile,
       sessionDir: this.sessionDir,
       cwd: this.cwd,
       mode: this.mode,
-      model,
-      modelId: model?.id ?? "",
-      provider: model?.provider ?? "",
+      model: this.model,
+      modelId: this.model?.id ?? "",
+      provider: this.model?.provider ?? "",
       thinking: this.thinking,
       startedAt: this.startedAt,
       lastActivity: this.lastActivity,
-      elapsedMs,
+      elapsedMs: this.elapsed + (this.runStarted === undefined ? 0 : Math.max(0, Date.now() - this.runStarted)),
       turns: this.turns,
     };
   }
 
   on<K extends keyof SessionFactEvents>(type: K, listener: FactListener<K>): () => void {
     if (this.disposed) return () => {};
-    const listeners = this.listeners[type];
+    const listeners = (this.listeners[type] ??= new Set<StoredListener>());
     listeners.add(listener);
-    return () => { listeners.delete(listener); };
+    return () => void listeners.delete(listener);
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     for (const off of this.offs.splice(0).reverse()) off();
-    for (const listeners of Object.values(this.listeners)) listeners.clear();
+    for (const listeners of Object.values(this.listeners)) listeners?.clear();
     this.active = false;
-    this.interactive = false;
     this.currentContext = undefined;
   }
 
-  private syncContext(ctx: ExtensionContext): void {
-    if (this.active) {
-      const key = sessionKey(ctx);
-      if (key !== this.sessionKeyValue) {
-        this.sessionKeyValue = key;
-        this.sessionGeneration++;
-      }
-    }
+  private syncContext(ctx: ExtensionContext): this {
+    const key = this.active ? sessionKey(ctx) : this.sessionKeyValue;
+    this.sessionGeneration += key === this.sessionKeyValue ? 0 : 1;
+    this.sessionKeyValue = key;
+    const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]>;
     this.currentContext = ctx;
     this.cwd = ctx.cwd;
     this.mode = ctx.mode;
-    this.interactive = this.active && (ctx.mode === "tui" || ctx.mode === "rpc");
-    const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]>;
-    if (typeof manager.getSessionId === "function") this.sessionId = manager.getSessionId();
-    if (typeof manager.getSessionName === "function") this.sessionName = manager.getSessionName() ?? "";
-    if (typeof manager.getSessionFile === "function") this.sessionFile = manager.getSessionFile();
-    if (typeof manager.getSessionDir === "function") this.sessionDir = manager.getSessionDir();
-  }
-
-  private handleSessionStart(ctx: ExtensionContext): void | Promise<void> {
-    this.active = true;
-    this.failed = false;
-    this.runStarted = undefined;
-    this.startedAt = Date.now();
-    this.lastActivity = 0;
-    this.sessionGeneration++;
-    this.sessionKeyValue = sessionKey(ctx);
-    this.syncContext(ctx);
-    this.model = ctx.model;
-    this.thinking = ctx.thinkingLevel ?? this.pi.getThinkingLevel();
-    ({ elapsed: this.elapsed, turns: this.turns } = sessionMetrics(ctx.sessionManager.getEntries()));
-    return this.emit("session_start", { ctx });
+    this.sessionId = typeof manager.getSessionId === "function" ? manager.getSessionId() : this.sessionId;
+    this.sessionName = typeof manager.getSessionName === "function" ? manager.getSessionName() ?? "" : this.sessionName;
+    this.sessionFile = typeof manager.getSessionFile === "function" ? manager.getSessionFile() : this.sessionFile;
+    this.sessionDir = typeof manager.getSessionDir === "function" ? manager.getSessionDir() : this.sessionDir;
+    return this;
   }
 
   private checkpointRun(): boolean {
@@ -288,50 +254,19 @@ export class SessionFacts implements SessionGuard {
     return true;
   }
 
-  private handleSessionShutdown(ctx: ExtensionContext | undefined): void | Promise<void> {
-    const finalized = this.checkpointRun();
-    const eventContext = ctx ?? this.currentContext;
-    this.active = false;
-    this.interactive = false;
-    this.currentContext = undefined;
-    return this.emit("session_shutdown", { ctx: eventContext, finalized });
-  }
-
-  private handleModelSelect(model: SessionModel, ctx: ExtensionContext | undefined): void | Promise<void> {
-    if (ctx !== undefined) this.syncContext(ctx);
-    this.model = model;
-    return this.emit("model_select", { model, ctx });
-  }
-
-  private handleThinkingSelect(level: string, ctx: ExtensionContext | undefined): void | Promise<void> {
-    if (ctx !== undefined) this.syncContext(ctx);
-    this.thinking = level;
-    return this.emit("thinking_level_select", { level, ctx });
-  }
-
-  private handleAgentSettled(aborted: boolean, ctx: ExtensionContext): void | Promise<void> {
-    this.syncContext(ctx);
-    const checkpoint = this.checkpointRun();
-    // A user abort is a stop, not a failure; only an error or failed compaction marks the run failed.
-    const outcome = this.failed ? "failed" : "done";
-    this.failed = false;
-    return this.emit("agent_settled", { ctx, aborted, outcome, checkpoint });
-  }
-
   private emit<K extends keyof SessionFactEvents>(type: K, event: SessionFactEvents[K]): void | Promise<void> {
-    let pending: Promise<void>[] | undefined;
-    for (const listener of [...this.listeners[type]]) {
-      const result = listener(event);
-      if (result instanceof Promise) (pending ??= []).push(result);
-    }
-    if (!pending) return;
-    return Promise.all(pending).then(() => undefined);
+    const pending = [...(this.listeners[type] ?? [])]
+      .map((listener) => (listener as FactListener<K>)(event))
+      .filter((result): result is Promise<void> => result instanceof Promise);
+    return pending.length > 0 ? Promise.all(pending).then(() => undefined) : undefined;
   }
 }
 
+export type SessionSnapshot = ReturnType<SessionFacts["snapshot"]>;
+
 /** Ownership for runtime-lifetime capabilities such as subscriptions, patches, and async teardown. */
 export class RuntimeScope {
-  private readonly disposers: (() => void | Promise<void>)[] = [];
+  private readonly disposers = new Map<symbol, () => void | Promise<void>>();
   private disposed = false;
 
   onDispose(disposer: () => void | Promise<void>): () => void {
@@ -339,21 +274,17 @@ export class RuntimeScope {
       void Promise.resolve().then(disposer).catch(() => {});
       return () => {};
     }
-    this.disposers.push(disposer);
-    let active = true;
-    return () => {
-      if (!active) return;
-      active = false;
-      const index = this.disposers.indexOf(disposer);
-      if (index >= 0) this.disposers.splice(index, 1);
-    };
+    const token = Symbol();
+    this.disposers.set(token, disposer);
+    return () => void this.disposers.delete(token);
   }
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
-    const pending = this.disposers.splice(0).reverse().map((disposer) => Promise.resolve().then(disposer));
-    await Promise.allSettled(pending);
+    const pending = [...this.disposers.values()];
+    this.disposers.clear();
+    await Promise.allSettled(pending.reverse().map((disposer) => Promise.resolve().then(disposer)));
   }
 }
 
@@ -377,9 +308,8 @@ export function createSessionRuntime(pi: ExtensionAPI): SessionRuntime {
 }
 
 /**
- * The bundle composition root's runtime builder: one explicit owner for the shared session facts,
- * the prompt pipeline, and runtime-lifetime disposals. Each subsystem receives this object and
- * declares its own session-scoped resources explicitly.
+ * Bundle composition root runtime builder: one explicit owner for shared session facts, the prompt pipeline, and
+ * runtime-lifetime disposals; each subsystem receives this object and declares its own session-scoped resources.
  */
 export function createRuntime(pi: ExtensionAPI): PluginRuntime {
   const session = createSessionRuntime(pi);

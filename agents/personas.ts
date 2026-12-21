@@ -16,44 +16,32 @@ export interface Persona extends Capabilities {
 }
 
 export function parseCapabilities(value: unknown): Capabilities {
-  if (value == null || (typeof value === "string" && !value.trim())) {
-    return { tools: null, bash: null };
-  }
+  if (value == null || (typeof value === "string" && (!value.trim() || value.trim() === "all"))) return { tools: null, bash: null };
   if (typeof value !== "string") throw new Error("tools must be a string");
-  const trimmed = value.trim();
-  if (trimmed === "all") return { tools: null, bash: null };
   const tools: string[] = [];
   const seen = new Set<string>();
+  const entry = /[\s,]*([a-zA-Z_][\w:.-]*)(?:\(([^()]*)\))?/y;
   let bash: string[] | null = null;
-  const entry = /([a-zA-Z_][\w:.-]*)(?:\(([^()]*)\))?/y;
-  const separator = /[\s,]+/y;
   let offset = 0;
   while (offset < value.length) {
-    separator.lastIndex = offset;
-    if (separator.exec(value)) offset = separator.lastIndex;
-    if (offset === value.length) break;
     entry.lastIndex = offset;
-    const [, name, commands] = entry.exec(value) ?? [];
-    if (!name || (entry.lastIndex < value.length && !/[\s,]/.test(value.charAt(entry.lastIndex)))) {
-      throw new Error(`invalid tools near ${JSON.stringify(value.slice(offset))}`);
+    const match = entry.exec(value);
+    if (!match || (entry.lastIndex < value.length && !/[\s,]/.test(value.charAt(entry.lastIndex)))) {
+      throw new Error(`invalid tools near ${JSON.stringify(value.slice(offset).trimStart())}`);
     }
+    const name = match[1] ?? "";
+    offset = entry.lastIndex;
     if (seen.has(name)) throw new Error(`duplicate tool: ${name}`);
     seen.add(name);
-    if (commands !== undefined) {
+    if (match[2] !== undefined) {
       if (name !== "bash") throw new Error("only bash accepts a command list");
-      bash = commands.split(/[\s,]+/).filter(Boolean);
-      if (!bash.length) {
-        // `bash()` advertises the tool while rejecting every command; that is a disabled tool, not an empty allowlist.
-        bash = null;
-        offset = entry.lastIndex;
-        continue;
-      }
-      if (bash.some((command) => !/^[a-zA-Z0-9_.+-]+$/.test(command))) {
-        throw new Error("bash commands must be literal command names");
-      }
+      const allowed = match[2].split(/[\s,]+/).filter(Boolean);
+      if (allowed.some((command) => !/^[a-zA-Z0-9_.+-]+$/.test(command))) throw new Error("bash commands must be literal command names");
+      // `bash()` advertises the tool while rejecting every command; that is a disabled tool, not an empty allowlist.
+      bash = allowed.length ? allowed : null;
+      if (!allowed.length) continue;
     }
     tools.push(name);
-    offset = entry.lastIndex;
   }
   return { tools, bash };
 }
@@ -85,22 +73,16 @@ export function parsePersona(name: string, source: string): Persona {
 }
 
 export async function loadPersonas(directory: string): Promise<{ personas: Persona[]; errors: string[] }> {
-  let files;
-  try {
-    files = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { personas: [], errors: [] };
-    throw error;
-  }
   const personas: Persona[] = [];
   const errors: string[] = [];
-  await Promise.all(files.filter((file) => /\.md$/i.test(file.name) && (file.isFile() || file.isSymbolicLink())).map(async (file) => {
-    try {
-      personas.push(parsePersona(basename(file.name, file.name.slice(-3)), await readFile(join(directory, file.name), "utf8")));
-    } catch (error) {
-      errors.push(`${file.name}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }));
+  const files = (await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  })).filter((file) => /\.md$/i.test(file.name) && (file.isFile() || file.isSymbolicLink()));
+  await Promise.all(files.map((file) =>
+    readFile(join(directory, file.name), "utf8")
+      .then((source) => personas.push(parsePersona(basename(file.name, file.name.slice(-3)), source)))
+      .catch((error: unknown) => errors.push(`${file.name}: ${error instanceof Error ? error.message : String(error)}`))));
   personas.sort((a, b) => a.name.localeCompare(b.name));
   return { personas, errors: errors.sort() };
 }

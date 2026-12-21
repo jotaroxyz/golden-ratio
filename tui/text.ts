@@ -1,7 +1,5 @@
 /* eslint-disable no-control-regex -- terminal sanitization deliberately matches control bytes. */
 
-const DISPLAY_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f\t]/g;
-
 export interface TerminalStripper {
   push(text: string): string;
   flush(): string;
@@ -14,132 +12,67 @@ export interface TerminalStripperOptions {
 
 type State = "text" | "esc" | "escIntermediate" | "csi" | "osc" | "oscEsc" | "string" | "stringEsc";
 
-function isBidi(code: number): boolean {
-  return (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069);
-}
-
-function isLineSeparator(code: number): boolean {
-  return code === 0x2028 || code === 0x2029;
-}
-
-function isAnnotation(code: number): boolean {
-  return code >= 0xfff9 && code <= 0xfffb;
-}
-
-function c1Introducer(code: number): State | undefined {
-  if (code === 0x9b) return "csi";
-  if (code === 0x9d) return "osc";
-  if (code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f) return "string";
-  return undefined;
-}
-
 /**
  * Streaming terminal sanitizer shared by shell output and TUI text: strips escape/string sequences,
  * C1 controls, bidi overrides, line/paragraph separators (normalized to newlines), FFF9-FFFB
  * annotation controls, and C0/DEL (except tabs, newlines and carriage returns).
  */
 export function createTerminalStripper(options: TerminalStripperOptions = {}): TerminalStripper {
-  const preserveControls = options.preserveControls === true;
+  // Drop invisible control characters.
+  const plain = options.preserveControls === true
+    ? /[^\x1b\x80-\x9f\u202a-\u202e\u2066-\u2069\u2028\u2029\ufff9-\ufffb]+/y
+    : /(?:[\t\n\r\x20-\x7e]|[^\x00-\x9f\u202a-\u202e\u2066-\u2069\u2028\u2029\ufff9-\ufffb])+/y;
   let state: State = "text";
 
   return {
     push(text: string): string {
       let out = "";
-      let index = 0;
-      const length = text.length;
-      while (index < length) {
+      for (let index = 0; index < text.length;) {
         if (state === "text") {
-          let end = index;
-          while (end < length) {
-            const code = text.charCodeAt(end);
-            if (code === 0x1b) break;
-            if (code < 0x20) {
-              if (code === 0x09 || code === 0x0a || code === 0x0d || preserveControls) {
-                end++;
-                continue;
-              }
-              break;
-            }
-            if (code < 0x7f) {
-              end++;
-              continue;
-            }
-            if (code === 0x7f) {
-              if (preserveControls) {
-                end++;
-                continue;
-              }
-              break;
-            }
-            if (code <= 0x9f || isBidi(code) || isLineSeparator(code) || isAnnotation(code)) break;
-            end++;
+          plain.lastIndex = index;
+          const run = plain.exec(text);
+          if (run) {
+            out += run[0];
+            index = plain.lastIndex;
           }
-          if (end > index) {
-            out += text.slice(index, end);
-            index = end;
-          }
-          if (index >= length) break;
-          const code = text.charCodeAt(index);
-          if (code === 0x1b) state = "esc";
-          else if (code >= 0x80 && code <= 0x9f) state = c1Introducer(code) ?? "text";
-          else if (isLineSeparator(code)) out += "\n";
-          else if (isBidi(code) || isAnnotation(code)) {
-            // Drop invisible control characters.
-          } else if (code < 0x20 || code === 0x7f) {
-            if (preserveControls) out += text.charAt(index);
-          } else out += text.charAt(index);
-          index++;
+          if (index >= text.length) break;
+          const code = text.charCodeAt(index++);
+          state = code === 0x1b ? "esc" : code === 0x9b ? "csi" : code === 0x9d ? "osc"
+            : code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f ? "string" : state;
+          if (code === 0x2028 || code === 0x2029) out += "\n";
           continue;
         }
         const code = text.charCodeAt(index++);
         switch (state) {
-          case "esc":
-            if (code === 0x1b) break;
-            if (code === 0x5b) state = "csi";
-            else if (code === 0x5d) state = "osc";
-            else if (code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f) state = "string";
-            else if (code >= 0x20 && code <= 0x2f) state = "escIntermediate";
-            else if (code >= 0x30 && code <= 0x7e) state = "text";
-            else {
-              state = "text";
-              index--;
-            }
+          case "esc": {
+            if (code === 0x1b) continue;
+            const char = text.charAt(index - 1);
+            const next: State | undefined = char === "[" ? "csi"
+              : char === "]" ? "osc"
+              : "PX^_".includes(char) ? "string"
+              : code >= 0x20 && code <= 0x2f ? "escIntermediate"
+              : undefined;
+            state = next ?? "text";
+            if (!next && (code < 0x30 || code > 0x7e)) index--;
             break;
+          }
           case "escIntermediate":
-            if (code === 0x1b) state = "esc";
-            else if (code >= 0x20 && code <= 0x2f) break;
-            else if (code >= 0x30 && code <= 0x7e) state = "text";
-            else {
-              state = "text";
-              index--;
-            }
-            break;
           case "csi":
             if (code === 0x1b) state = "esc";
-            else if (code >= 0x20 && code <= 0x3f) break;
-            else if (code >= 0x40 && code <= 0x7e) state = "text";
-            else {
+            else if (code < 0x20 || code > (state === "escIntermediate" ? 0x2f : 0x3f)) {
               state = "text";
-              index--;
+              if (code < 0x30 || code > 0x7e) index--;
             }
             break;
           case "osc":
-            if (code === 0x07 || code === 0x9c) state = "text";
-            else if (code === 0x1b) state = "oscEsc";
+          case "string":
+            if (code === 0x9c || (state === "osc" && code === 0x07)) state = "text";
+            else if (code === 0x1b) state = state === "osc" ? "oscEsc" : "stringEsc";
             break;
           case "oscEsc":
-            if (code === 0x5c || code === 0x07 || code === 0x9c) state = "text";
-            else if (code === 0x1b) break;
-            else state = "osc";
-            break;
-          case "string":
-            if (code === 0x9c) state = "text";
-            else if (code === 0x1b) state = "stringEsc";
-            break;
           case "stringEsc":
-            if (code === 0x5c) state = "text";
-            else if (code === 0x1b) break;
-            else state = "string";
+            if (code === 0x5c || (state === "oscEsc" && (code === 0x07 || code === 0x9c))) state = "text";
+            else if (code !== 0x1b) state = state === "oscEsc" ? "osc" : "string";
             break;
         }
       }
@@ -160,15 +93,14 @@ export function stripTerminalControls(value: string): string {
 
 /** Multi-line terminal output safe to render: controls removed, line breaks preserved. */
 export function sanitizeTerminal(value: unknown, tabWidth = 3): string {
-  if (typeof value !== "string") return "";
-  const spaces = " ".repeat(Math.max(0, tabWidth));
-  return stripTerminalControls(value).replace(DISPLAY_CONTROLS, (character) => character === "\t" ? spaces : "");
+  return typeof value === "string"
+    ? stripTerminalControls(value).replace(/[\x00-\x08\x0b-\x1f\x7f\t]/g, (character) => (character === "\t" ? " ".repeat(Math.max(0, tabWidth)) : ""))
+    : "";
 }
 
 /** Single-row display text: controls become spaces without collapsing content spacing. */
 export function terminalLine(value: unknown): string {
-  if (typeof value !== "string") return "";
-  return stripTerminalControls(value).replace(/[\r\n\t\x00-\x08\x0b-\x1f\x7f]/g, " ");
+  return typeof value === "string" ? stripTerminalControls(value).replace(/[\r\n\t\x00-\x08\x0b-\x1f\x7f]/g, " ") : "";
 }
 
 /** Compact single-line label for headers, paths and subjects. */

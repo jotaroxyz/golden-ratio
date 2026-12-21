@@ -8,10 +8,8 @@ export function projectKey(directory: string): string {
   return normalized.replace(/\/+$/, "") || "/";
 }
 
-export const projectLabel = (cwd: string): string => {
-  const normalized = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
-  return normalized.split("/").filter(Boolean).pop() || "unknown";
-};
+export const projectLabel = (cwd: string): string =>
+  cwd.replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean).pop() || "unknown";
 
 /** Root directory for all golden-ratio state. */
 export const dataDir = (): string => join(getAgentDir(), "golden-ratio");
@@ -23,7 +21,6 @@ export const hostSessionsDir = (): string => join(getAgentDir(), "sessions");
 export const subagentSessionsDir = (): string => join(dataDir(), "subagents");
 export const hostAuthPath = (): string => join(getAgentDir(), "auth.json");
 export const hostModelsPath = (): string => join(getAgentDir(), "models.json");
-
 export const usageCachePath = (): string => join(dataDir(), "flex", "usage-cache.json");
 export const qolHistoryPath = (): string => join(dataDir(), "qol", "history.jsonl");
 export const systemPromptHistoryPath = (): string => join(dataDir(), "system-prompt", "history.json");

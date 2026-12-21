@@ -33,8 +33,7 @@ export function personaPromptSection(persona: Persona, note?: string): string {
 }
 
 export function personaToolSelection(persona: Persona, subagent = false): string[] | undefined {
-  if (!persona.tools) return undefined;
-  return subagent ? persona.tools.filter((name) => !isSubagentTool(name)) : [...persona.tools];
+  return persona.tools ? (subagent ? persona.tools.filter((name) => !isSubagentTool(name)) : [...persona.tools]) : undefined;
 }
 
 export function blockedToolReason(
@@ -43,8 +42,7 @@ export function blockedToolReason(
   input: Record<string, unknown>,
   subagent = false,
 ): string | undefined {
-  if (subagent && isSubagentTool(name)) return "subagents cannot delegate";
-  return checkTool(persona, name, input);
+  return subagent && isSubagentTool(name) ? "subagents cannot delegate" : checkTool(persona, name, input);
 }
 
 /**
@@ -66,14 +64,12 @@ export function subagentComposition(persona: Persona): SubagentComposition {
     excludes: isOwnExtension,
     excludedTools: SUBAGENT_BLOCKED_TOOLS,
     install(pi, pipeline) {
-      pi.on("context", (event) => ({
-        messages: event.messages.filter(modelContextFilter([WAKE])),
-      }));
+      pi.on("context", (event) => ({ messages: event.messages.filter(modelContextFilter([WAKE])) }));
       pipeline.setPersona(() => ({ persona, subagent: true }));
       pipeline.setProfile(createPromptProfileAdapter());
       pi.on("tool_call", (event) => {
         const reason = blockedToolReason(persona, event.toolName, event.input, true);
-        if (reason) return { block: true, reason };
+        return reason ? { block: true, reason } : undefined;
       });
     },
   };

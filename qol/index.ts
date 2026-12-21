@@ -1,14 +1,15 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { defineConfigSection, readSection, readSectionSnapshotSync, updateSection, type ConfigSection } from "../config.ts";
 import type { SessionFacts } from "../session-facts.ts";
 import { qolHistoryPath } from "../paths.ts";
 import { contributeSettings, toggleSetting } from "../settings.ts";
 import type { Subsystem } from "../subsystems.ts";
 import { isRecord } from "../util.ts";
-import { registerAutoResume } from "./auto-resume.ts";
+import { registerAutoResume, registerContinueCommand } from "./auto-resume.ts";
 import { registerBashqol, registerPowerShellqol } from "./bashqol.ts";
-import { createBackgroundJobs, registerJobsCommand } from "./jobs.ts";
+import { createBackgroundJobs, registerJobsCommand } from "./bash-process.ts";
 import { registerRepeatGuard } from "./repeat-guard.ts";
+import { installCopyCommand } from "./copy.ts";
 import { installHistory } from "./history.ts";
 import { registerShellEditCounts } from "./shell-receipts.ts";
 
@@ -20,130 +21,82 @@ export interface QolConfig {
   autoResume: boolean;
 }
 
+const QOL_KEYS = ["history", "shellEdits", "bashqol", "repeatGuard", "autoResume"] as const;
+const DEFAULT_ON = new Set(["history", "shellEdits", "bashqol"]);
+
 export const qolConfigSchema: ConfigSection<QolConfig> = {
-  parse(value) {
+  parse: (value) => {
     const stored = isRecord(value) ? value : {};
-    return {
-      history: stored.history !== false,
-      shellEdits: stored.shellEdits !== false,
-      bashqol: stored.bashqol !== false,
-      repeatGuard: stored.repeatGuard === true,
-      autoResume: stored.autoResume === true,
-    };
+    return Object.fromEntries(
+      QOL_KEYS.map((key) => [key, DEFAULT_ON.has(key) ? stored[key] !== false : stored[key] === true]),
+    ) as unknown as QolConfig;
   },
-  serialize: (value) => ({
-    history: value.history,
-    shellEdits: value.shellEdits,
-    bashqol: value.bashqol,
-    repeatGuard: value.repeatGuard,
-    autoResume: value.autoResume,
-  }),
+  serialize: (value) => Object.fromEntries(QOL_KEYS.map((key) => [key, value[key]])),
 };
 defineConfigSection("qol", qolConfigSchema);
 
 export default function qol(pi: ExtensionAPI, facts?: SessionFacts): void {
-  let history = true;
-  let shellEdits = true;
-  let bashqol = true;
-  let repeatGuard = false;
-  let autoResume = false;
+  let config: QolConfig = qolConfigSchema.parse({});
   let tui = false;
   try {
-    ({ history, shellEdits, bashqol, repeatGuard, autoResume } = readSectionSnapshotSync("qol").value);
+    config = readSectionSnapshotSync("qol").value;
   } catch {
     // An unreadable config leaves every qol feature off until a session_start read succeeds.
-    history = shellEdits = bashqol = repeatGuard = autoResume = false;
+    config = { history: false, shellEdits: false, bashqol: false, repeatGuard: false, autoResume: false };
   }
   let dispose: (() => void) | undefined;
-  const cleanup = () => {
+  let disposeCopy: (() => void) | undefined;
+  const apply = (ctx: ExtensionContext) => {
     dispose?.();
     dispose = undefined;
+    if (ctx.mode !== "tui" || !config.history) return;
+    dispose = installHistory(qolHistoryPath(), (error) => ctx.ui.notify(`qol history: ${String(error)}`, "warning"));
   };
-  const apply = (ctx: ExtensionContext) => {
-    cleanup();
-    if (ctx.mode !== "tui" || !history) return;
-    dispose = installHistory(qolHistoryPath(), (error) => {
-      ctx.ui.notify(`qol history: ${String(error)}`, "warning");
-    });
+  const applyCopy = (ctx: ExtensionContext) => {
+    disposeCopy?.();
+    disposeCopy = undefined;
+    if (ctx.mode === "tui") disposeCopy = installCopyCommand(ctx);
   };
 
   const jobs = createBackgroundJobs();
-  const refreshBashqol = registerBashqol(pi, () => bashqol, (job) => { jobs.add(job); });
-  const refreshPowerShellqol = registerPowerShellqol(pi, () => bashqol);
-  const refreshShellqol = () => {
-    refreshBashqol();
-    refreshPowerShellqol();
-  };
+  const refreshers = [registerBashqol(pi, () => config.bashqol, jobs.add), registerPowerShellqol(pi, () => config.bashqol)];
+  const refreshShellqol = () => refreshers.forEach((refresh) => refresh());
   registerJobsCommand(pi, jobs);
-  const guard = registerRepeatGuard(pi, () => repeatGuard);
-  registerAutoResume(pi, () => autoResume, facts);
+  const guard = registerRepeatGuard(pi, () => config.repeatGuard);
+  registerAutoResume(pi, () => config.autoResume, facts);
+  registerContinueCommand(pi);
+  registerShellEditCounts(pi, () => tui && config.shellEdits);
 
-  registerShellEditCounts(pi, () => tui && shellEdits);
-  contributeSettings(pi, () => [
-    toggleSetting({
-      id: "qol.history",
-      label: (on) => `persistent history ${on ? "on" : "off"}`,
-      get: () => history,
-      set: async (enabled, ctx) => {
-        await updateSection("qol", { history: enabled });
-        history = enabled;
-        apply(ctx);
-      },
-    }),
-    toggleSetting({
-      id: "qol.shellEdits",
-      label: (on) => `shell edit counts ${on ? "on" : "off"}`,
-      get: () => shellEdits,
-      set: async (enabled) => {
-        await updateSection("qol", { shellEdits: enabled });
-        shellEdits = enabled;
-      },
-    }),
-    toggleSetting({
-      id: "qol.bashqol",
-      label: (on) => `bash qol ${on ? "on" : "off"}`,
-      get: () => bashqol,
-      set: async (enabled, ctx) => {
-        await updateSection("qol", { bashqol: enabled });
-        bashqol = enabled;
-        if (!enabled && typeof ctx.reload === "function") {
-          await ctx.reload();
-          return;
-        }
-        refreshShellqol();
-      },
-    }),
-    toggleSetting({
-      id: "qol.repeatGuard",
-      label: (on) => `repeat guard ${on ? "on" : "off"}`,
-      get: () => repeatGuard,
-      set: async (enabled) => {
-        await updateSection("qol", { repeatGuard: enabled });
-        repeatGuard = enabled;
-        if (!enabled) guard.reset();
-      },
-    }),
-    toggleSetting({
-      id: "qol.autoResume",
-      label: (on) => `auto-resume ${on ? "on" : "off"}`,
-      get: () => autoResume,
-      set: async (enabled) => {
-        await updateSection("qol", { autoResume: enabled });
-        autoResume = enabled;
-      },
-    }),
-  ]);
+  const settings = [
+    ["history", "persistent history", (_enabled: boolean, ctx: ExtensionCommandContext) => apply(ctx)],
+    ["shellEdits", "shell edit counts", undefined],
+    ["bashqol", "bash qol", (enabled: boolean, ctx: ExtensionCommandContext) =>
+      !enabled && typeof ctx.reload === "function" ? ctx.reload() : refreshShellqol()],
+    ["repeatGuard", "repeat guard", (enabled: boolean) => void (!enabled && guard.reset())],
+    ["autoResume", "auto-resume", undefined],
+  ] as const;
+  contributeSettings(pi, () => settings.map(([key, label, after]) => toggleSetting({
+    id: `qol.${key}`,
+    label: (on) => `${label} ${on ? "on" : "off"}`,
+    get: () => config[key],
+    set: async (enabled, ctx) => {
+      await updateSection("qol", { [key]: enabled });
+      config[key] = enabled;
+      await after?.(enabled, ctx);
+    },
+  })));
 
-  pi.on("agent_settled", () => {
-    jobs.killAll();
-  });
+  pi.on("agent_settled", () => void jobs.killAll());
   pi.on("session_start", async (_event, ctx) => {
     tui = ctx.mode === "tui";
     guard.reset();
     try {
-      ({ history, shellEdits, bashqol, repeatGuard, autoResume } = await readSection("qol"));
+      config = await readSection("qol");
       refreshShellqol();
-      if (tui) apply(ctx);
+      if (tui) {
+        applyCopy(ctx);
+        apply(ctx);
+      }
     } catch (error) {
       ctx.ui.notify(`qol: ${String(error)}`, "warning");
     }
@@ -152,7 +105,10 @@ export default function qol(pi: ExtensionAPI, facts?: SessionFacts): void {
     tui = false;
     guard.reset();
     jobs.killAll();
-    cleanup();
+    dispose?.();
+    dispose = undefined;
+    disposeCopy?.();
+    disposeCopy = undefined;
   });
 }
 

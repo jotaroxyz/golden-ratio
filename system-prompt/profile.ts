@@ -7,10 +7,7 @@ import { compose } from "./engine.js";
 import { capturePrompt } from "./host.ts";
 import type { EditorState, PromptConfig } from "./model.ts";
 
-export function disabledToolsOf(config: PromptConfig): string[] {
-  if (!config.enabled) return [];
-  return config.profiles.find((profile) => profile.id === config.active)!.disabledTools;
-}
+export const disabledToolsOf = (config: PromptConfig): string[] => !config.enabled ? [] : config.profiles.find((profile) => profile.id === config.active)!.disabledTools;
 
 export interface PromptProfileAdapterOptions {
   /** When present, work started for an older session is discarded after each await. */
@@ -31,8 +28,7 @@ export function createPromptProfileAdapter(options: PromptProfileAdapterOptions 
     try {
       return loadActiveConfigSync().config;
     } catch (error) {
-      options.reportError?.(error, ctx);
-      return undefined;
+      return void options.reportError?.(error, ctx);
     }
   };
   return {
@@ -40,8 +36,7 @@ export function createPromptProfileAdapter(options: PromptProfileAdapterOptions 
       const token = options.guard?.identity();
       if (!live(token) || !ctx) return undefined;
       const config = activeConfig(ctx);
-      if (!config || !live(token)) return undefined;
-      return { disabledTools: disabledToolsOf(config) };
+      return config && live(token) ? { disabledTools: disabledToolsOf(config) } : undefined;
     },
     baseOptions: () => options.baseOptions?.(),
     finalize: async ({ options: inputs, externalForce, ctx, messages }) => {
@@ -49,9 +44,9 @@ export function createPromptProfileAdapter(options: PromptProfileAdapterOptions 
       if (!live(token)) return undefined;
       const config = activeConfig(ctx);
       if (!config || !live(token)) return undefined;
-      const forced = externalForce === undefined ? undefined : { upstream: externalForce };
       // A full prompt returned by another handler is opaque; sections are otherwise rendered from the final options.
-      const snapshot = await capturePrompt(forced === undefined ? { ...inputs, forceSystemPrompt: undefined } : inputs, { model: ctx.model }, forced);
+      const snapshot = await capturePrompt(externalForce === undefined ? { ...inputs, forceSystemPrompt: undefined } : inputs, { model: ctx.model },
+        externalForce === undefined ? undefined : { upstream: externalForce });
       if (!live(token)) return undefined;
       const profile = config.profiles.find((candidate) => candidate.id === config.active)!;
       if (config.enabled) {

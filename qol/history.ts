@@ -16,16 +16,12 @@ function readHistoryPrefix(path: string): string | undefined {
   }
   try {
     const size = fstatSync(fd).size;
-    if (size <= HISTORY_TAIL_BYTES) {
-      const buffer = Buffer.alloc(size);
-      const read = readSync(fd, buffer, 0, size, 0);
-      return buffer.toString("utf8", 0, read);
-    }
-    const buffer = Buffer.alloc(HISTORY_TAIL_BYTES);
-    const read = readSync(fd, buffer, 0, buffer.length, size - buffer.length);
-    if (read <= 0) return "";
-    const newline = buffer.subarray(0, read).indexOf(0x0a);
-    return newline < 0 ? "" : buffer.toString("utf8", newline + 1, read);
+    const length = Math.min(size, HISTORY_TAIL_BYTES);
+    const buffer = Buffer.alloc(length);
+    const read = readSync(fd, buffer, 0, length, size - length);
+    const text = buffer.toString("utf8", 0, read);
+    const newline = text.indexOf("\n");
+    return size === length ? text : newline < 0 ? "" : text.slice(newline + 1);
   } finally {
     closeSync(fd);
   }
@@ -33,66 +29,47 @@ function readHistoryPrefix(path: string): string | undefined {
 
 export function installHistory(path: string, onError: (error: unknown) => void): () => void {
   const history: string[] = [];
-  const remember = (text: string) => {
-    const index = history.indexOf(text);
-    if (index !== -1) history.splice(index, 1);
-    history.push(text);
-    // match the native editor's navigation bound; the journal keeps every entry.
-    if (history.length > HISTORY_LIMIT) history.shift();
-  };
-  let saved = "";
-  let savedFound = false;
-  const contents = readHistoryPrefix(path) ?? "";
-  if (contents) {
-    const lines = contents.split("\n");
-    const seen = new Set<string>();
-    for (let index = lines.length - 1; index >= 0 && history.length < HISTORY_LIMIT; index--) {
-      let value: unknown;
-      try { value = JSON.parse(lines[index] ?? ""); } catch { continue; }
-      if (typeof value !== "string" || !value.trim()) continue;
-      const trimmed = value.trim();
-      if (!savedFound) {
-        saved = trimmed;
-        savedFound = true;
+  for (const line of (readHistoryPrefix(path) ?? "").split("\n").reverse()) {
+    try {
+      const value: unknown = JSON.parse(line);
+      if (typeof value === "string" && value.trim() && !history.includes(value.trim())) {
+        history.push(value.trim());
+        if (history.length === HISTORY_LIMIT) break;
       }
-      if (seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      history.push(trimmed);
-    }
-    history.reverse();
+    } catch {}
   }
-
-  const seeded = new WeakSet<CustomEditor>();
-  const directory = dirname(path);
-  let directoryReady = false;
-  let reported = false;
+  history.reverse();
+  const state = { saved: history.at(-1), seeded: new WeakSet<CustomEditor>(), reported: false };
 
   return patchEditorHistory({
     addToHistory(_editor, text, original) {
       original(text);
       const trimmed = text.trim();
       if (!trimmed) return;
-      remember(trimmed);
-      if (trimmed === saved) return;
+      if (history.includes(trimmed)) history.splice(history.indexOf(trimmed), 1);
+      history.push(trimmed);
+      // match the native editor's navigation bound; the journal keeps every entry.
+      if (history.length > HISTORY_LIMIT) history.shift();
+      if (trimmed === state.saved) return;
       try {
-        if (!directoryReady) {
-          mkdirSync(directory, { recursive: true });
-          directoryReady = true;
-        }
+        mkdirSync(dirname(path), { recursive: true });
         // one append preserves other processes' entries; the leading newline isolates a torn tail.
         appendFileSync(path, `\n${JSON.stringify(trimmed)}`, { mode: 0o600 });
-        saved = trimmed;
+        state.saved = trimmed;
       } catch (error) {
-        directoryReady = false;
-        if (!reported) {
-          reported = true;
-          try { onError(error); } catch {}
+        if (!state.reported) {
+          state.reported = true;
+          try {
+            onError(error);
+          } catch {
+            // A failing error reporter must not break native history.
+          }
         }
       }
     },
     handleInput(editor, data, original) {
-      if (!seeded.has(editor)) {
-        seeded.add(editor);
+      if (!state.seeded.has(editor)) {
+        state.seeded.add(editor);
         for (const text of history) original.addToHistory(text);
       }
       original.handleInput(data);
