@@ -110,7 +110,7 @@ test("persona and system-prompt profile composition matches across subsystem ini
       assert.deepEqual(host.notifications, []);
       assert.equal(options.sections[PERSONA_SECTION], personaPromptSection(writer));
       assert.equal(options.sections[SUBAGENTS_SECTION], "child: CHILD_DESC");
-      assert.deepEqual(options.selectedTools, ["read", "bash", "delegate"]);
+      assert.deepEqual(options.selectedTools, ["read", "bash", "write", "delegate"]);
       assert.deepEqual(host.pushed, [["read", "bash", "write", "delegate"]]);
       assert.deepEqual(host.active(), ["read", "bash", "write", "delegate"]);
       summaries[order] = {
@@ -141,7 +141,7 @@ test("prompt assembly pushes the persona-owned active loadout and leaves host to
   const narrowed = { cwd: "/unused", sections: {}, selectedTools: ["read", "bash"] } as unknown as PromptInputs;
   await beforeAgentStart(host.events, narrowed, host.context);
   assert.equal(narrowed.sections[PERSONA_SECTION], personaPromptSection(writer));
-  assert.deepEqual(narrowed.selectedTools, ["read"]);
+  assert.deepEqual(narrowed.selectedTools, ["read", "bash"]);
   assert.deepEqual(host.pushed, [["read", "bash"]], "the profile filter must not rewrite the persona-owned active loadout");
   assert.deepEqual(host.active(), ["read", "bash"]);
 });

@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { basename, isAbsolute, relative } from "node:path";
+import { closeSync, existsSync, openSync, readFileSync, readdirSync, readSync, statSync } from "node:fs";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { openBrowser } from "../web.ts";
 import { clockTime } from "../format.ts";
@@ -7,12 +7,13 @@ import { configPath, hostSessionsDir, subagentSessionsDir, usageCachePath } from
 import type { SessionFacts } from "../session-facts.ts";
 import { isRecord } from "../util.ts";
 import { buildPanelState, type PanelState } from "./panel-state.ts";
-import { loadConfigSnapshot, sanitizeConfig, saveConfig, withGeneratedWidgetKey, isValidClientId, type FlexConfig } from "./config.ts";
+import { applyConfigPatch, generateWidgetKey, isValidClientId, loadConfigSnapshot, sanitizeConfig, updateFlexConfig, type FlexConfig } from "./config.ts";
 import { createPresenceLock, listProcesses, presenceLockPath, publish, removeProcess, selectProcess, type PresenceState, type ProcessInfo } from "./processes.ts";
 import { buildActivity, DiscordPresence } from "./presence.ts";
 import { gitBranch } from "./runtime.ts";
-import { transcriptTotals, type UsageTotals } from "../session.ts";
+import { addTotals, emptyTotals, sessionHeader, transcriptTotals, type UsageTotals } from "../session.ts";
 import { createUsageStore, type UsageStore } from "./usage.ts";
+import { parseSessionBuffer } from "./usage-parser.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 import { buildVariables, type VariableContext } from "./variables.ts";
 import { buildWidgetPayload, widgetLocalUrl, startWidgetServer, type WidgetServer } from "./widget.ts";
@@ -22,6 +23,49 @@ type PanelResponse = { ok: boolean; error?: string; key?: string };
 
 const contains = (directory: string, path: string): boolean =>
 	!relative(directory, path).startsWith("..") && !isAbsolute(relative(directory, path));
+
+type CachedChildSession = { size: number; mtimeMs: number; parent?: string; totals?: UsageTotals };
+
+function sessionParentOf(path: string): string | undefined {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const buffer = Buffer.alloc(16 * 1024);
+		const count = readSync(fd, buffer, 0, buffer.length, 0);
+		for (const line of buffer.subarray(0, count).toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/)) {
+			if (!line.trim()) continue;
+			try {
+				return sessionHeader(JSON.parse(line) as unknown)?.parentSession;
+			} catch {
+				return undefined;
+			}
+		}
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) try { closeSync(fd); } catch {}
+	}
+	return undefined;
+}
+
+function listChildSessionFiles(root: string): string[] {
+	const files: string[] = [];
+	const walk = (directory: string): void => {
+		let entries;
+		try {
+			entries = readdirSync(directory, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			const path = resolve(directory, entry.name);
+			if (entry.isDirectory()) walk(path);
+			else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(path);
+		}
+	};
+	walk(root);
+	return files.sort((a, b) => a.localeCompare(b));
+}
 
 export interface FlexCoordinatorDeps {
 	facts: SessionFacts;
@@ -51,7 +95,8 @@ export class FlexCoordinator {
 	private self?: ProcessInfo;
 	private presenceEpoch = 0;
 	private pendingTotals?: UsageTotals;
-	private totalsCache?: { manager: unknown; key: string; count: number; totals: UsageTotals };
+	private totalsCache?: { manager: unknown; key: string; count: number; parentFile?: string; children: string; totals: UsageTotals };
+	private readonly childSessionCache = new Map<string, CachedChildSession>();
 	private timers: NodeJS.Timeout[] = [];
 	private updateTimer?: NodeJS.Timeout;
 	private widgetServer?: WidgetServer;
@@ -60,7 +105,10 @@ export class FlexCoordinator {
 	private reportedPresenceError = "";
 	private widgetSnapshotAt = 0;
 	private widgetGeneration = 0;
+	private widgetRun?: Promise<void>;
 	private panelValue?: Panel;
+	private panelOpening?: { generation: number; promise: Promise<Panel | undefined> };
+	private panelGeneration = 0;
 
 	constructor(private readonly deps: FlexCoordinatorDeps) {
 		this.store = createUsageStore({ dirs: () => this.scannedDirs(), cachePath: usageCachePath() });
@@ -70,6 +118,8 @@ export class FlexCoordinator {
 			facts.on("session_start", () => this.beginSession()),
 			facts.on("input", ({ source }) => void (source !== "extension" && facts.snapshot().interactive && this.publishSelfProcess())),
 			facts.on("before_agent_start", ({ messageType }) => void (messageType === "user" && this.touch(400))),
+			facts.on("agent_start", () => this.refreshRunState()),
+			facts.on("session_tree", ({ ctx }) => this.sessionTreeChanged(ctx)),
 			facts.on("agent_settled", () => this.touch(500)),
 			facts.on("model_select", () => this.touch(300)),
 			facts.on("thinking_level_select", () => this.touch(300)),
@@ -101,8 +151,25 @@ export class FlexCoordinator {
 		this.scheduleUpdate(delay);
 	}
 
+	private async refreshRunState(): Promise<void> {
+		if (!this.deps.facts.snapshot().interactive) return;
+		clearTimeout(this.updateTimer);
+		this.updateTimer = undefined;
+		this.publishSelfProcess();
+		await this.syncPresence(true);
+		await this.syncWidget().catch(this.deps.reportError);
+	}
+
 	config = (): FlexConfig => this.configValue;
 	presencePublicState = (): PresenceState => this.presence.state;
+	effectivePresence = (): { state: PresenceState; error: string; local: boolean } => {
+		const { chosen, local } = this.selection();
+		if (local) return { state: this.presence.state, error: this.presence.error ?? "", local: true };
+		const profile = this.configValue.presence;
+		if (!profile.enabled || !isValidClientId(profile.clientId)) return { state: "off", error: "", local: false };
+		return { state: chosen?.presence ?? "off", error: chosen?.presenceError ?? "", local: false };
+	};
+	effectivePresenceState = (): PresenceState => this.effectivePresence().state;
 	activeProcesses = (): ProcessInfo[] => listProcesses(Date.now(), this.self);
 	warmUsage = (): void => void this.store.get().catch(() => {});
 	invalidateUsage = (): void => this.store.invalidate();
@@ -150,15 +217,64 @@ export class FlexCoordinator {
 		};
 	}
 
+	private childTotals(parentFile: string | undefined): { totals: UsageTotals; revision: string } {
+		const totals = emptyTotals();
+		if (!parentFile) return { totals, revision: "" };
+		const parent = resolve(parentFile);
+		const root = subagentSessionsDir();
+		if (!existsSync(root)) return { totals, revision: "" };
+		const seen = new Set<string>();
+		for (const path of listChildSessionFiles(root)) {
+			seen.add(path);
+			let info;
+			try {
+				info = statSync(path);
+			} catch {
+				continue;
+			}
+			const entry = this.childSessionCache.get(path);
+			if (entry && entry.size === info.size && entry.mtimeMs === info.mtimeMs) continue;
+			const parentSession = sessionParentOf(path);
+			let childTotals: UsageTotals | undefined;
+			if (parentSession) {
+				try {
+					const parsed = parseSessionBuffer(readFileSync(path));
+					childTotals = emptyTotals();
+					for (const bucket of Object.values(parsed.days)) addTotals(childTotals, bucket);
+				} catch {}
+			}
+			this.childSessionCache.set(path, { size: info.size, mtimeMs: info.mtimeMs, ...(parentSession ? { parent: parentSession } : {}), ...(childTotals ? { totals: childTotals } : {}) });
+		}
+		for (const path of this.childSessionCache.keys()) if (!seen.has(path)) this.childSessionCache.delete(path);
+		const included = new Set<string>([parent]);
+		const revisions: string[] = [];
+		let added = true;
+		while (added) {
+			added = false;
+			for (const [path, entry] of this.childSessionCache) {
+				if (included.has(path) || !entry.parent || !entry.totals || !included.has(resolve(entry.parent))) continue;
+				included.add(path);
+				addTotals(totals, entry.totals);
+				revisions.push(`${path}:${entry.size}:${entry.mtimeMs}`);
+				added = true;
+			}
+		}
+		return { totals, revision: revisions.join("|") };
+	}
+
 	private sessionTotals(ctx: ExtensionContext): UsageTotals {
-		const manager = ctx.sessionManager as ExtensionContext["sessionManager"] & { getEntryCount?: () => number };
+		const manager = ctx.sessionManager as ExtensionContext["sessionManager"] & Partial<{ getEntryCount: () => number; getSessionFile: () => string | undefined }>;
 		const identity = this.deps.facts.identity();
 		const key = `${identity.key}:${identity.generation}`;
 		const count = typeof manager.getEntryCount === "function" ? manager.getEntryCount() : undefined;
+		const parentFile = typeof manager.getSessionFile === "function" ? manager.getSessionFile() : this.deps.facts.snapshot().sessionFile;
+		const children = this.childTotals(parentFile);
 		const cached = this.totalsCache;
-		if (count !== undefined && cached?.manager === manager && cached.key === key && cached.count === count) return cached.totals;
+		if (count !== undefined && cached?.manager === manager && cached.key === key && cached.count === count
+			&& cached.parentFile === parentFile && cached.children === children.revision) return cached.totals;
 		const totals = transcriptTotals(manager.getEntries());
-		if (count !== undefined) this.totalsCache = { manager, key, count, totals };
+		addTotals(totals, children.totals);
+		if (count !== undefined) this.totalsCache = { manager, key, count, parentFile, children: children.revision, totals };
 		return totals;
 	}
 
@@ -197,6 +313,13 @@ export class FlexCoordinator {
 		this.widgetGeneration++;
 		this.widgetServer?.close();
 		Object.assign(this, { widgetServer: undefined, widgetSnapshotAt: 0 });
+	}
+
+	async sessionTreeChanged(ctx: ExtensionContext): Promise<void> {
+		this.deps.facts.setContext(ctx);
+		this.totalsCache = undefined;
+		this.reloadConfig();
+		await this.refreshRunState();
 	}
 
 	clearTimers(): void {
@@ -257,9 +380,9 @@ export class FlexCoordinator {
 		this.stopPresence();
 		this.self = undefined;
 		this.totalsCache = undefined;
+		this.childSessionCache.clear();
 		this.widgetStop();
-		this.panelValue?.close();
-		this.panelValue = undefined;
+		this.closePanel();
 	}
 
 	private beginSession(): void {
@@ -350,86 +473,143 @@ export class FlexCoordinator {
 		if (this.presence.state === "off" || push) await this.pushActivity(ctx, processes.length, ++this.presenceEpoch, this.deps.facts.identity());
 	}
 
-	async syncWidget(options: { refresh?: boolean } = {}): Promise<void> {
+	private async reconcileWidget(options: { refresh?: boolean } = {}): Promise<void> {
 		const ctx = this.deps.facts.context();
 		const session = this.deps.facts.identity();
 		if (this.stopped || !this.deps.facts.snapshot().interactive || !ctx) return;
-		const widget = this.configValue.widget;
+		let widget = this.configValue.widget;
 		if (!widget.enabled) return this.widgetStop();
-		if (!widget.key) return await this.applyConfig(withGeneratedWidgetKey(this.configValue));
+		if (!widget.key) {
+			await this.commitConfig((current) => current, false);
+			widget = this.configValue.widget;
+			if (!widget.enabled) return this.widgetStop();
+		}
 		const processes = this.activeProcesses();
 		const chosen = selectProcess(processes, this.configValue.source);
 		if (chosen && chosen.pid !== process.pid) return this.widgetStop();
 		let needsSnapshot = options.refresh !== false;
+		let generation = this.widgetGeneration;
 		const existing = this.widgetServer;
 		if (existing && !existing.closed() && existing.port === widget.port && existing.key === widget.key) {
 			this.widgetError = this.reportedWidgetError = "";
 		} else {
-			this.widgetStop();
-			const generation = ++this.widgetGeneration;
+			if (existing) this.widgetStop();
+			generation = ++this.widgetGeneration;
 			try {
 				const server = await startWidgetServer({
 					port: widget.port,
 					key: widget.key,
-					onError: (error) => this.reportWidgetError(generation, error) && this.widgetStop(),
+					onError: (error) => {
+						if (this.reportWidgetError(generation, error)) this.widgetStop();
+					},
 				});
-				if (generation === this.widgetGeneration) {
-					this.widgetServer = server;
-					this.widgetError = this.reportedWidgetError = "";
-					needsSnapshot = true;
-				} else server.close();
+				if (generation !== this.widgetGeneration) {
+					server.close();
+					return;
+				}
+				this.widgetServer = server;
+				this.widgetError = this.reportedWidgetError = "";
+				needsSnapshot = true;
 			} catch (error) {
 				this.reportWidgetError(generation, error);
+				return;
 			}
-			if (!this.widgetServer) return;
 		}
 		if (!needsSnapshot) return;
 		const fresh = await this.variableContext(ctx, processes.length, 120_000, undefined, true);
 		const latest = this.configValue.widget;
-		if (this.isStopped() || !this.deps.facts.isCurrent(session) || !latest.enabled || latest.port !== widget.port || latest.key !== widget.key) return;
-		this.widgetServer?.setSnapshot(buildWidgetPayload(fresh));
+		const server = this.widgetServer;
+		if (this.isStopped() || generation !== this.widgetGeneration || !this.deps.facts.isCurrent(session)
+			|| !latest.enabled || latest.port !== widget.port || latest.key !== widget.key
+			|| !server || server.closed() || server.port !== widget.port || server.key !== widget.key) return;
+		server.setSnapshot(buildWidgetPayload(fresh));
 		this.widgetSnapshotAt = Date.now();
 	}
 
-	async applyConfig(next: FlexConfig): Promise<void> {
-		await saveConfig(next.widget.enabled && !next.widget.key ? withGeneratedWidgetKey(next) : next);
-		// Pair the snapshot with its own stamp; another writer between the two cannot stale-cache us.
-		const loaded = loadConfigSnapshot();
-		this.configValue = loaded.config;
-		this.configStamp = loaded.stamp;
+	async syncWidget(options: { refresh?: boolean } = {}): Promise<void> {
+		const previous = this.widgetRun;
+		const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() => this.reconcileWidget(options));
+		this.widgetRun = run;
+		try {
+			await run;
+		} finally {
+			if (this.widgetRun === run) this.widgetRun = undefined;
+		}
+	}
+
+	private adoptConfig(committed: FlexConfig): void {
+		const snapshot = loadConfigSnapshot();
+		this.configValue = JSON.stringify(snapshot.config) === JSON.stringify(committed) ? committed : snapshot.config;
+		this.configStamp = snapshot.stamp;
 		this.deps.clearError();
 		if (!this.stopped && this.deps.facts.snapshot().interactive) this.startTimers();
 		this.publishSelfProcess();
-		if (this.stopped || !this.deps.facts.snapshot().interactive) return;
+	}
+
+	private async commitConfig(update: (current: FlexConfig) => FlexConfig, sync = true): Promise<FlexConfig> {
+		const committed = await updateFlexConfig(update);
+		this.adoptConfig(committed);
+		if (!sync || this.stopped || !this.deps.facts.snapshot().interactive) return committed;
 		await this.syncPresence(true);
 		await this.syncWidget().catch(this.deps.reportError);
+		return committed;
+	}
+
+	async applyConfig(next: FlexConfig): Promise<void> {
+		await this.commitConfig(() => next);
 	}
 
 	private setEnabled = (section: "presence" | "widget", enabled: boolean): Promise<void> =>
-		this.applyConfig(sanitizeConfig({ ...this.configValue, [section]: { ...this.configValue[section], enabled } }, this.configValue));
+		this.commitConfig((current) => ({ ...current, [section]: { ...current[section], enabled } })).then(() => {});
 
 	setPresenceEnabled = (enabled: boolean): Promise<void> => this.setEnabled("presence", enabled);
 	setWidgetEnabled = (enabled: boolean): Promise<void> => this.setEnabled("widget", enabled);
-	rotateWidgetKey = (): Promise<void> => this.applyConfig(withGeneratedWidgetKey(this.configValue));
+	rotateWidgetKey = (): Promise<void> => this.commitConfig((current) => ({ ...current, widget: { ...current.widget, key: generateWidgetKey() } })).then(() => {});
 
 	async reconnectPresence(): Promise<void> {
+		if (!this.selection().local) return;
 		this.stopPresence();
 		await this.syncPresence(true);
+	}
+
+	private closePanel(): void {
+		this.panelGeneration++;
+		this.panelOpening = undefined;
+		this.panelValue?.close();
+		this.panelValue = undefined;
 	}
 
 	async openPanel(ctx: ExtensionCommandContext): Promise<void> {
 		this.warmUsage();
 		let panel = this.panelValue;
+		let owner = true;
 		if (!panel || panel.closed()) {
-			this.panelValue = panel = await startPanel({
-				state: () => this.panelState(),
-				save: (body) => this.panelSave(body),
-				source: (body) => this.panelSource(body),
-				widget: (body) => this.panelWidget(body),
-				reconnect: () => void this.reconnectPresence().catch(this.deps.reportError),
-			});
+			if (this.panelOpening) {
+				owner = false;
+				panel = await this.panelOpening.promise;
+			} else {
+				const generation = ++this.panelGeneration;
+				const promise = startPanel({
+					state: () => this.panelState(),
+					save: (body) => this.panelSave(body),
+					source: (body) => this.panelSource(body),
+					widget: (body) => this.panelWidget(body),
+					reconnect: () => void this.reconnectPresence().catch(this.deps.reportError),
+				}).then((opened) => {
+					if (generation !== this.panelGeneration || this.stopped) {
+						opened.close();
+						return undefined;
+					}
+					this.panelValue = opened;
+					return opened;
+				}).finally(() => {
+					if (this.panelOpening?.generation === generation) this.panelOpening = undefined;
+				});
+				this.panelOpening = { generation, promise };
+				panel = await promise;
+			}
 		}
-		if (panel.closed()) return;
+		if (!owner || !panel || panel.closed()) return;
 		const url = panel.url;
 		ctx.ui.notify(openBrowser(url) ? `flex panel opened · ${url}` : `open ${url}`, "info");
 	}
@@ -450,6 +630,7 @@ export class FlexCoordinator {
 			cwd: ctx?.cwd,
 			presenceState: this.presence.state,
 			presenceError: this.presence.error,
+			effectivePresence: this.effectivePresence(),
 			widgetStatus: {
 				running: this.widgetServer !== undefined,
 				error: this.widgetError || undefined,
@@ -463,30 +644,25 @@ export class FlexCoordinator {
 	}
 
 	async panelSave(body: unknown): Promise<PanelResponse> {
-		this.reloadConfig();
-		const config = this.configValue;
-		const patch = isRecord(body) ? body : {};
-		const merge = (key: "presence" | "widget") => isRecord(patch[key]) ? { ...config[key], ...patch[key] } : config[key];
-		await this.applyConfig(sanitizeConfig({
-			...config,
-			presence: merge("presence"),
-			widget: merge("widget"),
-			usage: patch.usage ?? config.usage,
-		}, config));
+		const patch = isRecord(body) && isRecord(body.patch) ? body.patch : body;
+		await this.commitConfig((current) => applyConfigPatch(current, patch));
 		return { ok: true };
 	}
 
 	async panelSource(body: unknown): Promise<PanelResponse> {
-		this.reloadConfig();
-		const config = this.configValue;
-		await this.applyConfig(sanitizeConfig({ ...config, source: isRecord(body) ? body.source : undefined }, config));
+		await this.commitConfig((current) => ({
+			...current,
+			source: isRecord(body) && (body.source === "latest" || body.source === "longest") ? body.source : current.source,
+		}));
 		return { ok: true };
 	}
 
 	async panelWidget(body: unknown): Promise<PanelResponse> {
-		this.reloadConfig();
 		if (!isRecord(body) || body.action !== "regenerate") return { ok: false, error: "unknown action" };
-		await this.applyConfig(withGeneratedWidgetKey(this.configValue));
-		return { ok: true, key: this.configValue.widget.key };
+		const committed = await this.commitConfig((current) => ({
+			...current,
+			widget: { ...current.widget, key: generateWidgetKey() },
+		}));
+		return { ok: true, key: committed.widget.key };
 	}
 }

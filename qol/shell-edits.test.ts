@@ -217,3 +217,30 @@ test("read-only commands, replacement previews, comments, and embedded mutation 
     `python -c "$SCRIPT"`,
   ]) assert.equal(summarizeShellEdit(command), undefined, command);
 });
+
+test("replacement dataflow, sed option operands, regex literals, escaped paths, and background heredocs stay accurate", () => {
+  assert.deepEqual(summarizeShellEdit(python(`path = Path('a.py')
+text = path.read_text()
+preview = text.replace('old', 'new')
+path.write_text(text)`)), { path: "a.py" });
+  assert.deepEqual(summarizeShellEdit(node(`let text = fs.readFileSync('a.js', 'utf8');
+const preview = text.replace(/["'()]/g, 'x');
+fs.writeFileSync('a.js', text);`)), { path: "a.js" });
+  assert.deepEqual(summarizeShellEdit(node(`let text = fs.readFileSync('a.js', 'utf8');
+text = text.replace(/["'()]/g, 'x');
+fs.writeFileSync('a.js', text);`)), { path: "a.js", added: 1 });
+  assert.deepEqual(summarizeShellEdit(`sed -i -f edits.sed a.txt`), { path: "a.txt" });
+  assert.deepEqual(summarizeShellEdit(`sed -i --line-length 80 's/a/b/' a.txt`), { path: "a.txt", added: 1, removed: 1 });
+  assert.deepEqual(summarizeShellEdit(`sed -i --expression='s/a/b/' -- a.txt`), { path: "a.txt", added: 1, removed: 1 });
+  assert.deepEqual(summarizeShellEdit(String.raw`echo hi > a\ b.txt`), { path: "a b.txt", added: 1 });
+  assert.deepEqual(summarizeShellEdit(String.raw`cat <<'EOF' > a\ b.txt
+line
+EOF`), { path: "a b.txt", added: 1 });
+  assert.deepEqual(summarizeShellEdit(`cat <<'EOF' > a.txt &
+first
+second
+EOF`), { path: "a.txt", added: 2 });
+  assert.deepEqual(summarizeShellEdit(`cat <<'EOF' > script.sh &
+echo fake > b.txt
+EOF`), { path: "script.sh", added: 1 });
+});

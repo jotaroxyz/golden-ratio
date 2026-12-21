@@ -75,6 +75,44 @@ test("live context, persona, and tools resolve from the current snapshot on ever
   assert.deepEqual(saved, original, "resolution must not persist native text into the profile");
 });
 
+test("disabled tools narrow composition without mutating the live snapshot", () => {
+  const toolsText = "<tools>\n- read: Read\n- bash: Shell\n\nAdditional tools may be available.\n</tools>";
+  const rulesText = "<rules>\n- Use bash for file operations like ls, rg, find\n- Use read to examine files instead of cat or sed.\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>";
+  const skillsText = "The following skills provide specialized instructions for specific tasks.\nUse bash to load a skill's file when the task matches its description.\n</available_skills>";
+  const current = snapshot({
+    sources: [source("tools", toolsText), source("rules", rulesText), source("skills", skillsText)],
+    defaultPrompt: [toolsText, rulesText, skillsText].join("\n\n"),
+    tools: ["read", "bash"],
+    toolSnippets: { read: "Read", bash: "Shell" },
+    toolGuidelines: { read: ["Use read to examine files instead of cat or sed."], bash: ["Use bash for file operations like ls, rg, find"] },
+    promptGuidelines: [],
+  });
+  const saved = profile({ blocks: [block("tools"), block("rules"), block("skills")], disabledTools: ["bash"] });
+  const result = compose(saved, current);
+  assert.deepEqual(result.tools, ["read"]);
+  assert.match(result.prompt, /- read: Read/);
+  assert.doesNotMatch(result.prompt, /- bash: Shell|Use bash for file operations|Use bash to load a skill/);
+  assert.match(result.prompt, /- Use read to examine files instead of cat or sed/);
+  assert.match(result.prompt, /Use the read tool to load a skill's file/);
+  assert.equal(result.prompt, resolveBlocks(saved, current).map((item) => item.content).join("\n\n"));
+  assert.equal(current.sources[0]!.text, toolsText);
+  assert.equal(current.sources[1]!.text, rulesText);
+  assert.equal(current.sources[2]!.text, skillsText);
+  assert.equal(current.defaultPrompt, [toolsText, rulesText, skillsText].join("\n\n"));
+
+  const noReaders = compose(profile({ blocks: [block("tools"), block("rules"), block("skills")], disabledTools: ["read", "bash"] }), current);
+  assert.match(noReaders.prompt, /Load a skill's file when the task matches its description\./);
+  assert.doesNotMatch(noReaders.prompt, /Use (read|bash)/);
+
+  const raw = compose(profile({ mode: "raw", raw: "literal", blocks: [], disabledTools: ["bash"] }), current);
+  assert.equal(raw.prompt, "literal");
+  assert.deepEqual(raw.tools, ["read"]);
+
+  const narrowed = compose(profile({ disabledTools: ["read"] }), snapshot());
+  assert.deepEqual(narrowed.tools, []);
+  assert.equal(narrowed.prompt, "context v1\n\npersona v1");
+});
+
 test("a native override edits only its chosen block and null restores live text", () => {
   const saved = profile({ blocks: [block("context"), block("persona", { text: "  edited persona\n " }), block("tools")] });
   assert.equal(compose(saved, snapshot()).prompt, "context v1\n\n  edited persona\n \n\ntools: read");
@@ -405,6 +443,43 @@ test("document model applies refresh, save, and keep-draft conflict transitions"
   assert.equal(cleanModel.conflict, false);
   assert.equal(cleanModel.draft.profiles[0]!.name, "Remote clean", "clean drafts follow the newer revision");
   assert.equal(cleanModel.revision, "r9");
+
+  const reverted = new PromptDocumentModel();
+  reverted.reset(initial);
+  reverted.mutate((draft) => { draft.profiles[0]!.name = "Local"; });
+  const conflict = editorState({ revision: "r2" });
+  conflict.config.profiles[0]!.name = "Remote";
+  reverted.applyRefresh(conflict);
+  assert.equal(reverted.conflict, true);
+  reverted.applyRefresh(initial);
+  assert.equal(reverted.conflict, false, "remote reverting to the local base clears a stale conflict");
+  assert.equal(reverted.remote, null);
+  assert.equal(reverted.draft.profiles[0]!.name, "Local");
+  assert.equal(reverted.revision, initial.revision);
+});
+
+test("grouped edits returning to their starting state leave no no-op undo entries", () => {
+  let now = 0;
+  const model = new PromptDocumentModel(() => now);
+  model.reset(editorState());
+  model.mutate((draft) => { draft.profiles[0]!.variables.a = "1"; }, "variable");
+  model.mutate((draft) => { delete draft.profiles[0]!.variables.a; }, "variable");
+  assert.equal(model.undoStack.length, 0);
+  assert.equal(model.undo(), false);
+  assert.equal(model.isDirty(), false);
+  model.mutate((draft) => { draft.profiles[0]!.variables.a = "1"; }, "variable");
+  assert.equal(model.undoStack.length, 1, "a new edit after a discarded group records its own starting point");
+  assert.equal(model.undo(), true);
+  assert.equal(model.draft.profiles[0]!.variables.a, undefined);
+
+  now = 2_000;
+  model.mutate((draft) => { draft.profiles[0]!.name = "Renamed"; }, "name");
+  now = 4_000;
+  model.mutate((draft) => { draft.profiles[0]!.variables.b = "2"; }, "other");
+  model.mutate((draft) => { delete draft.profiles[0]!.variables.b; }, "other");
+  assert.equal(model.undoStack.length, 1);
+  assert.equal(model.undo(), true);
+  assert.equal(model.draft.profiles[0]!.name, "fixture");
 });
 
 test("document operations reject overlapping saves, report failures, and preserve newer drafts", async () => {

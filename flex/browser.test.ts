@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { start } from "./web/client/main.js";
+import { cacheHitRate, mixBreakdown } from "./web/client/metrics.js";
 import { DEFAULT_CONFIG } from "./config.ts";
 import { buildPanelState, type PanelState } from "./panel-state.ts";
 import { emptyTotals } from "../session.ts";
@@ -166,9 +167,10 @@ function browser(reduce = false) {
 		fetch: (path: string, init?: FetchInit) => { const body: unknown = init?.body ? JSON.parse(init.body) : undefined; requests.push({ path, method: init?.method ?? "GET", body, headers: init?.headers ?? {} }); return new Promise<Reply>((resolve) => pending.push(resolve)); },
 	};
 	start(context as any);
+	const answer = async (body: unknown, index = 0) => { const resolve = pending.splice(index, 1)[0]; assert.ok(resolve, "no pending request"); resolve({ ok: true, status: 200, json: () => Promise.resolve(body) }); await flush(); };
 	return {
-		element, media, window, document, location, replaced, requests, downloads, clipboard, cardText, timers, intervals,
-		async reply(body: unknown) { const resolve = pending.shift(); assert.ok(resolve, "no pending request"); resolve({ ok: true, status: 200, json: () => Promise.resolve(body) }); await flush(); assert.notEqual(element("save-status").className, "save-status bad", element("save-status").textContent); },
+		element, media, window, document, location, replaced, requests, downloads, clipboard, cardText, timers, intervals, answer,
+		async reply(body: unknown, index = 0) { await answer(body, index); assert.notEqual(element("save-status").className, "save-status bad", element("save-status").textContent); },
 		frames() { const batch = [...frames.values()]; frames.clear(); for (const callback of batch) callback(300); },
 		choose(name: string, value: string) { const radio = root.querySelector(`input[name="${name}"][value="${value}"]`); assert.ok(radio); for (const other of root.querySelectorAll(`input[name="${name}"]`)) other.checked = other === radio; radio.emit("change"); },
 		period(value: string) { const button = element("periods").querySelector(`[data-period="${value}"]`); assert.ok(button); button.click(); },
@@ -459,8 +461,120 @@ test("reloads and save completion retain form edits made during a request", asyn
 	ui.element("reload").click(); await ui.reply(snapshot([20, 30]));
 	assert.equal(ui.element("details").value, "first draft");
 	ui.element("save").click();
+	assert.deepEqual(ui.requests.at(-1)?.body, { patch: { presence: { details: "first draft" } } });
 	ui.element("details").value = "newer draft"; ui.element("details").emit("input");
 	await ui.reply({ ok: true });
 	assert.equal(ui.element("details").value, "newer draft");
 	assert.equal(ui.element("save-status").textContent, "unsaved changes");
+	assert.equal(ui.element("savebar").dataset.dirty, "true");
+	ui.element("save").click();
+	assert.deepEqual(ui.requests.at(-1)?.body, { patch: { presence: { details: "newer draft" } } });
+	await ui.reply({ ok: true });
+	await ui.reply(snapshot());
+	assert.equal(ui.element("save-status").textContent, "saved");
+});
+
+test("button and widget edits mark dirty, update preview, and send leaf patches", async () => {
+	const ui = browser(); await ui.reply(snapshot());
+	const label = ui.element("btn1Label"), url = ui.element("btn1Url");
+	label.value = "Play"; label.emit("input");
+	url.value = "https://example.com"; url.emit("input");
+	assert.equal(ui.element("savebar").dataset.visible, "true");
+	assert.equal(ui.element("savebar").dataset.dirty, "true");
+	assert.equal(ui.element("save-status").textContent, "unsaved changes");
+	assert.equal(ui.element("preview-buttons").textContent, "Play");
+	assert.equal(ui.element("preview-empty").style.display, "none");
+	const port = ui.element("widget-port");
+	port.value = "9001"; port.emit("input");
+	ui.element("save").click();
+	const request = ui.requests.at(-1);
+	assert.ok(request);
+	assert.equal(request.path, "/api/config");
+	assert.deepEqual(request.body, { patch: { presence: { buttons: [{ label: "Play", url: "https://example.com" }] }, widget: { port: 9001 } } });
+	await ui.reply({ ok: true });
+	assert.equal(ui.requests.at(-1)?.path, "/api/state");
+	await ui.reply(snapshot());
+	assert.equal(ui.element("savebar").dataset.dirty, "false");
+	assert.equal(ui.element("save-status").textContent, "saved");
+});
+
+test("in-flight state loads preserve edits and stale responses are discarded", async () => {
+	const ui = browser(); await ui.reply(snapshot());
+	ui.element("reload").click();
+	ui.element("details").value = "edited mid-load"; ui.element("details").emit("input");
+	await ui.reply(snapshot([20, 30]));
+	assert.equal(ui.element("details").value, "edited mid-load");
+	assert.equal(ui.element("savebar").dataset.dirty, "true");
+	assert.equal(ui.element("save-status").textContent, "unsaved changes");
+
+	const stale = browser(); await stale.reply(snapshot());
+	stale.element("reload").click();
+	stale.element("reload").click();
+	await stale.answer(snapshot([70, 80]), 1);
+	assert.equal(stale.element("chart-summary").textContent, "peak 80 (2026-01-02) · avg 75/active day");
+	await stale.answer(snapshot([5, 6]), 0);
+	assert.equal(stale.element("chart-summary").textContent, "peak 80 (2026-01-02) · avg 75/active day");
+});
+
+test("source switches roll back on failure and ignore stale state responses", async () => {
+	const ui = browser(); await ui.reply(snapshot());
+	ui.choose("source", "longest");
+	assert.deepEqual(ui.requests.at(-1)?.body, { source: "longest" });
+	await ui.answer({ ok: false, error: "nope" });
+	assert.equal(ui.document.querySelector('input[name="source"][value="latest"]')?.checked, true);
+	assert.equal(ui.document.querySelector('input[name="source"][value="longest"]')?.checked, false);
+	assert.equal(ui.element("save-status").textContent, "nope");
+	ui.choose("source", "longest");
+	await ui.answer({ ok: true });
+	assert.equal(ui.requests.at(-1)?.path, "/api/state");
+	ui.choose("source", "latest");
+	await ui.answer({ ok: true }, 1);
+	assert.equal(ui.requests.at(-1)?.path, "/api/state");
+	const latest = snapshot(); latest.meta.source = "latest";
+	await ui.answer(latest, 1);
+	assert.equal(ui.document.querySelector('input[name="source"][value="latest"]')?.checked, true);
+	const previous = snapshot(); previous.meta.source = "longest";
+	await ui.answer(previous, 0);
+	assert.equal(ui.document.querySelector('input[name="source"][value="latest"]')?.checked, true);
+});
+
+test("charts span single-point cumulative paths, prefer non-empty allDays, and enable rhythm transitions first", async () => {
+	const single = browser(); await single.reply(snapshot([100]));
+	single.choose("chartType", "cumulative");
+	const paths = single.element("chart").querySelectorAll("path");
+	assert.match(paths[1]?.getAttribute("d") ?? "", /^M0\.00,.* L600\.00,/);
+	single.choose("chartType", "rhythm");
+	assert.equal(child(at(child(single.element("rhythm-wrap"), ".rhythm-hours"), 3), "i").writes.at(-1)?.ready, true);
+	assert.equal(child(child(single.element("rhythm-wrap"), ".rhythm-days"), ".rd-fill").writes.at(-1)?.ready, true);
+
+	const heat = browser();
+	const panel = snapshot([10, 20]);
+	panel.stats.allDays = panel.stats.allDays?.slice(0, 2);
+	panel.stats.yearDays = Array.from({ length: 365 }, (_, index) => ({
+		date: new Date(Date.UTC(2025, 0, index + 1)).toISOString().slice(0, 10),
+		total: index === 0 ? 5 : 0, cost: 0, messages: 0,
+	}));
+	await heat.reply(panel);
+	heat.choose("chartType", "heatmap");
+	assert.equal(heat.element("heatmap-wrap").querySelectorAll(".hm-sq").filter((square) => !square.classList.contains("empty")).length, 2);
+
+	const fallback = browser();
+	const fallbackPanel = snapshot([10, 20]);
+	fallbackPanel.stats.allDays = [];
+	await fallback.reply(fallbackPanel);
+	fallback.choose("chartType", "heatmap");
+	assert.equal(fallback.element("heatmap-wrap").querySelectorAll(".hm-sq").filter((square) => !square.classList.contains("empty")).length, 2);
+});
+
+test("cache hit includes cacheWrite and token mix does not double-count reasoning", async () => {
+	assert.equal(Math.round(cacheHitRate({ input: 100, cacheRead: 850, cacheWrite: 50, output: 400, reasoning: 100 })), 85);
+	const mix = mixBreakdown({ input: 100, output: 400, cacheRead: 850, cacheWrite: 50, reasoning: 100 });
+	assert.deepEqual(mix.map((item) => item.key), ["cacheRead", "input", "output", "cacheWrite"]);
+	assert.equal(Math.round(mix.reduce((sum, item) => sum + item.pct, 0)), 100);
+	const ui = browser();
+	const panel = snapshot([1000]);
+	Object.assign(panel.stats.periods.allTime, { input: 100, cacheRead: 850, cacheWrite: 50, output: 1000, reasoning: 100 });
+	await ui.reply(panel);
+	ui.element("export-card").click();
+	assert.ok(ui.cardText.some((text) => text.includes("85% cached")), ui.cardText.join(" | "));
 });

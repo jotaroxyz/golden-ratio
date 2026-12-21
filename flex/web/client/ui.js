@@ -1,5 +1,5 @@
 // @ts-check
-/** @import { Elements, FlexEnv, Store, BreakdownColumn, DashboardPage } from "./client.js" */
+/** @import { Elements, ElementId, FlexEnv, Store, BreakdownColumn, DashboardPage } from "./client.js" */
 import { cents, compact, cost, full, grouped, num, substituteTemplate } from "./format.js";
 import { periodDefinition, sharePercent } from "./metrics.js";
 
@@ -20,7 +20,34 @@ export function createUi(env, store) {
 	const doc = env.document;
 	/** @template {keyof Elements} Id @param {Id} id @returns {Elements[Id]} */
 	const $ = (id) => /** @type {Elements[Id]} */ (doc.getElementById(id));
-	const fields = /** @type {HTMLInputElement[]} */ ([...doc.querySelectorAll("[data-key]")]);
+	/** @type {readonly { id: ElementId; section: "presence" | "widget"; key: string }[]} */
+	const editableSpecs = [
+		{ id: "enabled", section: "presence", key: "enabled" },
+		{ id: "clientId", section: "presence", key: "clientId" },
+		{ id: "details", section: "presence", key: "details" },
+		{ id: "state", section: "presence", key: "state" },
+		{ id: "showElapsed", section: "presence", key: "showElapsed" },
+		{ id: "updateIntervalSec", section: "presence", key: "updateIntervalSec" },
+		{ id: "largeImage", section: "presence", key: "largeImage" },
+		{ id: "largeText", section: "presence", key: "largeText" },
+		{ id: "smallImage", section: "presence", key: "smallImage" },
+		{ id: "smallText", section: "presence", key: "smallText" },
+		{ id: "btn1Label", section: "presence", key: "buttons" },
+		{ id: "btn1Url", section: "presence", key: "buttons" },
+		{ id: "btn2Label", section: "presence", key: "buttons" },
+		{ id: "btn2Url", section: "presence", key: "buttons" },
+		{ id: "widget-enabled", section: "widget", key: "enabled" },
+		{ id: "widget-port", section: "widget", key: "port" },
+		{ id: "widget-key", section: "widget", key: "key" },
+	];
+	const editables = editableSpecs.map((entry) => ({
+		...entry,
+		element: /** @type {HTMLInputElement | HTMLTextAreaElement} */ ($(entry.id)),
+		dirtyKey: `${entry.section}.${entry.key}`,
+	}));
+	const fields = editables.map((entry) => entry.element);
+	/** @param {Element | null} target */
+	const fieldOf = (target) => editables.find((entry) => entry.element === target);
 	const targetIds = /** @type {const} */ (["details", "state", "largeImage", "largeText", "smallImage", "smallText", "btn1Label", "btn1Url", "btn2Label", "btn2Url"]);
 	const targets = targetIds.map((id) => $(id));
 	/** @param {string} name @returns {HTMLInputElement[]} */
@@ -220,14 +247,17 @@ export function createUi(env, store) {
 	const setBar = (kind, message) => {
 		const [bar, status] = [$("savebar"), $("save-status")];
 		const visible = kind !== "hidden";
-		Object.assign(bar.dataset, { visible: String(visible), dirty: String(kind === "dirty") });
+		const dirtyState = kind === "dirty" || (kind === "error" && store.dirty);
+		Object.assign(bar.dataset, { visible: String(visible), dirty: String(dirtyState) });
 		bar.setAttribute("aria-hidden", String(!visible));
 		Object.assign(status, { textContent: message, className: `save-status${kind === "error" ? " bad" : ""}` });
 		env.clearTimeout(store.hideTimer);
 		store.hideTimer = undefined;
 	};
-	const edit = () => {
+	/** @param {string} [dirtyKey] */
+	const edit = (dirtyKey) => {
 		store.editGeneration++;
+		if (dirtyKey) store.dirtyFields.set(dirtyKey, store.editGeneration);
 		store.dirty = true;
 		setBar("dirty", "unsaved changes");
 	};
@@ -274,7 +304,7 @@ export function createUi(env, store) {
 	};
 
 	return {
-		$, el, node, fields, targets, radios, sourceRadios, chartTypeRadios, breakdownRadios, sessionBreakdownRadios, reducedMotion, breakdownColumns,
+		$, el, node, fields, fieldOf, editables, targets, radios, sourceRadios, chartTypeRadios, breakdownRadios, sessionBreakdownRadios, reducedMotion, breakdownColumns,
 		meterCell, emptyRow, headerRow, recCards, periodCard, paintPeriod, segmentLegend, syncInk, syncSegInk, syncAllInks, applyPage, configurePages,
 		setBar, edit, substitute, updateHero, flush, onRadios, onSeg,
 	};

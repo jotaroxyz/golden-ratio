@@ -8,11 +8,13 @@ const ACTIVITY_VERB = { 0: "playing", 2: "listening to", 3: "watching", 5: "comp
 /** @param {PageContext} ctx @returns {DashboardPage} */
 export function createPresencePage(ctx) {
 	const { env, store, ui } = ctx;
-	const { $, el, edit, substitute, flush, onRadios } = ui;
+	const { $, el, substitute, flush, onRadios } = ui;
+	const presenceFields = ui.editables.filter((entry) => entry.section === "presence");
+	const scalarFields = presenceFields.filter((entry) => entry.key !== "buttons");
 
 	/** @returns {PresenceForm} */
 	const readForm = () => {
-		const entries = ui.fields.flatMap((field) => field.dataset.key ? [[field.dataset.key, field.type === "checkbox" ? field.checked : field.value]] : []);
+		const entries = scalarFields.map(({ element, key }) => [key, element.type === "checkbox" ? /** @type {HTMLInputElement} */ (element).checked : element.value]);
 		const form = /** @type {Record<string, unknown>} */ (Object.fromEntries(entries));
 		form.updateIntervalSec = Number(form.updateIntervalSec) || 20;
 		form.activityType = Number(ui.radios.find((radio) => radio.checked)?.value) || 0;
@@ -24,12 +26,10 @@ export function createPresencePage(ctx) {
 	/** @param {Partial<PresenceForm> | undefined} config */
 	const writeForm = (config) => {
 		const values = /** @type {Record<string, unknown>} */ (config ?? {});
-		for (const field of ui.fields) {
-			const key = field.dataset.key;
-			if (!key) continue;
+		for (const { element, key } of scalarFields) {
 			const value = values[key];
-			if (field.type === "checkbox") field.checked = value === true;
-			else field.value = typeof value === "string" ? value : value == null ? "" : String(value);
+			if (element.type === "checkbox") /** @type {HTMLInputElement} */ (element).checked = value === true;
+			else element.value = typeof value === "string" ? value : value == null ? "" : String(value);
 		}
 		for (const radio of ui.radios) radio.checked = String(values.activityType ?? 0) === radio.value;
 		const buttons = Array.isArray(values.buttons) ? /** @type {Partial<PresenceForm["buttons"][number]>[]} */ (values.buttons) : [];
@@ -39,7 +39,7 @@ export function createPresencePage(ctx) {
 		for (const [id, value] of buttonValues) $(id).value = value || "";
 	};
 
-	const showElapsed = ui.fields.find((field) => field.dataset.key === "showElapsed");
+	const showElapsed = /** @type {HTMLInputElement | undefined} */ (scalarFields.find((entry) => entry.key === "showElapsed")?.element);
 	const renderPresence = () => {
 		const presence = store.panel?.presence;
 		const status = presence?.status || "off";
@@ -117,7 +117,7 @@ export function createPresencePage(ctx) {
 		target.focus();
 		const caret = start + text.length;
 		Object.assign(target, { selectionStart: caret, selectionEnd: caret });
-		edit();
+		ui.edit(ui.fieldOf(target)?.dirtyKey ?? "presence.details");
 		renderPreview("input");
 	};
 
@@ -159,19 +159,18 @@ export function createPresencePage(ctx) {
 			for (const renderFn of [renderPresence, renderWidget, renderChips, () => renderPreview("state")]) renderFn();
 		},
 		bind() {
-			const onFieldEdit = () => {
-				ui.edit();
-				renderPreview("input");
-			};
-			for (const field of ui.fields) onEdit(field, onFieldEdit);
+			for (const entry of ui.editables) {
+				onEdit(entry.element, () => {
+					ui.edit(entry.dirtyKey);
+					if (entry.section === "presence") renderPreview("input");
+				});
+			}
 			onRadios(ui.radios, (radio) => {
 				ui.syncSegInk(radio.closest(".seg"), true);
-				ui.edit();
+				ui.edit("presence.activityType");
 				renderPreview("input");
 			});
 			for (const target of ui.targets) target.addEventListener("focus", () => (store.lastTarget = target));
-			const onWidgetEdit = () => ui.edit();
-			for (const id of /** @type {const} */ (["widget-enabled", "widget-port", "widget-key"])) onEdit($(id), onWidgetEdit);
 			$("widget-url").addEventListener("click", () => $("widget-url").select());
 			/** @param {() => Promise<void>} work */
 			const attempt = (work) => work().catch(ctx.reportError);

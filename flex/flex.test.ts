@@ -17,7 +17,7 @@ import { transcriptTotals, usageTotal } from "../session.ts";
 import { createUsageStore } from "./usage.ts";
 import { parseSessionBuffer } from "./usage-parser.ts";
 import { buildSessionReview, type SessionSummary } from "./session-stats.ts";
-import { buildVariables, VARIABLE_INFO } from "./variables.ts";
+import { buildVariables, cacheHitRate, VARIABLE_INFO } from "./variables.ts";
 import { startPanel } from "./web/server.ts";
 import { buildHeatmapSlots, cents, compact, heatmapLevel, localDateKey, substituteTemplate } from "./web/client/format.js";
 
@@ -358,6 +358,20 @@ test("the process registry keeps live windows, drops dead pids, and never hides 
 	}
 });
 
+test("cache hit rate counts cache writes in the prompt denominator", () => {
+	const allTime = { input: 100, output: 50, cacheRead: 300, cacheWrite: 100, reasoning: 0, total: 550, cost: 0, messages: 1 };
+	const stats = { allTime, month: allTime, week: allTime, today: allTime, models: {}, recentDays: [], sessions: 1, updatedAt: 0 };
+	assert.equal(cacheHitRate(stats), 0.6);
+	const vars = buildVariables({
+		stats,
+		project: "app",
+		cwd: "/app",
+		session: allTime,
+		startedAt: Date.now(),
+	});
+	assert.equal(vars.cachehitpercent, "60%");
+});
+
 test("buildVariables exposes every period and handles missing session context", () => {
 	const totals = (total: number, cost: number, messages = 1) => ({
 		input: 0,
@@ -456,7 +470,7 @@ test("usage store scans session files, reuses its cache, and picks up changes", 
 	assert.equal(required(first.recentDays[29]).cacheRead, 0);
 	const cached: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 	assert.ok(isRecord(cached) && isRecord(cached.files));
-	assert.equal(cached.version, 10);
+	assert.equal(cached.version, 11);
 	assert.equal(Object.keys(cached.files).length, 1);
 
 	const again = await store.get();
@@ -512,6 +526,49 @@ test("summary and full reads share scans, promote details, and discard stale tot
 	assert.equal((await store.get(60_000)).allTime.total, 0);
 	store.invalidate();
 	assert.equal((await store.getSummary()).recentDays.length, 0);
+});
+
+test("usage store invalidate retires an in-flight scan and starts a fresh one", async () => {
+	const root = await tmp();
+	const staleDir = join(root, "stale");
+	const freshDir = join(root, "fresh");
+	await mkdir(staleDir, { recursive: true });
+	await mkdir(freshDir, { recursive: true });
+	const time = new Date().toISOString();
+	const write = (dir: string, name: string, total: number) =>
+		writeFile(join(dir, name), [
+			entry({ type: "session", version: 3, id: name, timestamp: time, cwd: "/x" }),
+			assistant(time, usage({ totalTokens: total, cost: { total: 0.01 } })),
+		].join("\n"));
+	await write(staleDir, "stale.jsonl", 111);
+	await write(freshDir, "fresh.jsonl", 222);
+	const cachePath = join(root, "cache", "usage.json");
+	let scans = 0;
+	const store = createUsageStore({
+		dirs: () => {
+			scans++;
+			return [scans === 1 ? staleDir : freshDir];
+		},
+		cachePath,
+		maxAgeMs: 0,
+	});
+	const stale = store.get();
+	store.invalidate();
+	const fresh = store.get();
+	assert.equal(scans, 2, "a read after invalidate must not join the retired scan");
+	assert.equal((await fresh).allTime.total, 222);
+	await stale;
+	assert.equal((await store.get(60_000)).allTime.total, 222);
+	const cached: unknown = JSON.parse(await readFile(cachePath, "utf8"));
+	assert.ok(isRecord(cached) && isRecord(cached.files));
+	assert.deepEqual(Object.keys(cached.files).map((path) => path.split("/").at(-1)), ["fresh.jsonl"]);
+
+	const loneCache = join(root, "lone-cache.json");
+	const lone = createUsageStore({ dirs: () => [staleDir], cachePath: loneCache, maxAgeMs: 0 });
+	const retired = lone.get();
+	lone.invalidate();
+	await retired;
+	await assert.rejects(stat(loneCache), { code: "ENOENT" });
 });
 
 test("usage store counts subagent sessions from the agent dir", async () => {
@@ -925,6 +982,58 @@ test("buildSessionReview drops zero-usage failure shells but keeps zero-token te
 	assert.equal(review.scopes.allTime.totals.messages, 3);
 });
 
+test("usage store preserves zero-token text and tool sessions in the review", async () => {
+	const root = await tmp();
+	const dir = join(root, "sessions");
+	await mkdir(dir, { recursive: true });
+	const time = new Date().toISOString();
+	const session = (id: string) => entry({ type: "session", version: 3, id, timestamp: time, cwd: "/x" });
+	const user = entry({ type: "message", id: "u1", timestamp: time, message: { role: "user", content: "hi" } });
+	await writeFile(
+		join(dir, "text.jsonl"),
+		[
+			session("text"),
+			user,
+			entry({
+				type: "message", id: "a1", timestamp: time,
+				message: { role: "assistant", provider: "p", model: "m", content: [{ type: "text", text: "hello" }] },
+			}),
+		].join("\n"),
+	);
+	await writeFile(
+		join(dir, "tools.jsonl"),
+		[
+			session("tools"),
+			user,
+			entry({
+				type: "message", id: "a1", timestamp: time,
+				message: { role: "assistant", provider: "p", model: "m", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
+			}),
+		].join("\n"),
+	);
+	await writeFile(
+		join(dir, "shell.jsonl"),
+		[
+			session("shell"),
+			user,
+			entry({
+				type: "message", id: "a1", timestamp: time,
+				message: { role: "assistant", provider: "p", model: "m", stopReason: "error", content: [] },
+			}),
+		].join("\n"),
+	);
+	const stats = await createUsageStore({ dirs: () => [dir], cachePath: join(root, "cache.json"), maxAgeMs: 0 }).get();
+	const recent = stats.sessionReview?.recent ?? [];
+	assert.deepEqual(recent.map((row) => row.id).sort(), ["text", "tools"]);
+	const text = required(recent.find((row) => row.id === "text"));
+	assert.equal(text.userMessages, 1);
+	assert.equal(text.toolCalls, 0);
+	const tool = required(recent.find((row) => row.id === "tools"));
+	assert.equal(tool.toolCalls, 1);
+	assert.equal(tool.tools[0]?.tool, "bash");
+	assert.equal(stats.sessionReview?.scopes.allTime.sessions, 2);
+});
+
 test("buildSessionReview caps recent rows at 20 and session-count scopes at 7, 30, and 90", () => {
 	const now = new Date(2026, 1, 15, 12, 0, 0);
 	const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 1, cost: 0, messages: 1 };
@@ -965,13 +1074,13 @@ test("usage store retains in-memory cache across foreign cache versions and rest
 	assert.equal((await store.get()).allTime.total, 300);
 	const restored: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 	assert.ok(isRecord(restored) && isRecord(restored.files));
-	assert.equal(restored.version, 10);
+	assert.equal(restored.version, 11);
 	assert.equal(Object.keys(restored.files).length, 1);
 
 	store.invalidate();
 	const [file, record] = required(Object.entries(restored.files)[0]);
 	assert.ok(isRecord(record));
-	await writeFile(cachePath, JSON.stringify({ version: 10, files: { [file]: { ...record, days: "invalid" } } }));
+	await writeFile(cachePath, JSON.stringify({ version: 11, files: { [file]: { ...record, days: "invalid" } } }));
 	assert.equal((await store.get()).allTime.total, 300);
 });
 

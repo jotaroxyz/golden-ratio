@@ -3,7 +3,7 @@
 /** @typedef {import("../../usage-aggregate.ts").DaySummary} DaySummary */
 /** @typedef {import("../../usage-aggregate.ts").DailyUsage} DailyUsage */
 import { buildHeatmapSlots, compact, cost, full, grouped, heatmapLevel, localDateKey, num } from "./format.js";
-import { sharePercent } from "./metrics.js";
+import { cacheHitRate, promptTokenCount, sharePercent } from "./metrics.js";
 
 /** @param {{ env: FlexEnv; store: Store; ui: Ui }} ctx */
 export function createCard(ctx) {
@@ -76,11 +76,11 @@ export function createCard(ctx) {
 		c.strokeStyle = "rgba(214, 168, 78, 0.35)";
 		c.strokeRect(badgeX + 0.5, 132.5, costW - 1, 43);
 		text(costText, badgeX + costW / 2, 161, `500 22px ${mono}`, pal.accent, "center");
-		const [promptTok, streakVal] = [num(all.input) + num(all.cacheRead), streaks?.current ?? 0];
+		const [promptTok, streakVal] = [promptTokenCount(all), streaks?.current ?? 0];
 		const subParts = [
 			`${grouped(all.total)} tokens all time`,
 			`${full(all.messages || 0)} turns`,
-			`${promptTok > 0 ? Math.round((num(all.cacheRead) / promptTok) * 100) : 0}% cached`,
+			`${promptTok > 0 ? Math.round(cacheHitRate(all)) : 0}% cached`,
 		];
 		if (streakVal > 0) subParts.push(`${streakVal}d streak`);
 		text(subParts.join("  ·  "), pad, 206, `400 14px ${mono}`, pal.ink2);

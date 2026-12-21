@@ -8,7 +8,7 @@ import {
   CustomEditor, initTheme, InteractiveMode,
   type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import type { TUI } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, type TUI } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { getEditorTheme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
@@ -38,10 +38,7 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
   const sent: { message: Record<string, unknown>; options: Record<string, unknown> | undefined }[] = [];
   const tools = new Map<string, ToolDefinition>();
   const branch: unknown[] = [];
-  const selection = {
-    result: undefined as string | undefined,
-    calls: [] as { title: string; options: string[] }[],
-  };
+  const rendered: string[] = [];
   const cleanups: (() => void | Promise<void>)[] = [];
   t.after(async () => {
     try {
@@ -55,7 +52,7 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
     writeFileSync(configPath, JSON.stringify(config));
   }
   return {
-    dataPath, configPath, historyPath, original, notifications, sent, branch, selection,
+    dataPath, configPath, historyPath, original, notifications, sent, branch, rendered,
     runtime(mode: ExtensionContext["mode"] = "tui") {
       const handlers = new Map<string, Handler[]>();
       const listeners = new Map<string, (value: unknown) => void>();
@@ -71,10 +68,18 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
         isIdle: () => true,
         ui: {
           notify: (message: string, type: string) => { notifications.push({ message, type }); },
-          select: async (title: string, options: string[]) => {
-            selection.calls.push({ title, options });
-            return selection.result;
-          },
+          custom: async (factory: (tui: unknown, theme: unknown, keys: unknown, done: (value?: unknown) => void) => { render(width: number): readonly string[] }) =>
+            new Promise((resolve) => {
+              const done = (value?: unknown) => resolve(value);
+              const component = factory(
+                { terminal: { rows: 24 }, requestRender() {} },
+                { fg: (_color: string, text: string) => text, bold: (text: string) => text, italic: (text: string) => text },
+                KeybindingsManager.create(),
+                done,
+              );
+              rendered.push(...component.render(100).map(stripTerminalSequences));
+              done();
+            }),
         },
         reload: async () => { reloads++; },
       } as unknown as ExtensionCommandContext;
@@ -126,6 +131,15 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
     },
   };
 }
+
+const qolConfig = (overrides: Partial<Record<"history" | "shellEdits" | "bashqol" | "repeatGuard" | "autoResume", boolean>> = {}) => ({
+  history: true,
+  shellEdits: true,
+  bashqol: true,
+  repeatGuard: false,
+  autoResume: false,
+  ...overrides,
+});
 
 function editor() {
   const input = new CustomEditor(
@@ -195,7 +209,7 @@ test("the shared settings contribution persists the history toggle, preserves ot
   assert.match(item.label, /on$/);
   await item.open(runtime.ctx);
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, history: false },
+    piutify: initial.piutify, qol: qolConfig({ history: false }),
   });
   assert.match(runtime.settings().find((entry) => entry.id === "qol.history")!.label, /off$/);
   assert.deepEqual(prototypeState(), f.original, "disabling history immediately removes the adapter");
@@ -217,7 +231,7 @@ test("the shared settings contribution persists the history toggle, preserves ot
 
   await off.open(restarted.ctx);
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, history: true },
+    piutify: initial.piutify, qol: qolConfig({ history: true }),
   });
   assert.match(restarted.settings().find((entry) => entry.id === "qol.history")!.label, /on$/);
   const enabled = editor();
@@ -283,7 +297,7 @@ test("shell edit counts default on, persist independently, and stop outside TUI 
   await toggle.open(runtime.ctx);
   assert.equal(runtime.labelFor("bash", args), undefined);
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, shellEdits: false },
+    piutify: initial.piutify, qol: qolConfig({ history: false, shellEdits: false }),
   });
   assert.match(runtime.settings().find((entry) => entry.id === "qol.shellEdits")!.label, /off$/);
   await runtime.shutdown("new");
@@ -294,7 +308,7 @@ test("shell edit counts default on, persist independently, and stop outside TUI 
   await restarted.settings().find((entry) => entry.id === "qol.shellEdits")!.open(restarted.ctx);
   assert.deepEqual(restarted.labelFor("powershell", args), { name: "edit", detail: "a.txt ≈ +1 · via powershell" });
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, shellEdits: true },
+    piutify: initial.piutify, qol: qolConfig({ history: false, shellEdits: true }),
   });
   await restarted.shutdown();
   assert.equal(restarted.labelFor("bash", args), undefined);
@@ -331,7 +345,7 @@ test("bash qol defaults on, persists independently, and never overrides the bash
   assert.match(toggle.label, /on$/);
   await toggle.open(runtime.ctx);
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, bashqol: false },
+    piutify: initial.piutify, qol: qolConfig({ history: false, bashqol: false }),
   });
   assert.match(runtime.settings().find((entry) => entry.id === "qol.bashqol")!.label, /off$/);
   assert.equal(runtime.reloads(), 1, "disabling reloads the extension runtime so the override is removed");
@@ -345,7 +359,7 @@ test("bash qol defaults on, persists independently, and never overrides the bash
   assert.match(disabled.settings().find((entry) => entry.id === "qol.bashqol")!.label, /off$/);
   await disabled.settings().find((entry) => entry.id === "qol.bashqol")!.open(disabled.ctx);
   assert.deepEqual(JSON.parse(readFileSync(disabledFixture.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, bashqol: true },
+    piutify: initial.piutify, qol: qolConfig({ history: false, bashqol: true }),
   });
   const raw = { cmd: "echo hi" };
   const enabledTool = disabled.tool("bash");
@@ -399,7 +413,7 @@ test("repeat guard is off by default, configurable, persisted, and documented by
   assert.match(toggle.label, /off$/);
   await toggle.open(runtime.ctx);
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, repeatGuard: true },
+    qol: qolConfig({ history: false, repeatGuard: true }),
   });
   assert.match(runtime.settings().find((entry) => entry.id === "qol.repeatGuard")!.label, /on$/);
   await failed();
@@ -411,7 +425,7 @@ test("repeat guard is off by default, configurable, persisted, and documented by
   assert.match(restarted.settings().find((entry) => entry.id === "qol.repeatGuard")!.label, /on$/);
   await restarted.settings().find((entry) => entry.id === "qol.repeatGuard")!.open(restarted.ctx);
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, repeatGuard: false },
+    qol: qolConfig({ history: false, repeatGuard: false }),
   });
   await restarted.shutdown();
   assert.deepEqual(f.notifications, []);
@@ -491,14 +505,15 @@ test("agent_settled kills tracked background jobs", { skip: !linux }, async (t) 
 
 test("TUI sessions replace /copy with the message menu and restore the native handler on shutdown", async (t) => {
   const f = fixture(t);
-  f.branch.push({ type: "message", message: { role: "user", content: "reuse me" } });
+  f.branch.push({ type: "message", id: "u1", parentId: null, timestamp: 0, message: { role: "user", content: "reuse me" } });
   const native = Object.getOwnPropertyDescriptor(InteractiveMode.prototype, "handleCopyCommand")!.value;
   const runtime = f.runtime();
   await runtime.start();
   const patched = Object.getOwnPropertyDescriptor(InteractiveMode.prototype, "handleCopyCommand")!.value;
   assert.notEqual(patched, native);
   await patched.call({}, undefined);
-  assert.deepEqual(f.selection.calls, [{ title: "copy message", options: ["1. user: reuse me"] }]);
+  assert.ok(f.rendered.some((line) => line.includes("Copy Message")));
+  assert.ok(f.rendered.some((line) => line.includes("user: reuse me")));
   await runtime.shutdown();
   assert.equal(Object.getOwnPropertyDescriptor(InteractiveMode.prototype, "handleCopyCommand")!.value, native);
   assert.deepEqual(f.notifications, []);
@@ -535,7 +550,7 @@ test("auto-resume is off by default, persisted, and resumes every failed run whi
   assert.match(toggle.label, /off$/);
   await toggle.open(runtime.ctx);
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, autoResume: true },
+    qol: qolConfig({ history: false, autoResume: true }),
   });
   assert.match(runtime.settings().find((entry) => entry.id === "qol.autoResume")!.label, /on$/);
   await fail();
@@ -555,7 +570,7 @@ test("auto-resume is off by default, persisted, and resumes every failed run whi
   assert.match(restarted.settings().find((entry) => entry.id === "qol.autoResume")!.label, /on$/);
   await restarted.settings().find((entry) => entry.id === "qol.autoResume")!.open(restarted.ctx);
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    ...initial, qol: { ...initial.qol, autoResume: false },
+    qol: qolConfig({ history: false, autoResume: false }),
   });
   await restarted.shutdown();
   assert.deepEqual(f.notifications, []);

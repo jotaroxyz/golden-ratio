@@ -78,20 +78,19 @@ function thinkingRuns(message: Message): string[] {
 export function installThinkingPanels(getTheme: () => Theme): () => void {
   return patchAssistantUpdateContent((component, message, isStreaming, original) => {
     const callOriginal = typeof isStreaming === "function" ? isStreaming : original;
-    const streaming = typeof isStreaming === "function" ? false : isStreaming;
     callOriginal();
     // retain the native assistant output if adaptation fails.
     bestEffort(() => {
       const container = component.children[0];
       if (!(container instanceof Container)) return;
       const runs = thinkingRuns(message);
-      const { padding } = assistantRenderState(component);
+      const { padding, streaming } = assistantRenderState(component);
       for (const [index, region] of container.children.filter((child): child is MouseRegion => child instanceof MouseRegion).entries()) {
         const text = runs[index];
         if (text === undefined) break;
         const child = mouseRegionChild(region);
         if (child instanceof Markdown || child instanceof Text) {
-          setMouseRegionChild(region, new ThinkingPanel(text, padding, getTheme, child instanceof Text, streaming === true));
+          setMouseRegionChild(region, new ThinkingPanel(text, padding, getTheme, child instanceof Text, streaming));
         }
       }
     });

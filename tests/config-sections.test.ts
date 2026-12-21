@@ -146,11 +146,66 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     });
     await updateConfig("agents", () => ({ persona: 42 }));
     await assert.rejects(readSection("agents"), /agents\.persona must be a string/);
-    await updateSection("agents", { persona: "fixed" });
+    await assert.rejects(updateSection("agents", { persona: "fixed" }), /agents\.persona must be a string/);
+    await updateConfig("agents", () => ({ persona: "fixed" }));
     assert.deepEqual(await readSection("agents"), { directory: undefined, persona: "fixed" });
     await updateConfig("system-prompt", () => ({ version: 3 }));
     await assert.rejects(readSection("system-prompt"), (error: unknown) => error instanceof ConfigError && error.status === 400);
     await updateConfig("system-prompt", () => ({ ...nextPrompt }));
     assert.deepEqual(await readSection("system-prompt"), { config: nextPrompt });
+  });
+});
+
+test("section updates validate and canonicalize object and function patches before persisting", async () => {
+  await isolated("golden-ratio-config-schema-fixes-", async () => {
+    await updateSection("piutify", { sidebar: true });
+
+    const beforeInvalid = await readConfig();
+    await assert.rejects(updateSection("agents", { persona: 42 } as never), /agents\.persona must be a string/);
+    await assert.rejects(updateSection("agents", () => ({ persona: 42 }) as never), /agents\.persona must be a string/);
+    assert.deepEqual(await readConfig(), beforeInvalid);
+
+    const sanitized = await updateSection("piutify", { sidebar: "yes", conversationWidth: -4 } as never);
+    assert.deepEqual(sanitized, {
+      sidebar: false, centerConversation: false, conversationWidth: 100, minimalPrompt: true, toolPreviews: true,
+    });
+    assert.deepEqual(await readSection("piutify"), sanitized);
+    assert.deepEqual((await readConfig()).piutify, sanitized);
+
+    const flex = await updateSection("flex", () => ({
+      source: "bogus",
+      presence: { clientId: " 123 " },
+      widget: { port: 1 },
+      usage: { extraSessionDirs: [1, " /kept "] },
+    }) as never);
+    const expectedFlex = {
+      ...DEFAULT_FLEX_CONFIG,
+      presence: { ...DEFAULT_FLEX_CONFIG.presence, clientId: "123" },
+      widget: { ...DEFAULT_FLEX_CONFIG.widget, port: 1024 },
+      usage: { extraSessionDirs: ["/kept"] },
+    };
+    assert.deepEqual(flex, expectedFlex);
+    assert.deepEqual(await readSection("flex"), expectedFlex);
+    assert.deepEqual((await readConfig()).flex, expectedFlex);
+
+    const first = promptConfig(["write"]);
+    assert.deepEqual(await updateSection("system-prompt", { config: first }), { config: first });
+    assert.deepEqual((await readConfig())["system-prompt"], first);
+    assert.equal(Object.hasOwn((await readConfig())["system-prompt"] as object, "config"), false);
+
+    const second = { ...first, enabled: false };
+    assert.deepEqual(await updateSection("system-prompt", () => ({ config: second })), { config: second });
+    assert.deepEqual((await readConfig())["system-prompt"], second);
+
+    const beforeInvalidPrompt = await readConfig();
+    const invalidPrompt = { ...first, version: 3 } as unknown as PromptConfig;
+    await assert.rejects(updateSection("system-prompt", { config: invalidPrompt }), (error: unknown) => error instanceof ConfigError && error.status === 400);
+    await assert.rejects(updateSection("system-prompt", () => ({ config: invalidPrompt })), (error: unknown) => error instanceof ConfigError && error.status === 400);
+    assert.deepEqual(await readConfig(), beforeInvalidPrompt);
+
+    await updateConfig("system-prompt", () => ({ config: first }));
+    assert.deepEqual(await readSection("system-prompt"), { config: first });
+    assert.deepEqual(await updateSection("system-prompt", { config: second }), { config: second });
+    assert.deepEqual((await readConfig())["system-prompt"], second);
   });
 });

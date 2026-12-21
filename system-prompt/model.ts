@@ -46,6 +46,9 @@ export interface PromptSnapshot {
   tools: string[];
   files: { path: string; content: string }[];
   skills: { name: string; description: string; filePath: string }[];
+  toolSnippets?: Record<string, string>;
+  toolGuidelines?: Record<string, string[]>;
+  promptGuidelines?: string[];
   capturedAt: string;
 }
 

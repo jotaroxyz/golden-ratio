@@ -152,6 +152,20 @@ test("authenticated workspace routes assemble both clients, validate saves, dete
   });
 });
 
+test("editor close callback fires once when a panel closes", async () => {
+  await isolated("system-prompt-", async (root) => {
+    const snapshot = await capturePrompt({ cwd: root }, { model: undefined });
+    let closes = 0;
+    const editor = await startEditor({
+      state: async () => ({ ...await loadConfig(), snapshot, applied: null }), save: saveConfig, history: loadRevision,
+      onClose: () => { closes++; },
+    });
+    editor.close();
+    editor.close();
+    assert.equal(closes, 1);
+  });
+});
+
 test("real SDK previews live inputs before a run and keeps global composition across workspaces", { timeout: 30000 }, async () => {
   await isolated("system-prompt-", async (root) => {
     const requests: { prompt: string; tools: string[] }[] = [];
@@ -389,14 +403,22 @@ test("real SDK previews live inputs before a run and keeps global composition ac
         config.enabled = true; config.active = config.profiles[0]!.id; config.profiles[0]!.disabledTools = ["bash"];
       });
       const disabledPreview = await stateAt(secondUrl);
-      assert.deepEqual(new Set(disabledPreview.snapshot.tools), new Set(["read", "delegate"]), "the preview reflects profile-disabled tools");
+      assert.deepEqual(new Set(disabledPreview.snapshot.tools), new Set(["read", "bash", "delegate"]), "live snapshot stays profile-independent");
+      assert.deepEqual(new Set(compose(disabledPreview.config.profiles[0]!, disabledPreview.snapshot).tools), new Set(["read", "delegate"]), "the preview reflects profile-disabled tools");
       await second.prompt("disabled bash");
       assert.deepEqual(new Set(requests.at(-1)!.tools), new Set(["read", "delegate"]));
+      assert.equal(requests.at(-1)!.prompt, compose(disabledPreview.config.profiles[0]!, disabledPreview.snapshot).prompt, "browser preview reflects disabled tools in the prompt");
       await persist(secondUrl, (config) => { config.profiles[0]!.disabledTools = []; });
       const restoredPreview = await stateAt(secondUrl);
-      assert.deepEqual(new Set(restoredPreview.snapshot.tools), new Set(["read", "bash", "delegate"]), "clearing disabled tools restores the preview");
+      assert.deepEqual(new Set(compose(restoredPreview.config.profiles[0]!, restoredPreview.snapshot).tools), new Set(["read", "bash", "delegate"]), "clearing disabled tools restores the preview");
       await second.prompt("restored bash");
       assert.deepEqual(new Set(requests.at(-1)!.tools), new Set(["read", "bash", "delegate"]));
+      await persist(secondUrl, (config) => { config.profiles[0]!.disabledTools = ["delegate"]; });
+      const delegatePreview = await stateAt(secondUrl);
+      assert.doesNotMatch(compose(delegatePreview.config.profiles[0]!, delegatePreview.snapshot).prompt, /golden_ratio_subagents/);
+      await second.prompt("disabled delegate");
+      assert.deepEqual(new Set(requests.at(-1)!.tools), new Set(["read", "bash"]));
+      assert.equal(requests.at(-1)!.prompt, compose(delegatePreview.config.profiles[0]!, delegatePreview.snapshot).prompt, "browser preview drops disabled delegation instructions");
       await persist(secondUrl, (config) => { config.enabled = false; config.profiles[0]!.disabledTools = ["bash"]; });
       await second.prompt("inactive disabled tools");
       assert.deepEqual(new Set(requests.at(-1)!.tools), new Set(["read", "bash", "delegate"]));

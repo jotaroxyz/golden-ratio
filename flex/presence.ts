@@ -9,6 +9,8 @@ import { isRecord } from "../util.ts";
 /** Discord's field limits. Text longer than this is dropped by the client anyway. */
 const MAX_TEXT = 128;
 const MAX_BUTTON_LABEL = 32;
+const MAX_BUTTON_URL = 512;
+const MAX_ASSET = 256;
 const flatten = (value: string): string => value.replace(/\s+/g, " ").trim().slice(0, MAX_TEXT);
 const shorten = (value: string): string | undefined => value.length >= 2 ? value : undefined;
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -23,12 +25,14 @@ export function buildActivity(config: PresenceConfig, vars: Record<string, strin
 		["small_image", config.smallImage, true],
 		["small_text", config.smallText, false],
 	] as const).flatMap(([key, template, trim]) => {
-		const text = trim ? renderTemplate(template, vars).trim() : flatten(renderTemplate(template, vars));
+		const rendered = renderTemplate(template, vars);
+		const text = trim ? rendered.trim().slice(0, MAX_ASSET) : flatten(rendered);
 		return text ? [[key, text] as const] : [];
 	}));
 	const buttons = config.buttons
 		.map((button) => ({ label: flatten(renderTemplate(button.label, vars)).slice(0, MAX_BUTTON_LABEL), url: renderTemplate(button.url, vars).trim() }))
-		.filter((button) => button.label && /^https?:\/\/\S+$/i.test(button.url));
+		.filter((button) => button.label && /^https?:\/\/\S+$/i.test(button.url))
+		.map((button) => ({ ...button, url: button.url.slice(0, MAX_BUTTON_URL) }));
 	return {
 		...(details ? { details } : {}),
 		...(state ? { state } : {}),
@@ -42,10 +46,11 @@ export function buildActivity(config: PresenceConfig, vars: Record<string, strin
 
 export type Activity = ReturnType<typeof buildActivity>;
 
-const OP = { HANDSHAKE: 0, FRAME: 1, CLOSE: 2 } as const;
+const OP = { HANDSHAKE: 0, FRAME: 1, CLOSE: 2, PING: 3, PONG: 4 } as const;
 /** Discord allows 5 updates per 20 seconds; stay under it so bursts of turns do not drop the last update. */
 const MIN_SEND_GAP = 5000;
 const RETRY_MS = [2000, 5000, 10000, 30000, 60000];
+const STABLE_CONNECTION_MS = 30_000;
 const MAX_FRAME_BYTES = 1024 * 1024;
 
 const frame = (op: number, payload?: unknown): Buffer => {
@@ -56,6 +61,13 @@ const frame = (op: number, payload?: unknown): Buffer => {
 	return Buffer.concat([head, body]);
 };
 const pipes = (prefix: string): string[] => Array.from({ length: 10 }, (_, index) => `${prefix}discord-ipc-${index}`);
+const pong = (socket: Socket, payload: unknown): void => {
+	try {
+		socket.write(frame(OP.PONG, payload));
+	} catch {
+		socket.destroy();
+	}
+};
 
 /** Discord's local IPC socket, per platform and install flavour. */
 function pipePaths(): string[] {
@@ -68,7 +80,7 @@ function pipePaths(): string[] {
 	return [...dirs].filter((dir) => existsSync(dir)).flatMap((dir) => pipes(`${dir}/`));
 }
 
-/** A pipe that connected but refused the handshake: trying the other pipes cannot help. */
+/** An explicit protocol rejection: trying the other pipes cannot help. */
 class IpcError extends Error {}
 
 type Frame = { op: number; data: Record<string, unknown> };
@@ -108,6 +120,7 @@ export class DiscordPresence {
 	private sentPayload = "";
 	private sendTimer?: NodeJS.Timeout;
 	private retryTimer?: NodeJS.Timeout;
+	private stableTimer?: NodeJS.Timeout;
 	private attempts = 0;
 	private epoch = 0;
 
@@ -134,7 +147,8 @@ export class DiscordPresence {
 		this.socket?.destroy();
 		clearTimeout(this.sendTimer);
 		clearTimeout(this.retryTimer);
-		Object.assign(this, { attempts: 0, sendTimer: undefined, retryTimer: undefined, socket: undefined, buffer: Buffer.alloc(0) });
+		clearTimeout(this.stableTimer);
+		Object.assign(this, { attempts: 0, sendTimer: undefined, retryTimer: undefined, stableTimer: undefined, socket: undefined, buffer: Buffer.alloc(0) });
 		this.setState("off");
 	}
 
@@ -160,7 +174,7 @@ export class DiscordPresence {
 					return;
 				}
 				this.attach(socket, rest);
-				if (this.socket !== socket) return;
+				if (this.socket !== socket || socket.destroyed) return;
 				this.setState("connected");
 				this.flush();
 				return;
@@ -190,11 +204,12 @@ export class DiscordPresence {
 				socket.destroy();
 				reject(error);
 			};
-			const timer = setTimeout(() => finish(new IpcError("Discord handshake timed out")), 5000);
+			const timer = setTimeout(() => finish(new Error("Discord handshake timed out")), 5000);
 			socket.on("data", (chunk: Buffer) => {
 				const parsed = remainingFrames(Buffer.concat([buffer, chunk]));
 				buffer = parsed.rest;
-				const message = parsed.frames.find((frame) => frame.op === OP.FRAME && (frame.data.evt === "READY" || frame.data.evt === "ERROR"));
+				for (const message of parsed.frames) if (message.op === OP.PING) pong(socket, message.data);
+				const message = parsed.frames.find((entry) => entry.op === OP.FRAME && (entry.data.evt === "READY" || entry.data.evt === "ERROR"));
 				if (!message) return;
 				if (message.data.evt === "READY") return finish();
 				finish(new IpcError(
@@ -204,7 +219,7 @@ export class DiscordPresence {
 				));
 			});
 			socket.on("error", finish);
-			socket.on("close", () => finish(new IpcError("Discord refused the handshake: check the application id")));
+			socket.on("close", () => finish(new Error("Discord connection closed during handshake")));
 			socket.once("connect", () => {
 				try {
 					socket.write(frame(OP.HANDSHAKE, { v: 1, client_id: this.clientId }));
@@ -218,15 +233,33 @@ export class DiscordPresence {
 	private consume(socket: Socket, data: Buffer): void {
 		const parsed = remainingFrames(data);
 		this.buffer = parsed.rest;
-		parsed.frames.filter((message) => message.op === OP.CLOSE).forEach(() => socket.destroy());
+		for (const message of parsed.frames) {
+			if (message.op === OP.CLOSE) {
+				socket.destroy();
+				continue;
+			}
+			if (this.socket === socket) this.attempts = 0;
+			if (message.op === OP.PING && this.socket === socket && !socket.destroyed) pong(socket, message.data);
+		}
 	}
 
 	private attach(socket: Socket, initial: Buffer = Buffer.alloc(0)): void {
-		Object.assign(this, { socket, buffer: initial, sentPayload: "", attempts: 0 });
-		socket.on("data", (chunk: Buffer) => this.consume(socket, Buffer.concat([this.buffer, chunk])));
+		clearTimeout(this.stableTimer);
+		Object.assign(this, { socket, buffer: initial, sentPayload: "" });
+		this.stableTimer = setTimeout(() => {
+			if (this.socket !== socket || this.state !== "connected") return;
+			this.stableTimer = undefined;
+			this.attempts = 0;
+		}, STABLE_CONNECTION_MS).unref();
+		socket.on("data", (chunk: Buffer) => {
+			if (this.socket !== socket) return;
+			this.consume(socket, Buffer.concat([this.buffer, chunk]));
+		});
 		socket.on("error", () => socket.destroy());
 		socket.on("close", () => {
 			if (this.socket !== socket) return;
+			clearTimeout(this.stableTimer);
+			this.stableTimer = undefined;
 			this.socket = undefined;
 			this.setState("connecting");
 			this.scheduleRetry(this.epoch);

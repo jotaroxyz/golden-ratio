@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionTreeEvent } from "@earendil-works/pi-coding-agent";
 import { createPromptPipeline, type PromptPipeline } from "./prompt.ts";
 import { sessionMetrics } from "./session.ts";
 
@@ -7,6 +7,13 @@ type SessionModel = ExtensionContext["model"];
 type FactListener<K extends keyof SessionFactEvents> = (event: SessionFactEvents[K]) => void | Promise<void>;
 type StoredListener = (event: never) => void | Promise<void>;
 
+
+export interface SessionBranchResetEvent {
+  ctx: ExtensionContext;
+  newLeafId: string | null;
+  oldLeafId: string | null;
+  summaryEntry?: SessionTreeEvent["summaryEntry"];
+}
 
 export interface SessionFactEvents {
   session_start: { ctx: ExtensionContext };
@@ -22,6 +29,8 @@ export interface SessionFactEvents {
   model_select: { model: SessionModel; ctx: ExtensionContext | undefined };
   thinking_level_select: { level: string; ctx: ExtensionContext | undefined };
   session_info_changed: { name: string | undefined; ctx: ExtensionContext | undefined };
+  branch_reset: SessionBranchResetEvent;
+  session_tree: SessionBranchResetEvent;
 }
 
 export interface ContextMessage {
@@ -57,17 +66,28 @@ export interface SessionGuard {
 }
 
 const managerTokens = new WeakMap<object, number>();
+const contextTokens = new WeakMap<object, number>();
 let nextManagerToken = 1;
+let nextContextToken = 1;
 
-/** Derive a stable session key from the session manager (or its session id), never the wrapper. */
+/** Derive a stable session key from the session manager (or its session id), falling back to the context itself. */
 export function sessionKey(ctx: ExtensionContext): string {
   const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
-  if (!manager || typeof manager !== "object") return "";
+  if (!manager || typeof manager !== "object") {
+    const token = contextTokens.get(ctx) ?? nextContextToken++;
+    contextTokens.set(ctx, token);
+    return `context:${token}`;
+  }
   const id = typeof manager.getSessionId === "function" ? manager.getSessionId() : undefined;
   if (typeof id === "string" && id) return `id:${id}`;
   const token = managerTokens.get(manager) ?? nextManagerToken++;
   managerTokens.set(manager, token);
   return `manager:${token}`;
+}
+
+function listenerError(failures: unknown[]): AggregateError {
+  const messages = failures.map((error) => error instanceof Error ? error.message : String(error));
+  return new AggregateError(failures, `session listener failed: ${messages.join("; ")}`);
 }
 
 /** Shared session state and event fan-out, installed once per runtime by the composition root. */
@@ -107,7 +127,9 @@ export class SessionFacts implements SessionGuard {
         this.syncContext(ctx);
         this.model = ctx.model;
         this.thinking = ctx.thinkingLevel ?? this.pi.getThinkingLevel();
-        const metrics = sessionMetrics(ctx.sessionManager.getEntries());
+        const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
+        const entries = manager && typeof manager.getEntries === "function" ? manager.getEntries() : [];
+        const metrics = sessionMetrics(entries);
         this.elapsed = metrics.elapsed;
         this.turns = metrics.turns;
         return this.emit("session_start", { ctx });
@@ -170,6 +192,27 @@ export class SessionFacts implements SessionGuard {
         const outcome = this.failed ? "failed" : "done";
         this.failed = false;
         return this.emit("agent_settled", { ctx, aborted: event.aborted, outcome, checkpoint });
+      }),
+      pi.on("session_tree", (event, ctx) => {
+        const generation = this.sessionGeneration;
+        this.syncContext(ctx);
+        if (this.sessionGeneration === generation) this.sessionGeneration++;
+        this.failed = false;
+        this.runStarted = undefined;
+        this.model = ctx.model ?? this.model;
+        this.thinking = ctx.thinkingLevel ?? this.pi.getThinkingLevel();
+        const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
+        const entries = manager && typeof manager.getBranch === "function" ? manager.getBranch()
+          : manager && typeof manager.getEntries === "function" ? manager.getEntries() : [];
+        const metrics = sessionMetrics(entries);
+        this.elapsed = metrics.elapsed;
+        this.turns = metrics.turns;
+        return this.emitBranch({
+          ctx,
+          newLeafId: event.newLeafId,
+          oldLeafId: event.oldLeafId,
+          ...(event.summaryEntry === undefined ? {} : { summaryEntry: event.summaryEntry }),
+        });
       }),
     ];
     this.offs.push(...subscriptions.filter((off): off is () => void => typeof off === "function"));
@@ -236,14 +279,14 @@ export class SessionFacts implements SessionGuard {
     const key = this.active ? sessionKey(ctx) : this.sessionKeyValue;
     this.sessionGeneration += key === this.sessionKeyValue ? 0 : 1;
     this.sessionKeyValue = key;
-    const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]>;
+    const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
     this.currentContext = ctx;
     this.cwd = ctx.cwd;
     this.mode = ctx.mode;
-    this.sessionId = typeof manager.getSessionId === "function" ? manager.getSessionId() : this.sessionId;
-    this.sessionName = typeof manager.getSessionName === "function" ? manager.getSessionName() ?? "" : this.sessionName;
-    this.sessionFile = typeof manager.getSessionFile === "function" ? manager.getSessionFile() : this.sessionFile;
-    this.sessionDir = typeof manager.getSessionDir === "function" ? manager.getSessionDir() : this.sessionDir;
+    this.sessionId = manager && typeof manager.getSessionId === "function" ? manager.getSessionId() : this.sessionId;
+    this.sessionName = manager && typeof manager.getSessionName === "function" ? manager.getSessionName() ?? "" : this.sessionName;
+    this.sessionFile = manager && typeof manager.getSessionFile === "function" ? manager.getSessionFile() : this.sessionFile;
+    this.sessionDir = manager && typeof manager.getSessionDir === "function" ? manager.getSessionDir() : this.sessionDir;
     return this;
   }
 
@@ -254,11 +297,43 @@ export class SessionFacts implements SessionGuard {
     return true;
   }
 
+  private emitBranch(event: SessionBranchResetEvent): void | Promise<void> {
+    const failures: unknown[] = [];
+    const pending: Promise<void>[] = [];
+    for (const type of ["branch_reset", "session_tree"] as const) this.dispatch(type, event, failures, pending);
+    return this.settleEmit(failures, pending);
+  }
+
   private emit<K extends keyof SessionFactEvents>(type: K, event: SessionFactEvents[K]): void | Promise<void> {
-    const pending = [...(this.listeners[type] ?? [])]
-      .map((listener) => (listener as FactListener<K>)(event))
-      .filter((result): result is Promise<void> => result instanceof Promise);
-    return pending.length > 0 ? Promise.all(pending).then(() => undefined) : undefined;
+    const failures: unknown[] = [];
+    const pending: Promise<void>[] = [];
+    this.dispatch(type, event, failures, pending);
+    return this.settleEmit(failures, pending);
+  }
+
+  private dispatch(type: keyof SessionFactEvents, event: unknown, failures: unknown[], pending: Promise<void>[]): void {
+    for (const listener of [...(this.listeners[type] ?? [])]) {
+      try {
+        const result = (listener as (value: unknown) => void | Promise<void>)(event);
+        if (result instanceof Promise) {
+          pending.push(result.catch((error: unknown) => {
+            failures.push(error);
+          }));
+        }
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+  }
+
+  private settleEmit(failures: unknown[], pending: Promise<void>[]): void | Promise<void> {
+    if (pending.length === 0) {
+      if (failures.length > 0) throw listenerError(failures);
+      return undefined;
+    }
+    return Promise.all(pending).then(() => {
+      if (failures.length > 0) throw listenerError(failures);
+    });
   }
 }
 
@@ -268,6 +343,7 @@ export type SessionSnapshot = ReturnType<SessionFacts["snapshot"]>;
 export class RuntimeScope {
   private readonly disposers = new Map<symbol, () => void | Promise<void>>();
   private disposed = false;
+  private disposing?: Promise<void>;
 
   onDispose(disposer: () => void | Promise<void>): () => void {
     if (this.disposed) {
@@ -279,12 +355,13 @@ export class RuntimeScope {
     return () => void this.disposers.delete(token);
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
+  dispose(): Promise<void> {
+    if (this.disposing) return this.disposing;
     this.disposed = true;
     const pending = [...this.disposers.values()];
     this.disposers.clear();
-    await Promise.allSettled(pending.reverse().map((disposer) => Promise.resolve().then(disposer)));
+    this.disposing = Promise.allSettled(pending.reverse().map((disposer) => Promise.resolve().then(disposer))).then(() => undefined);
+    return this.disposing;
   }
 }
 
@@ -299,11 +376,39 @@ export interface PluginRuntime extends SessionRuntime {
   readonly prompt: PromptPipeline;
 }
 
+function shutdownReason(event: unknown): string | undefined {
+  if (typeof event !== "object" || event === null || !("reason" in event)) return undefined;
+  const reason = (event as { reason?: unknown }).reason;
+  return typeof reason === "string" ? reason : undefined;
+}
+
+/** Register host teardown after domain handlers: late registration on session_start runs after every factory handler. */
+function wireRuntimeTeardown(pi: ExtensionAPI, scope: RuntimeScope): void {
+  const offs: (() => void)[] = [];
+  const track = (off: unknown): void => { if (typeof off === "function") offs.push(off as () => void); };
+  const dispose = (event: unknown): Promise<void> | undefined =>
+    event === undefined || shutdownReason(event) !== undefined ? scope.dispose() : undefined;
+  let started = false;
+  track(pi.on("session_start", () => {
+    if (started) return;
+    started = true;
+    track(pi.on("session_shutdown", (event) => dispose(event)));
+  }));
+  track(pi.on("session_shutdown", (event) => {
+    if (started) return;
+    return dispose(event);
+  }));
+  scope.onDispose(() => {
+    for (const off of offs.splice(0).reverse()) off();
+  });
+}
+
 /** Construct the session-scoped capabilities for one runtime without shared discovery. */
 export function createSessionRuntime(pi: ExtensionAPI): SessionRuntime {
   const scope = new RuntimeScope();
   const facts = new SessionFacts(pi);
   scope.onDispose(() => facts.dispose());
+  wireRuntimeTeardown(pi, scope);
   return { pi, facts, scope };
 }
 
@@ -315,5 +420,6 @@ export function createRuntime(pi: ExtensionAPI): PluginRuntime {
   const session = createSessionRuntime(pi);
   const prompt = createPromptPipeline(pi);
   session.scope.onDispose(() => prompt.dispose());
+  session.scope.onDispose(session.facts.on("branch_reset", () => prompt.reset()));
   return { ...session, prompt };
 }

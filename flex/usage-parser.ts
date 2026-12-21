@@ -173,10 +173,13 @@ export const parseFilesLocal = (files: readonly SessionFile[]) =>
 	mapConcurrent(files, READ_CONCURRENCY, parseFile);
 
 export const toFileRecord = (file: SessionFile, parsed: ParsedSession, cutoff30d: string): FileRecord => {
-	if (Object.keys(parsed.days).length === 0) return { size: file.size, mtimeMs: file.mtimeMs, empty: 1 };
 	const totals = emptyTotals();
-	const startedAt = parsed.startedAt ?? file.mtimeMs;
 	for (const bucket of Object.values(parsed.days)) addTotals(totals, bucket);
+	const hasToolCalls = Object.values(parsed.tools).some((tool) => tool.calls > 0);
+	if (totals.total <= 0 && totals.cost <= 0 && !parsed.assistantOutput && !hasToolCalls) {
+		return { size: file.size, mtimeMs: file.mtimeMs, empty: 1 };
+	}
+	const startedAt = parsed.startedAt ?? file.mtimeMs;
 	const session = summaryOf(file, parsed, startedAt, totals);
 	const state = {
 		dayModels: {} as Record<string, Record<string, ModelUsage>>,

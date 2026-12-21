@@ -624,6 +624,84 @@ test("profile disabled tools toggle, survive profile switches and saves, and can
 	assert.deepEqual(plain(ui.probe.draft.profiles.at(-1)!.disabledTools), []);
 });
 
+test("block moves and drops validate before mutating and include materialization in one undo entry", async () => {
+	const ui = await browser();
+	const initial = state();
+	initial.snapshot.sources.push({ id: "extra", name: "Extra", kind: "extension", text: "extra text", paths: [] });
+	await ui.reply(initial);
+	const order = () => plain(ui.probe.draft.profiles[0]!.blocks).map((block) => block.id);
+	assert.deepEqual(order(), ["core", "context"]);
+	ui.row("core").emit("keydown", { key: "ArrowDown", altKey: true });
+	assert.deepEqual(order(), ["context", "core", "native:extra"]);
+	assert.equal(ui.probe.isDirty(), true);
+	ui.element("undo").click();
+	assert.deepEqual(order(), ["core", "context"]);
+	assert.equal(ui.probe.isDirty(), false);
+	const drag = ui.row("core").emit("dragstart");
+	ui.row("context").emit("drop", { dataTransfer: drag.dataTransfer, clientY: 10 });
+	assert.deepEqual(order(), ["core", "context"]);
+	assert.equal(ui.probe.isDirty(), false);
+	ui.row("native:extra").emit("keydown", { key: "ArrowDown", altKey: true });
+	assert.deepEqual(order(), ["core", "context"]);
+	assert.equal(ui.probe.isDirty(), false);
+});
+
+test("switching profiles commits a pending variable to the current profile and changes the selection", async () => {
+	const ui = await browser();
+	const initial = state();
+	initial.config.profiles.push({ ...structuredClone(initial.config.profiles[0]!), id: "profile-two", name: "Second", blocks: [] });
+	await ui.reply(initial);
+	ui.type("variable-name", "pending");
+	ui.type("variable-value", "value");
+	ui.choose("profile", "profile-two");
+	assert.equal(ui.probe.draft.active, "profile-two");
+	assert.equal(ui.element("profile").value, "profile-two");
+	assert.equal(ui.probe.draft.profiles[0]!.variables.pending, "value");
+	assert.equal(ui.probe.draft.profiles[1]!.variables.pending, undefined);
+	assert.deepEqual([ui.element("variable-name").value, ui.element("variable-value").value], ["", ""]);
+});
+
+test("variable validation failures open editor options with a visible error", async () => {
+	const ui = await browser(); await ui.reply(state());
+	ui.type("variable-name", "bad name");
+	ui.type("variable-value", "value");
+	ui.element("variable-add").click();
+	assert.equal(ui.element("editor-options").open, true);
+	assert.equal(ui.element("options-error").hidden, false);
+	assert.match(ui.element("options-error").textContent, /use a name containing/);
+	assert.equal(ui.document.activeElement, ui.element("variable-name"));
+	ui.type("variable-name", "valid");
+	ui.element("variable-add").click();
+	assert.equal(ui.element("options-error").hidden, true);
+	assert.equal(ui.probe.draft.profiles[0]!.variables.valid, "value");
+});
+
+test("confirm dialogs are modal for save shortcuts and report blocked actions", async () => {
+	const ui = await browser(); await ui.reply(state());
+	ui.type("editor", "discard this draft");
+	ui.element("reload-remote").click();
+	assert.equal(ui.element("action-dialog").open, true);
+	const event = ui.key("s", { ctrlKey: true });
+	assert.equal(event.defaultPrevented, true);
+	assert.equal(ui.requests.filter((request) => request.method === "POST").length, 0);
+	assert.equal(ui.element("editor").value, "discard this draft");
+	assert.equal(ui.probe.draft.profiles[0]!.blocks[0]!.text, "discard this draft");
+	assert.equal(ui.element("action-dialog").open, true);
+	assert.equal(ui.element("feedback-bar").hidden, false);
+	assert.match(ui.element("status").textContent, /blocked.*dialog/);
+	ui.confirm();
+	await ui.reply(state());
+	assert.equal(ui.element("editor").value, state().snapshot.sources[0]!.text);
+	ui.type("editor", "discard recovery");
+	ui.element("tab-versions").click();
+	ui.element("version-list").querySelector("button")!.click();
+	assert.equal(ui.element("action-dialog").open, true);
+	assert.equal(ui.key("s", { ctrlKey: true }).defaultPrevented, true);
+	assert.equal(ui.requests.filter((request) => request.method === "POST").length, 0);
+	assert.equal(ui.probe.draft.profiles[0]!.blocks[0]!.text, "discard recovery");
+	ui.element("dialog-cancel").click();
+});
+
 test("local find/replace, indentation, variable chips, accessible tabs, and model undo leave native text undo alone", async () => {
 	const ui = await browser(500); await ui.reply(state());
 	ui.element("editor").focus();

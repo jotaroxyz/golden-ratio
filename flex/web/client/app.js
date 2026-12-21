@@ -36,14 +36,21 @@ export function boot(env) {
 	const cardBlob = (handle) => $("card-canvas").toBlob((blob) => blob && handle(blob), "image/png");
 
 	const card = createCard({ env, store, ui });
-	const ctx = { env, store, ui, api, reportError, loadState };
+	let loadSequence = 0;
+	const invalidateState = () => { loadSequence++; };
+	const ctx = { env, store, ui, api, reportError, loadState, invalidateState };
 	/** @type {DashboardPage[]} */
 	const pages = [createUsagePage(ctx), createSessionsPage(ctx), createPresencePage(ctx)];
 
 	async function loadState(keepForm = false) {
-		const panel = store.panel = await api.state();
-		if (!keepForm) {
+		const request = ++loadSequence;
+		const generation = store.editGeneration;
+		const panel = await api.state();
+		if (request !== loadSequence) return;
+		store.panel = panel;
+		if (!keepForm && store.editGeneration === generation) {
 			for (const page of pages) page.writeConfig?.(panel);
+			store.dirtyFields.clear();
 			store.dirty = false;
 		}
 		const firstLoad = !store.initialLoaded;
@@ -59,22 +66,37 @@ export function boot(env) {
 	const save = async () => {
 		if (store.saving) return;
 		const generation = store.editGeneration;
+		const dirtyKeys = new Set(store.dirtyFields.keys());
+		/** @type {Record<string, Record<string, unknown>>} */
+		const patch = {};
+		for (const page of pages) {
+			const config = page.readConfig?.();
+			if (!config) continue;
+			for (const [section, values] of Object.entries(config)) {
+				if (!values || typeof values !== "object") continue;
+				/** @type {Record<string, unknown>} */
+				const leaves = {};
+				for (const [key, value] of Object.entries(values)) {
+					if (dirtyKeys.has(`${section}.${key}`)) leaves[key] = value;
+				}
+				if (Object.keys(leaves).length) patch[section] = leaves;
+			}
+		}
 		store.saving = true;
 		ui.setBar("dirty", "saving…");
 		try {
-			const payload = { usage: store.panel?.usage };
-			for (const page of pages) Object.assign(payload, page.readConfig?.());
-			const result = await api.save(payload);
+			const result = await api.save({ patch });
 			if (result.ok === false) throw new Error(result.error || "save failed");
+			for (const [key, editedAt] of [...store.dirtyFields]) if (editedAt <= generation) store.dirtyFields.delete(key);
 			store.saving = false;
-			// Only clear dirty when no edit happened while the save was in flight.
-			if (store.editGeneration === generation) {
-				store.dirty = false;
+			store.dirty = store.dirtyFields.size > 0 || store.editGeneration !== generation;
+			if (!store.dirty) {
 				await loadState();
-				ui.setBar("saved", "saved");
-				store.hideTimer = env.setTimeout(() => !store.dirty && !store.saving && ui.setBar("hidden", ""), 1200);
+				if (!store.dirty) {
+					ui.setBar("saved", "saved");
+					store.hideTimer = env.setTimeout(() => !store.dirty && !store.saving && ui.setBar("hidden", ""), 1200);
+				}
 			} else {
-				store.dirty = true;
 				ui.setBar("dirty", "unsaved changes");
 			}
 		} catch (error) {

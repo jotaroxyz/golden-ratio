@@ -6,6 +6,10 @@ import {
 import type { Persona } from "./personas.ts";
 import { borderText, frameRow } from "../tui/chrome.ts";
 
+const OVERLAY_MAX_HEIGHT = "85%";
+const overlayBudget = (rows: number): number =>
+  Math.max(1, Math.min(rows, Math.floor((rows * 85) / 100)));
+
 export async function pickPersona(
   ctx: ExtensionCommandContext, personas: Persona[], current?: string, title = "persona",
 ): Promise<string | undefined> {
@@ -20,7 +24,12 @@ export async function pickPersona(
   return ctx.ui.custom<string | undefined>((tui, theme, keys, done) => {
     let view: { list: SelectList; rows: number } | undefined;
     function sync(): SelectList {
-      const rows = Math.max(1, Math.min(8, items.length, Math.floor(tui.terminal.rows * 0.8) - 7));
+      const available = Math.max(0, overlayBudget(tui.terminal.rows) - 2);
+      let rows = 1;
+      if (available > 0) {
+        rows = Math.min(8, items.length, available);
+        while (rows > 1 && rows < items.length && rows + 1 > available) rows--;
+      }
       if (view?.rows === rows) return view.list;
       const selected = view?.list.getSelectedItem()?.value ?? current ?? "";
       const list = new SelectList(items, rows, {
@@ -41,22 +50,33 @@ export async function pickPersona(
       render(width: number): string[] {
         const list = sync();
         if (width < 8) return [truncateToWidth(title, width)];
+        const budget = overlayBudget(tui.terminal.rows);
         const inner = width - 2;
         const contentWidth = Math.max(1, inner - 4);
         const border = (text: string) => theme.fg("dim", text);
         const row = (text: string) => frameRow(theme, [truncateToWidth(`  ${text}`, inner, "…", true)]);
-        const lines = [border("╭") + borderText(theme, inner, theme.bold(theme.fg("text", title))) + border("╮")];
-        lines.push(...list.render(contentWidth).map(row));
-        const description = list.getSelectedItem()?.description;
-        if (description) {
-          lines.push(row(""));
-          const preview = wrapTextWithAnsi(description, contentWidth);
-          const available = Math.max(1, Math.floor(tui.terminal.rows * 0.8) - lines.length - 1);
-          for (const line of preview.slice(0, available)) lines.push(row(theme.fg("muted", line)));
-        }
+        const header = border("╭") + borderText(theme, inner, theme.bold(theme.fg("text", title))) + border("╮");
         const controls = `${keys.getKeys("tui.select.confirm").join("/")} select · ${keys.getKeys("tui.select.cancel").join("/")} cancel`;
-        lines.push(border("╰") + borderText(theme, inner, "", theme.fg("muted", controls)) + border("╯"));
-        return lines;
+        const footer = border("╰") + borderText(theme, inner, "", theme.fg("muted", controls)) + border("╯");
+        const available = Math.max(0, budget - 2);
+        const body: string[] = [];
+        if (available > 0) {
+          const listLines = list.render(contentWidth).map(row).slice(0, available);
+          body.push(...listLines);
+          const remaining = available - listLines.length;
+          const description = list.getSelectedItem()?.description;
+          if (description && remaining > 0) {
+            const preview = wrapTextWithAnsi(description, contentWidth);
+            if (remaining >= 2) {
+              body.push(row(""));
+              for (const line of preview.slice(0, remaining - 1)) body.push(row(theme.fg("muted", line)));
+            } else {
+              for (const line of preview.slice(0, remaining)) body.push(row(theme.fg("muted", line)));
+            }
+          }
+        }
+        const lines = [header, ...body, footer];
+        return lines.length > budget ? lines.slice(lines.length - budget) : lines;
       },
 
       handleInput(data: string): void {
@@ -68,5 +88,5 @@ export async function pickPersona(
         view?.list.invalidate();
       },
     };
-  }, { overlay: true, overlayOptions: { anchor: "center", width: "76%", maxHeight: "85%" } });
+  }, { overlay: true, overlayOptions: { anchor: "center", width: "76%", maxHeight: OVERLAY_MAX_HEIGHT } });
 }

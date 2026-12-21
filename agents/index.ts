@@ -70,13 +70,14 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
 
   function applyState(next: PersonaState, ctx: ExtensionContext, persist = false): void {
     const name = next.name;
-    const tools = findMain(name)?.tools;
-    const previousTools = next.previousTools ?? (tools ? pi.getActiveTools() : undefined);
-    const unavailable = !!name && tools === undefined;
-    const nextTools = unavailable ? [] : tools || previousTools;
+    const persona = name ? findMain(name) : undefined;
+    const tools = persona?.tools ?? undefined;
+    const unavailable = !!name && !persona;
+    const previousTools = next.previousTools ?? (unavailable || tools !== undefined ? pi.getActiveTools() : undefined);
+    const nextTools = unavailable ? [] : tools ?? previousTools;
     // A persona without a tool list is a filter that does not narrow anything, so the host set is authoritative.
-    if (nextTools) pipeline.setActiveTools(nextTools);
-    state = name ? (tools || (unavailable && previousTools) ? { name, previousTools } : { name }) : {};
+    if (nextTools !== undefined) pipeline.setActiveTools(nextTools);
+    state = !name ? {} : unavailable || tools !== undefined ? { name, previousTools } : { name };
     if (unavailable && unavailableNotified !== name) ctx.ui.notify(`main persona is unavailable: ${name}`, "error");
     unavailableNotified = unavailable ? name : "";
     ctx.ui.setStatus(PERSONA_STATE, name);
@@ -86,7 +87,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   function applyName(name: string | undefined, ctx: ExtensionContext): void {
     if (name && !findMain(name)) throw new Error(`unknown main persona: ${name}`);
     // Only a persona that declares tools needs a restore baseline; clearing it restores that baseline.
-    applyState({ ...(name ? { name } : {}), ...(state.previousTools ? { previousTools: state.previousTools } : {}) }, ctx, true);
+    applyState({ ...(name ? { name } : {}), ...(state.previousTools !== undefined ? { previousTools: state.previousTools } : {}) }, ctx, true);
   }
 
   async function discover(ctx: ExtensionContext): Promise<void> {
@@ -207,6 +208,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
 
   pi.on("session_start", async (_event, ctx) => {
     context = ctx;
+    pipeline.reset();
     try {
       config = await readSection("agents");
       await discover(ctx);
@@ -228,6 +230,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   pi.on("session_tree", async (_event, ctx) => {
     await subagents.close();
     context = ctx;
+    pipeline.reset();
     restoreStored(ctx);
   });
   pi.on("session_shutdown", () => subagents.close());

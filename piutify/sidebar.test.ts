@@ -8,6 +8,7 @@ import { stripTerminalSequences, visibleWidth, type Component, type TuiMouseEven
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import { PiutifySidebar, sidebarContext, sidebarCost, viewSidebarSession, type SidebarAction, type SidebarData } from "./sidebar.ts";
+import { installUserPrompts } from "./user.ts";
 import { sectionLine } from "../tui/chrome.ts";
 
 
@@ -288,6 +289,46 @@ test("context omits the maximum, handles unknown usage, and costs include native
   for (const width of [0, 1, 2, 8, 32]) assert.equal(visibleWidth(sectionLine("projects 界", width)), width);
 });
 
+test("project preview timer cancels when the sidebar loses focus", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture();
+  f.sidebar.focused = true;
+  f.sidebar.render(32);
+  f.sidebar.handleMouse(mouse(2, 7));
+  f.sidebar.focused = false;
+  t.mock.timers.tick(1000);
+  assert.deepEqual(f.actions, []);
+});
+
+test("viewed session prompts number from the viewed transcript rather than the active branch", async () => {
+  const active = SessionManager.inMemory();
+  for (let index = 0; index < 3; index++) active.appendMessage({ role: "user", content: `active ${index}`, timestamp: 1000 + index });
+  const root = await mkdtemp(join(tmpdir(), "piutify-prompts-"));
+  try {
+    const viewed = SessionManager.create(root, root);
+    viewed.appendMessage({ role: "user", content: "viewed first", timestamp: 1000 });
+    viewed.appendMessage({ role: "user", content: "viewed second", timestamp: 2000 });
+    const file = viewed.getSessionFile()!;
+    const restore = installUserPrompts(() => theme, () => active.getBranch());
+    try {
+      let lines: string[] = [];
+      const ctx = {
+        ui: {
+          async custom(factory: any) {
+            const component = factory({ terminal: { rows: 24 }, requestRender() {} }, theme, KeybindingsManager.create(), () => {});
+            lines = plain(component, 80);
+            component.handleInput("\x1b");
+          },
+        },
+      } as unknown as ExtensionContext;
+      await viewSidebarSession(ctx, file, () => {});
+      assert.deepEqual(lines.filter((line) => /> viewed/.test(line)).map((line) => line.trim()),
+        ["1> viewed first", "2> viewed second"]);
+      assert.doesNotMatch(lines.join("\n"), /4> viewed/);
+    } finally { restore(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("viewing uses native messages, acknowledges after rendering, and never rewrites the source transcript", async () => {
   const root = await mkdtemp(join(tmpdir(), "piutify-view-"));
   try {
@@ -307,6 +348,8 @@ test("viewing uses native messages, acknowledges after rendering, and never rewr
           assert.equal(viewed, 1);
           component.render(60);
           assert.equal(viewed, 1);
+          component.handleMouse(mouse(2, 5, "click", 20));
+          for (const line of plain(component, 20)) assert.ok(visibleWidth(line) <= 20, "mouse resize refreshes the title width");
           component.handleInput("\x1b");
         },
       },

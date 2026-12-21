@@ -337,3 +337,31 @@ test("native sidebar and regular/fullscreen remounts center document and pending
     }
   }
 });
+
+
+test("out-of-order cleanup keeps an overlapping patch active and restores native methods only when the stack empties", (t) => {
+  const events: TuiMouseEvent[] = [];
+  const document = new Container();
+  document.addChild(new MouseRegion(new Text("native", 0, 0), (event) => { events.push(event); return { handled: true }; }));
+  const descriptors = ["render", "handleMouse"].map((key) => Object.getOwnPropertyDescriptor(document, key));
+  const lower = installConversationColumn(document, () => 40);
+  t.after(lower);
+  const upper = installConversationColumn(document, () => 24);
+  t.after(upper);
+  assert.equal(stripTerminalSequences(document.render(80)[0]!).indexOf("native"), 28);
+  const upperRender = document.render;
+  const upperMouse = document.handleMouse;
+  lower();
+  lower();
+  assert.equal(document.render, upperRender);
+  assert.equal(document.handleMouse, upperMouse);
+  assert.equal(stripTerminalSequences(document.render(80)[0]!).indexOf("native"), 28);
+  assert.equal(document.handleMouse(mouse(30, 0))?.handled, true);
+  assert.equal(events.at(-1)?.x, 2);
+  assert.equal(events.at(-1)?.width, 24);
+  upper();
+  upper();
+  assert.deepEqual(["render", "handleMouse"].map((key) => Object.getOwnPropertyDescriptor(document, key)), descriptors);
+  assert.equal(document.render(80), Container.prototype.render.call(document, 80));
+  assert.equal(upperRender.call(document, 80), Container.prototype.render.call(document, 80));
+});

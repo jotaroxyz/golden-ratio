@@ -36,6 +36,21 @@ class UserPrompt implements Component {
   }
 }
 
+const scopedIterations: (() => number | undefined)[] = [];
+
+export function withUserPromptIterations<T>(iterations: Iterable<number>, render: () => T): T {
+  const queue = [...iterations][Symbol.iterator]();
+  scopedIterations.push(() => {
+    const next = queue.next();
+    return next.done ? undefined : next.value;
+  });
+  try {
+    return render();
+  } finally {
+    scopedIterations.pop();
+  }
+}
+
 // pi exposes no user-message renderer; retain its Markdown transforms and terminal zones.
 export function installUserPrompts(getTheme: () => Theme, getBranch: () => readonly SessionEntry[]): () => void {
   const iterations = new WeakMap<UserMessageComponent, number>();
@@ -47,11 +62,14 @@ export function installUserPrompts(getTheme: () => Theme, getBranch: () => reado
       if (!(markdown instanceof Markdown)) return;
       let iteration = iterations.get(component);
       if (iteration === undefined) {
-        const messageId = userMessageId(component);
-        const prompts = getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user");
-        const index = prompts.findIndex((entry) => entry.id === messageId);
-        // live user components are constructed at message_start, before persistence at message_end.
-        iteration = index < 0 ? prompts.length + 1 : index + 1;
+        iteration = scopedIterations.at(-1)?.();
+        if (iteration === undefined) {
+          const messageId = userMessageId(component);
+          const prompts = getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user");
+          const index = messageId === undefined ? -1 : prompts.findIndex((entry) => entry.id === messageId);
+          // live user components are constructed at message_start, before persistence at message_end.
+          iteration = index < 0 ? prompts.length + 1 : index + 1;
+        }
         iterations.set(component, iteration);
       }
       resetUserMarkdownStyle(markdown);

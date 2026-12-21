@@ -40,7 +40,11 @@ export function installCompactDock(tui: TUI, sidebar?: CompactSidebar): () => vo
   };
   const state: { source?: readonly string[]; compact: readonly string[] } = { compact: [] };
   let cache: [main: readonly string[], side: readonly string[], width: number, rows: number, lines: readonly string[]] | undefined;
-  const roots = new Map<TuiAltScreen, MountedRoot>();
+  const roots = new WeakMap<TuiAltScreen, MountedRoot>();
+  const mountedRefs = new Set<WeakRef<TuiAltScreen>>();
+  const pruneMounted = () => {
+    for (const ref of mountedRefs) if (!ref.deref()) mountedRefs.delete(ref);
+  };
   const matches = (mounted: TUI) => mounted.children.length === children.length && children.every((child, index) => child === mounted.children[index]);
 
   const unwatchRender = sidebar ? watchDockRender(editorContainer, (mounted, width, render) => {
@@ -73,11 +77,20 @@ export function installCompactDock(tui: TUI, sidebar?: CompactSidebar): () => vo
       compactEditor(entry);
       if (!sidebar) return native;
       if (native === previous?.native) return previous.wrapper;
+      let viewportWidth = 0;
       const wrapper = new HStack([{ component: native, basis: 0, grow: 1, minSize: 1 },
-        { component: sidebar.component, shrink: 0, visible: () => sidebar.enabled() && sidebarWidth(mounted.terminal.columns) > 0 }]);
+        { component: sidebar.component, shrink: 0, visible: (viewport: { width: number }) => {
+          viewportWidth = columns(viewport.width);
+          return sidebar.enabled() && sidebarWidth(viewportWidth) > 0;
+        } }]);
       // Stack copies entry options; put the live numeric basis on its layout metadata.
-      bindLayoutEntryBasis(wrapper, 1, () => sidebarWidth(mounted.terminal.columns));
+      bindLayoutEntryBasis(wrapper, 1, () => sidebarWidth(viewportWidth));
+      const hadRoot = roots.has(mounted);
       roots.set(mounted, { native, wrapper });
+      if (!hadRoot) {
+        pruneMounted();
+        mountedRefs.add(new WeakRef(mounted));
+      }
       return wrapper;
     });
   } catch (error) {
@@ -114,10 +127,13 @@ export function installCompactDock(tui: TUI, sidebar?: CompactSidebar): () => vo
     restored = true;
     bestEffort(unwatchMount); // keep releasing the remaining seams.
     bestEffort(unwatchRender); // keep releasing the remaining seams.
-    for (const [mounted, { native, wrapper }] of roots) {
-      bestEffort(() => layoutRoot(mounted) === wrapper ? mounted.setLayoutRoot(native) : undefined); // continue restoring other mounted roots.
+    for (const ref of mountedRefs) {
+      const mounted = ref.deref();
+      const root = mounted && roots.get(mounted);
+      if (!mounted || !root) continue;
+      bestEffort(() => layoutRoot(mounted) === root.wrapper ? mounted.setLayoutRoot(root.native) : undefined); // continue restoring other mounted roots.
     }
-    roots.clear();
+    mountedRefs.clear();
     cache = undefined;
     bestEffort(restoreAbove); // keep releasing the remaining seams.
     bestEfforts([...minSizes.values()]); // keep restoring the remaining layout entries.

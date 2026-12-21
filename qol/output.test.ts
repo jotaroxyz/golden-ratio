@@ -51,3 +51,25 @@ test("streaming emits partial cleaned output before flush", () => {
   stream.flush();
   assert.equal(output, "Done\n[2x] WARN\nother\n");
 });
+
+test("idle flush releases incomplete and held lines without waiting for command completion", async () => {
+  let output = "";
+  const stream = createShellOutput((data) => { output += data.toString("utf8"); }, { idleMs: 15 });
+  const waitFor = async (expected: string) => {
+    const deadline = Date.now() + 1000;
+    while (output !== expected) {
+      if (Date.now() > deadline) assert.equal(output, expected);
+      await new Promise((resolve) => { setTimeout(resolve, 5); });
+    }
+  };
+  stream.push("partial");
+  await waitFor("partial");
+  output = "";
+  stream.push("Downloading 10%\n");
+  await waitFor("Downloading 10%\n");
+  output = "";
+  stream.push("WARN\nWARN\n");
+  await waitFor("[2x] WARN\n");
+  stream.flush();
+  assert.equal(output, "[2x] WARN\n");
+});

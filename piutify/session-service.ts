@@ -211,8 +211,17 @@ export class SessionService {
     signature: "",
     polling: false,
   };
+  private sessionEpoch = 0;
+  private pollTask?: Promise<void>;
   private readonly actionOptions: ActionOptions = {
-    onViewed: (session: SidebarSession) => void this.projects.viewed(session).then(() => this.pollProjects()).catch(this.reportError),
+    onViewed: (session: SidebarSession) => {
+      const epoch = this.sessionEpoch;
+      const identity = this.facts.identity();
+      void this.projects.viewed(session).then(() => {
+        if (epoch !== this.sessionEpoch || !this.facts.isCurrent(identity)) return;
+        return this.pollProjects();
+      }).catch(this.reportError);
+    },
   };
 
   readonly reportError = (error: unknown): void => {
@@ -242,14 +251,17 @@ export class SessionService {
       facts.on("turn_start", () => ifTracking(refresh)),
       ...(["turn_end", "model_select", "thinking_level_select"] as const).map((event) => facts.on(event, () => this.guard(refresh))),
       facts.on("session_info_changed", ({ ctx }) => ifTracking(() =>
-        ctx ? void this.projects.enter(ctx).catch(this.reportError) : undefined)),
+        ctx ? void this.projects.rename(ctx).catch(this.reportError) : undefined)),
       facts.on("agent_settled", ({ outcome, ctx }: SessionFactEvents["agent_settled"]) => (async () => {
-        if (facts.snapshot().tracking) {
-          await this.projects.update(outcome, ctx).catch(this.reportError);
-          this.guard(refresh);
-          await this.pollProjects().catch(this.reportError);
-          this.requestRender();
-        }
+        if (!facts.snapshot().tracking) return;
+        const epoch = this.sessionEpoch;
+        const identity = this.facts.identity();
+        await this.projects.update(outcome, ctx).catch(this.reportError);
+        if (epoch !== this.sessionEpoch || !this.facts.isCurrent(identity)) return;
+        this.guard(refresh);
+        await this.pollProjects().catch(this.reportError);
+        if (epoch !== this.sessionEpoch || !this.facts.isCurrent(identity)) return;
+        this.requestRender();
       })().catch(this.reportError)),
       facts.on("session_shutdown", () => this.cleanup()),
     );
@@ -316,18 +328,15 @@ export class SessionService {
   readonly getRenderTheme = (): Theme => this.currentContext ? (this.renderTheme = this.currentContext.ui.theme) : this.renderTheme;
 
   async start(ctx: ExtensionContext): Promise<void> {
-    if (ctx.mode !== "tui") {
-      this.projects.reopen();
-      await this.projects.enter(ctx).catch(this.reportError);
-      return;
-    }
     if (this.currentContext || this.trackerOffs.length || this.footerState.footer || this.disposers.length) await this.cleanup();
-    Object.assign(this, { reportedError: "", currentContext: ctx, renderTheme: ctx.ui.theme });
+    this.sessionEpoch++;
+    Object.assign(this, { reportedError: "", currentContext: ctx, renderTheme: attempt(() => ctx.ui.theme, this.renderTheme) });
     this.resetViewCaches();
     try {
       await this.config.load();
       this.projects.reopen();
       await this.projects.enter(ctx).catch(this.reportError);
+      if (ctx.mode !== "tui") return;
       this.trackerOffs = [this.facts.on("agent_settled", (event) => event.checkpoint ? this.persistMetrics() : undefined),
         this.facts.on("session_shutdown", (event) => event.finalized ? this.persistMetrics() : undefined)];
       this.disposers.push(installCollapsedToolImages(() => this.config.cached().toolPreviews), installThinkingPanels(() => this.getRenderTheme()),
@@ -414,10 +423,13 @@ export class SessionService {
   }
 
   async cleanup(): Promise<void> {
+    const pendingPoll = this.pollTask;
+    this.pollTask = undefined;
+    this.sessionEpoch++;
+    Object.assign(this.project, { rows: [], signature: "", polling: false });
     for (const timer of [this.timer.cadence, this.timer.animation]) clearInterval(timer);
     Object.assign(this.timer, { cadence: undefined, animation: undefined, ticks: 0 });
     bestEfforts(this.trackerOffs.splice(0)); // teardown must still release every other resource.
-    this.project.polling = false;
     this.unfocusSidebar();
     bestEffort(() => this.sidebar?.update(undefined)); // cleanup must still release the component.
     this.sidebar = undefined;
@@ -429,6 +441,7 @@ export class SessionService {
     bestEffort(() => this.cleanupTerminal()); // teardown must still release every other resource.
     this.previousEditor = undefined;
     this.resetViewCaches();
+    await pendingPoll?.catch(this.reportError);
     await this.projects.close().catch(this.reportError);
   }
 
@@ -523,15 +536,21 @@ export class SessionService {
 
   private async pollProjects(): Promise<void> {
     if (!this.sidebarVisible() || this.project.polling) return;
+    const epoch = this.sessionEpoch;
+    const identity = this.facts.identity();
     this.project.polling = true;
-    await this.projects.read().then((rows) => {
-      if (!this.sidebarVisible()) return;
+    const task = this.projects.read().then((rows) => {
+      if (epoch !== this.sessionEpoch || !this.facts.isCurrent(identity) || !this.sidebarVisible()) return;
       const signature = JSON.stringify(rows);
       if (signature === this.project.signature) return;
       Object.assign(this.project, { signature, rows });
       this.refreshSidebarView();
       this.requestRender();
-    }).finally(() => { this.project.polling = false; });
+    }).finally(() => {
+      if (epoch === this.sessionEpoch) this.project.polling = false;
+    });
+    this.pollTask = task;
+    try { await task; } finally { if (this.pollTask === task) this.pollTask = undefined; }
   }
 
   private refreshSidebarView(): void {

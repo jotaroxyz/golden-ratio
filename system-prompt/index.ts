@@ -4,10 +4,10 @@ import type { SessionGuard, SessionIdentity } from "../session-facts.ts";
 import { contributeSettings } from "../settings.ts";
 import type { Subsystem } from "../subsystems.ts";
 import { openBrowser } from "../web.ts";
-import { loadActiveConfig, loadConfig, loadRevision, saveConfig } from "./config.ts";
+import { loadActiveConfigSync, loadConfig, loadRevision, saveConfig } from "./config.ts";
 import { capturePrompt } from "./host.ts";
-import { createPromptProfileAdapter, disabledToolsOf } from "./profile.ts";
-import type { EditorState, PromptConfig } from "./model.ts";
+import { createPromptProfileAdapter } from "./profile.ts";
+import type { EditorState } from "./model.ts";
 import { ErrorReporter } from "../util.ts";
 import { startEditor, type Editor } from "./server.ts";
 
@@ -22,7 +22,10 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
     applied: EditorState["applied"];
     editor?: Promise<Editor>;
     promptContext?: ExtensionContext;
-  } = { applied: null };
+    running: boolean;
+    resetOnIdle: boolean;
+    runRevision?: string;
+  } = { applied: null, running: false, resetOnIdle: false };
   const errors = new ErrorReporter((message) => (state.promptContext?.ui ?? state.context?.ui)?.notify(`system prompt: ${message}`, "warning"));
   const local = session ? undefined : { active: true, generation: 0 };
   const guard: SessionGuard = session ?? {
@@ -35,13 +38,49 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
   const liveContext = (token: SessionIdentity): ExtensionCommandContext | undefined =>
     guard.isCurrent(token) && state.contextToken !== undefined && guard.isCurrent(state.contextToken) ? state.context : undefined;
 
-  async function liveSnapshot(config?: PromptConfig, token: SessionIdentity = guard.identity()) {
+  async function liveSnapshot(token: SessionIdentity = guard.identity()) {
     const live = liveContext(token);
     if (!live) throw new Error("system prompt session is closed");
     const hostBase = structuredClone(live.getSystemPromptOptions());
-    const disabled = disabledToolsOf(config ?? (await loadActiveConfig()).config);
+    const inputs = pipeline.preview(hostBase);
+    if (inputs.forceSystemPrompt !== undefined && state.runRevision !== undefined) {
+      let currentRevision: string | undefined;
+      try { currentRevision = loadActiveConfigSync().revision; } catch { /* invalid config is reported by the adapter */ }
+      if (currentRevision !== undefined && currentRevision !== state.runRevision) delete inputs.forceSystemPrompt;
+    }
     if (!guard.isCurrent(token)) throw new Error("system prompt session is closed");
-    return capturePrompt(pipeline.preview(hostBase, { profile: { disabledTools: disabled } }), { model: live.model });
+    const snapshot = await capturePrompt(inputs, { model: live.model });
+    return {
+      ...snapshot,
+      toolSnippets: { ...(inputs.toolSnippets ?? {}) },
+      toolGuidelines: Object.fromEntries(Object.entries(inputs.toolGuidelines ?? {}).map(([name, guidelines]) => [name, [...guidelines]])),
+      promptGuidelines: [...(inputs.promptGuidelines ?? [])],
+    };
+  }
+
+  function startEditorOnce(): Promise<Editor> {
+    const pending = startEditor({
+      state: async () => {
+        const stateToken = guard.identity();
+        const [document, snapshot] = await Promise.all([loadConfig(), liveSnapshot(stateToken)]);
+        return { ...document, snapshot, applied: state.applied };
+      },
+      save: async (value) => {
+        const saved = await saveConfig(value);
+        if (state.running) state.resetOnIdle = true;
+        else pipeline.reset();
+        return saved;
+      },
+      history: loadRevision,
+      onClose: () => {
+        if (state.editor === pending) state.editor = undefined;
+      },
+    }).catch((error) => {
+      if (state.editor === pending) state.editor = undefined;
+      throw error;
+    });
+    state.editor = pending;
+    return pending;
   }
 
   async function open(ctx: ExtensionCommandContext): Promise<void> {
@@ -49,19 +88,9 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
     if (!guard.isCurrent(token)) return;
     Object.assign(state, { context: ctx, contextToken: token });
     try {
-      await liveSnapshot(undefined, token);
+      await liveSnapshot(token);
       if (!guard.isCurrent(token)) return;
-      const panel = await (state.editor ??= startEditor({
-        state: async () => {
-          const stateToken = guard.identity();
-          const document = await loadConfig();
-          return { ...document, snapshot: await liveSnapshot(document.config, stateToken), applied: state.applied };
-        },
-        save: saveConfig, history: loadRevision,
-      }).catch((error) => {
-        state.editor = undefined;
-        throw error;
-      }));
+      const panel = await (state.editor ?? startEditorOnce());
       if (!guard.isCurrent(token)) return;
       const opened = ctx.mode === "tui" && openBrowser(panel.url);
       if (ctx.hasUI) ctx.ui.notify(`${opened ? "system prompt opened" : "open"} · ${panel.url}`, "info");
@@ -87,15 +116,29 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
   pi.registerCommand("system-prompt", { description: "open the system prompt workbench", handler: (_args, ctx) => open(ctx) });
   contributeSettings(pi, [{ id: "system-prompt", label: "system prompt", open, run: (_args, ctx) => open(ctx) }]);
 
+  pi.on("before_agent_start", () => {
+    state.running = true;
+    try { state.runRevision = loadActiveConfigSync().revision; } catch { state.runRevision = undefined; }
+  });
+
   pi.on("agent_start", (_event, ctx) => {
+    state.running = true;
     if (state.applied && state.contextToken && guard.isCurrent(state.contextToken)) {
       state.applied = { ...state.applied, prompt: ctx.getSystemPrompt() };
     }
   });
 
+  pi.on("agent_end", () => {
+    state.running = false;
+    if (state.resetOnIdle) {
+      state.resetOnIdle = false;
+      pipeline.reset();
+    }
+  });
+
   pi.on("session_shutdown", async () => {
     if (local) Object.assign(local, { active: false, generation: local.generation + 1 });
-    Object.assign(state, { context: undefined, contextToken: undefined, promptContext: undefined, applied: null });
+    Object.assign(state, { context: undefined, contextToken: undefined, promptContext: undefined, applied: null, running: false, resetOnIdle: false, runRevision: undefined });
     errors.reset();
     pipeline.reset();
     const pending = state.editor;

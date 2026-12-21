@@ -257,7 +257,7 @@
 								<div class="content">
 									<fieldset class="group">
 										<legend class="group-label">connection</legend>
-										<label class="check"><input type="checkbox" data-key="enabled"> show while pi runs</label>
+										<label class="check"><input type="checkbox" id="enabled" data-key="enabled"> show while pi runs</label>
 										<div id="client-callout"></div>
 										<div class="field-row">
 											<label for="clientId">app id</label>
@@ -292,8 +292,8 @@
 											<label><input type="radio" name="activityType" value="5"><span>competing</span></label>
 										</div>
 										<div class="inline-row">
-											<label class="check"><input type="checkbox" data-key="showElapsed"> elapsed timer</label>
-											<label class="num">refresh <input type="number" data-key="updateIntervalSec" min="15" max="3600" step="5"> s</label>
+											<label class="check"><input type="checkbox" id="showElapsed" data-key="showElapsed"> elapsed timer</label>
+											<label class="num">refresh <input type="number" id="updateIntervalSec" data-key="updateIntervalSec" min="15" max="3600" step="5"> s</label>
 										</div>
 									</fieldset>
 								</div>
@@ -322,13 +322,13 @@
 										<legend class="group-label">links</legend>
 										<div class="pair-fields">
 											<span>1</span>
-											<input type="text" id="btn1Label" maxlength="32" placeholder="label" aria-label="button 1 label">
-											<input type="text" id="btn1Url" placeholder="https://" spellcheck="false" aria-label="button 1 url">
+											<input type="text" id="btn1Label" data-key="btn1Label" maxlength="32" placeholder="label" aria-label="button 1 label">
+											<input type="text" id="btn1Url" data-key="btn1Url" placeholder="https://" spellcheck="false" aria-label="button 1 url">
 										</div>
 										<div class="pair-fields">
 											<span>2</span>
-											<input type="text" id="btn2Label" maxlength="32" placeholder="label" aria-label="button 2 label">
-											<input type="text" id="btn2Url" placeholder="https://" spellcheck="false" aria-label="button 2 url">
+											<input type="text" id="btn2Label" data-key="btn2Label" maxlength="32" placeholder="label" aria-label="button 2 label">
+											<input type="text" id="btn2Url" data-key="btn2Url" placeholder="https://" spellcheck="false" aria-label="button 2 url">
 										</div>
 										<p class="hint">https only. Discord shows buttons to other people, not to you.</p>
 									</fieldset>

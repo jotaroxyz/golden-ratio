@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { isolateAgentDir } from "./isolate.ts";
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
+  createAgentSession,
+  DefaultResourceLoader,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -15,7 +18,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { parsePersona } from "../agents/personas.ts";
 import { updateSection } from "../config.ts";
-import { blockedToolReason, personaPromptSection, personaToolSelection, PERSONA_SECTION, SUBAGENT_NOTE, SUBAGENTS_SECTION } from "../agents/policy.ts";
+import { blockedToolReason, isOwnExtension, personaPromptSection, personaToolSelection, PERSONA_SECTION, SUBAGENT_NOTE, SUBAGENTS_SECTION } from "../agents/policy.ts";
 import { Subagents } from "../agents/subagents.ts";
 import { assemblePromptInputs, usePromptPipeline, type PromptInputs } from "../prompt.ts";
 import { WAKE } from "../session.ts";
@@ -281,6 +284,101 @@ test("real child sessions apply the active system-prompt profile and its disable
     assert.deepEqual(requests[0]!.tools, ["bash"]);
   } finally {
     await agents?.close();
+    await restore();
+  }
+});
+
+test("child sessions inherit parent resolved resources, extensions, skills, and tool restrictions", { timeout: 30000 }, async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-child-inherit-");
+  let agents: Subagents | undefined;
+  let parent: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  try {
+    let prompt = "";
+    let tools: string[] = [];
+    const provider: ProviderConfig = {
+      api: "openai-completions", apiKey: "fixture", baseUrl: "http://unused.invalid",
+      models: [{
+        id: "mock", name: "mock", reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 2048,
+      }],
+      streamSimple(model, context) {
+        prompt = getCurrentSystemPrompt(context.messages);
+        tools = getCurrentTools(context.messages).map((tool) => tool.name);
+        const stream = createAssistantMessageEventStream();
+        const message: AssistantMessage = {
+          role: "assistant", content: [{ type: "text", text: "ok" }],
+          api: model.api, provider: model.provider, model: model.id,
+          stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: Date.now(),
+        };
+        queueMicrotask(() => { stream.push({ type: "done", reason: "stop", message }); stream.end(message); });
+        return stream;
+      },
+    };
+    const runtime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, refreshOnCreate: false });
+    runtime.registerProvider("fixture", provider);
+    const model = runtime.getModel("fixture", "mock");
+    assert.ok(model);
+    const settingsManager = SettingsManager.inMemory({
+      packages: [], cacheWarming: "off", retry: { enabled: false }, compaction: { enabled: false },
+    });
+    await writeFile(join(root, "AGENTS.md"), "SECRET_PARENT_CONTEXT");
+    const skillDir = join(root, "skills", "parent-skill");
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(join(skillDir, "SKILL.md"), "---\nname: parent-skill\ndescription: PARENT_SKILL_DESCRIPTION\n---\nSKILL_BODY");
+    const hostExtension = join(root, "host-extension.ts");
+    await writeFile(hostExtension, [
+      'import { Type } from "typebox";',
+      "export default function host(pi: any) {",
+      '  pi.registerTool({ name: "host_tool", label: "Host", description: "host tool", parameters: Type.Object({}), async execute() { return { content: [{ type: "text", text: "host" }], details: {} }; } });',
+      "}",
+    ].join("\n"));
+    const parentResources = new DefaultResourceLoader({
+      cwd: root, agentDir: root, settingsManager, noContextFiles: true,
+      additionalExtensionPaths: [hostExtension], additionalSkillPaths: [join(root, "skills")],
+    });
+    await parentResources.reload();
+    assert.deepEqual(parentResources.getExtensions().errors, []);
+    assert.ok(parentResources.getSkills().skills.some((skill) => skill.name === "parent-skill"));
+    const parentManager = SessionManager.create(root, root);
+    const { session: parentSession } = await createAgentSession({
+      cwd: root, agentDir: root, modelRuntime: runtime, model, thinkingLevel: "off", settingsManager,
+      resourceLoader: parentResources, sessionManager: parentManager, tools: ["read", "bash", "host_tool"], excludeTools: ["bash"],
+    });
+    parent = parentSession;
+    const errors: string[] = [];
+    await parent.bindExtensions({ mode: "json", onError: (error) => errors.push(error.error) });
+    const context = {
+      cwd: root, sessionManager: parentManager, model, thinkingLevel: "off",
+      modelRegistry: {
+        getRegisteredProviderIds: () => ["fixture"],
+        getRegisteredNativeProvider: () => undefined,
+        getRegisteredProviderConfig: () => provider,
+      },
+      isProjectTrusted: () => false,
+      abort: () => {},
+      resourceLoader: parent.resourceLoader,
+    } as unknown as ExtensionContext;
+    const pi = {
+      getSettings: () => settingsManager.getSettings(),
+      appendEntry: (customType: string, data: unknown) => { parentManager.appendCustomEntry(customType, data); },
+      getAllTools: () => parentSession.getAllTools(),
+      getActiveTools: () => parentSession.getActiveToolNames(),
+    } as unknown as ExtensionAPI;
+    agents = new Subagents(pi, () => context);
+    const persona = parsePersona("worker", "---\nmode: all\ntools: read bash host_tool\n---\nCHILD");
+    const result = await agents.delegate({ id: "a", persona: "worker", task: "ping" }, [persona]);
+    assert.equal(result.status, "done");
+    assert.ok(prompt.includes("PARENT_SKILL_DESCRIPTION"), "child should inherit the parent skill set");
+    assert.ok(!prompt.includes("SECRET_PARENT_CONTEXT"), "child must keep the parent noContextFiles restriction");
+    assert.deepEqual(new Set(tools), new Set(["read", "host_tool"]));
+    const child = agents.list()[0]!;
+    const extensionPaths = child.session!.resourceLoader.getExtensions().extensions.map((extension) => extension.resolvedPath);
+    assert.ok(extensionPaths.includes(hostExtension), "child should load the parent host extension");
+    assert.ok(extensionPaths.every((path) => !isOwnExtension(path)));
+    assert.deepEqual(errors, []);
+  } finally {
+    await agents?.close();
+    parent?.dispose();
     await restore();
   }
 });

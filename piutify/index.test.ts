@@ -1,8 +1,8 @@
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { isolateAgentDir } from "../tests/isolate.ts";
 import { AssistantMessageComponent, UserMessageComponent, SessionManager, initTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, CURSOR_MARKER, stripTerminalSequences, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
@@ -15,7 +15,9 @@ import { InteractiveThemeController } from "../node_modules/@earendil-works/pi-c
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
 import piutify, { footerLine, footerShimmer } from "./index.ts";
-import { TerminalCanvas } from "./session-service.ts";
+import { SessionService, TerminalCanvas } from "./session-service.ts";
+import type { SidebarProject } from "./projects.ts";
+import type { SessionFacts } from "../session-facts.ts";
 import { installThinCursor, PiutifyEditor } from "./editor.ts";
 
 initTheme("dark");
@@ -520,8 +522,8 @@ test("real theme controller: native theme selection, reload, footer caching and 
     assert.equal(updatedItems.find((item) => item.id === "piutify.center")!.label, "center conversation on");
     assert.equal(updatedItems.find((item) => item.id === "piutify.width")!.label, "conversation width 72");
     assert.deepEqual(JSON.parse(await readFile(join(root, "golden-ratio", "config.json"), "utf8")), {
-      piutify: { ...legacyConfig.piutify, centerConversation: true, conversationWidth: 72 },
-    }, "conversation settings preserve other piutify options");
+      piutify: { sidebar: false, centerConversation: true, conversationWidth: 72, minimalPrompt: true, toolPreviews: true },
+    }, "conversation settings canonicalize piutify options");
     slots[1].clear();
     const sidebarSetting = items.find((item) => item.id === "piutify.sidebar")!;
     await sidebarSetting.open(ctx as ExtensionCommandContext);
@@ -675,4 +677,150 @@ test("real theme controller: native theme selection, reload, footer caching and 
     initTheme("dark");
     await restore();
   }
+});
+
+
+type FactListener = (event: unknown, ctx?: unknown) => unknown;
+type ServiceInternals = {
+  projects: {
+    read(): Promise<SidebarProject[]>;
+    viewed(session: { id: string; completion: string; state: "done" }): Promise<void>;
+    update(state: string | undefined, ctx: ExtensionContext): Promise<void>;
+    close(): Promise<void>;
+  };
+  project: { rows: SidebarProject[]; signature: string; polling: boolean };
+  activeTui?: { terminal: { columns: number }; requestRender(): void };
+  config: { cached(): { sidebar: boolean } };
+  actionOptions: { onViewed?: (session: { id: string; completion: string; state: "done" }) => void };
+  pollProjects(): Promise<void>;
+};
+
+function nonTuiContext(root: string, id: string): ExtensionContext {
+  return {
+    mode: "non-tui",
+    cwd: root,
+    sessionManager: {
+      getSessionId: () => id,
+      getSessionName: () => id,
+      getSessionFile: () => join(root, `${id}.jsonl`),
+      getSessionDir: () => "",
+      getLeafId: () => null,
+      getEntries: () => [],
+      getBranch: () => [],
+    },
+    ui: { theme: undefined, notify() {} },
+  } as unknown as ExtensionContext;
+}
+
+async function serviceFixture(t: TestContext) {
+  const { root, restore } = await isolateAgentDir("piutify-service-");
+  await mkdir(join(root, "golden-ratio"), { recursive: true });
+  await writeFile(join(root, "golden-ratio", "config.json"), JSON.stringify({ piutify: { sidebar: true } }));
+  const listeners = new Map<string, FactListener[]>();
+  const identity = { key: `id:fixture`, generation: 1 };
+  const facts = {
+    on(type: string, listener: FactListener) {
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
+      return () => { const index = list.indexOf(listener); if (index >= 0) list.splice(index, 1); };
+    },
+    identity: () => identity,
+    isCurrent: (value: unknown) => value === identity,
+    snapshot: () => ({ tracking: true, working: false, elapsedMs: 0, turns: 0, model: undefined, thinking: "" }),
+  } as unknown as SessionFacts;
+  const pi = {
+    events: { on() {}, emit() {} },
+    on: () => () => {},
+    registerToolRenderer() {},
+    registerShortcut() {},
+    getThinkingLevel: () => "off",
+    appendEntry() {},
+  } as unknown as ExtensionAPI;
+  const service = new SessionService(pi, facts);
+  t.after(async () => { await service.dispose(); await restore(); });
+  const emit = async (type: string, event: unknown): Promise<void> => {
+    for (const listener of [...(listeners.get(type) ?? [])]) await listener(event);
+  };
+  return { root, service, emit };
+}
+
+test("non-TUI startup loads config and cleans the previous session before entering", async (t) => {
+  const { root, service } = await serviceFixture(t);
+  const internals = service as unknown as ServiceInternals;
+  const originalClose = internals.projects.close.bind(internals.projects);
+  let closes = 0;
+  internals.projects.close = () => { closes++; return originalClose(); };
+  const first = nonTuiContext(root, "first");
+  await service.start(first);
+  assert.equal(internals.config.cached().sidebar, true);
+  await internals.projects.update("running", first);
+  const sessions = join(root, "golden-ratio", "piutify", "sessions");
+  const records = async () => Promise.all((await readdir(sessions)).filter((name) => name.endsWith(".json"))
+    .map(async (name) => JSON.parse(await readFile(join(sessions, name), "utf8")) as { id: string; running?: string }));
+  assert.ok((await records()).some((record) => record.id === `${process.pid}:first` && record.running));
+  await service.start(nonTuiContext(root, "second"));
+  assert.equal(closes, 1);
+  const firstRecord = (await records()).find((record) => record.id === `${process.pid}:first`);
+  assert.equal(firstRecord?.running, undefined);
+});
+
+test("stale project polls and viewed completions do not publish after a session switch", async (t) => {
+  const { root, service } = await serviceFixture(t);
+  const internals = service as unknown as ServiceInternals;
+  await service.start(nonTuiContext(root, "first"));
+  internals.activeTui = { terminal: { columns: 160 }, requestRender() {} };
+  let readCalls = 0;
+  let readStarted!: () => void;
+  const started = new Promise<void>((resolve) => { readStarted = resolve; });
+  let finishRead!: (rows: SidebarProject[]) => void;
+  internals.projects.read = () => {
+    readCalls++;
+    readStarted();
+    return new Promise<SidebarProject[]>((resolve) => { finishRead = resolve; });
+  };
+  const poll = internals.pollProjects();
+  await started;
+  let switched = false;
+  const switching = service.start(nonTuiContext(root, "second")).then(() => { switched = true; });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(switched, false, "session cleanup waits for the pending poll");
+  finishRead([{ cwd: root, updatedAt: 1, sessions: [{ id: `${process.pid}:first`, cwd: root, name: "first", state: "done", updatedAt: 1 }] }]);
+  await poll;
+  await switching;
+  assert.deepEqual(internals.project.rows, [], "the old session poll result is ignored");
+  assert.equal(internals.project.polling, false);
+  internals.activeTui = { terminal: { columns: 160 }, requestRender() {} };
+  let finishViewed!: () => void;
+  internals.projects.viewed = () => new Promise<void>((resolve) => { finishViewed = resolve; });
+  internals.projects.read = () => { readCalls++; return Promise.resolve([]); };
+  const beforeViewed = readCalls;
+  internals.actionOptions.onViewed?.({ id: `${process.pid}:second`, completion: "done-1", state: "done" });
+  await service.start(nonTuiContext(root, "third"));
+  internals.activeTui = { terminal: { columns: 160 }, requestRender() {} };
+  finishViewed();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(readCalls, beforeViewed, "a stale viewed completion does not poll the next session");
+});
+
+test("stale settled agent completions do not refresh or poll the next session", async (t) => {
+  const { root, service, emit } = await serviceFixture(t);
+  const internals = service as unknown as ServiceInternals;
+  const first = nonTuiContext(root, "first");
+  await service.start(first);
+  let finishUpdate!: () => void;
+  internals.projects.update = () => new Promise<void>((resolve) => { finishUpdate = resolve; });
+  let readCalls = 0;
+  let renders = 0;
+  internals.activeTui = { terminal: { columns: 160 }, requestRender() { renders++; } };
+  internals.projects.read = () => { readCalls++; return Promise.resolve([]); };
+  const settled = emit("agent_settled", { outcome: "done", aborted: false, checkpoint: false, ctx: first });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await service.start(nonTuiContext(root, "second"));
+  internals.activeTui = { terminal: { columns: 160 }, requestRender() { renders++; } };
+  finishUpdate();
+  await settled;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(readCalls, 0);
+  assert.equal(renders, 0);
 });

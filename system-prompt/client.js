@@ -200,8 +200,9 @@ const changeConfig = (/** @type {(config: PromptConfig) => void} */ update, /** 
 const undoModel = (/** @type {boolean} */ redo = false) => model.undo(redo) && redraw();
 const refreshState = async () => model.loaded && win.document.visibilityState === "visible" && (await ops.refresh());
 
-const materialize = (/** @type {PromptProfile} */ profile) =>
-	(profile.blocks = resolveBlocks(profile, model.snapshot).map(({ id, name, source, enabled, text }) => ({ id, name, source, enabled, text })));
+const materializedBlocks = (/** @type {PromptProfile} */ profile) =>
+	resolveBlocks(profile, model.snapshot).map(({ id, name, source, enabled, text }) => ({ id, name, source, enabled, text }));
+const materialize = (/** @type {PromptProfile} */ profile) => (profile.blocks = materializedBlocks(profile));
 const blockFor = (/** @type {string} */ id) => /** @type {PromptBlock} */ (materialize(activeProfile()).find((block) => block.id === id));
 
 const changeBlock = (/** @type {(block: PromptBlock) => void} */ update, /** @type {string} */ group = "") =>
@@ -225,12 +226,21 @@ function addVariable() {
 		byId("variable-name").focus();
 		return false;
 	}
+	const clearFailure = ops.failure?.task === "Variable";
+	if (clearFailure) ops.failure = null;
 	model.clearPendingVariable() && syncPendingInputs();
 	changeConfig(() => Object.assign(activeProfile(), { variables: { ...activeProfile().variables, [name]: value } }));
+	clearFailure && renderChrome();
 	return true;
 }
 
+const blockAction = (/** @type {string} */ action) => {
+	ops.notice = `${action} blocked · close the open dialog first`;
+	renderChrome();
+};
+
 async function applyDraft() {
+	if (byId("action-dialog").open) return blockAction("Apply");
 	if (!model.loaded || ops.operationIs("Save") || model.conflict || !addVariable()) return;
 	changeConfig(() => Object.assign(model.draft, { enabled: true }));
 	byId("editor-options").open && closeOptions();
@@ -259,19 +269,34 @@ function selectBlock(/** @type {string} */ id) {
 	render();
 }
 
-const reorder = (/** @type {string} */ id, /** @type {string} */ target, /** @type {boolean} */ after) => changeConfig(() => {
+const reorderPlan = (/** @type {PromptProfile} */ profile, /** @type {string} */ id, /** @type {string} */ target, /** @type {boolean} */ after) => {
+	const blocks = resolveBlocks(profile, model.snapshot);
+	const original = blocks.map((block) => block.id);
+	const from = original.indexOf(id);
+	if (from < 0 || id === target) return null;
+	const next = [...original];
+	const [moved] = next.splice(from, 1);
+	const to = next.indexOf(target);
+	moved !== undefined && next.splice(to < 0 ? next.length : to + Number(after), 0, moved);
+	return next.every((blockId, index) => blockId === original[index]) ? null : next;
+};
+const reorder = (/** @type {string} */ id, /** @type {string} */ target, /** @type {boolean} */ after) => {
+	if (!model.loaded) return false;
+	const order = reorderPlan(activeProfile(), id, target, after);
+	if (!order) return false;
+	return changeConfig(() => {
 		const blocks = materialize(activeProfile());
-		const from = blocks.findIndex((block) => block.id === id);
-		if (from < 0 || id === target) return;
-		const [moved] = blocks.splice(from, 1);
-		const to = blocks.findIndex((block) => block.id === target);
-		moved && blocks.splice(to < 0 ? blocks.length : to + Number(after), 0, moved);
-});
+		activeProfile().blocks = order.map((blockId) => /** @type {PromptBlock} */ (blocks.find((block) => block.id === blockId)));
+	});
+};
 
 function moveBlock(/** @type {string} */ id, /** @type {number} */ delta) {
-	const blocks = materialize(activeProfile());
+	if (!model.loaded) return false;
+	const blocks = resolveBlocks(activeProfile(), model.snapshot);
 	const index = blocks.findIndex((block) => block.id === id);
-	blocks[index + delta] && reorder(id, /** @type {PromptBlock} */ (blocks[index + delta]).id, delta > 0);
+	if (index < 0) return false;
+	const target = blocks[index + delta];
+	return Boolean(target && reorder(id, target.id, delta > 0));
 }
 
 const switchMode = (/** @type {PromptProfile["mode"]} */ mode) => (!model.loaded || activeProfile().mode === mode) || changeConfig(() => Object.assign(activeProfile(), {
@@ -378,12 +403,13 @@ function renderChrome() {
 	const loading = ops.operationIs("Load");
 	const saving = ops.operationIs("Save");
 	const errorText = ops.failure?.message ?? "";
+	const optionsError = ops.failure?.task === "Variable" ? errorText : "";
 	const locked = !model.loaded || saving || model.conflict;
 	const dirty = isDirty();
-	const statusText = errorText || ([ [loading, "Loading…"], [saving, "Saving…"], [model.conflict, "Revision conflict"], [dirty, "Unsaved"] ].find(([active]) => active)?.[1] ?? ops.notice);
+	const statusText = errorText || ([ [loading, "Loading…"], [saving, "Saving…"], [model.conflict, "Revision conflict"], [dirty, ops.notice ? `${ops.notice} · Unsaved` : "Unsaved"] ].find(([active]) => active)?.[1] ?? ops.notice);
 	set("controls", "disabled", !model.loaded, "load-gate", "hidden", model.loaded, "load-status", "textContent", errorText || "Loading workspace…",
 		"load-retry", "hidden", !errorText, "load-retry", "disabled", loading, "save", "disabled", locked, "save", "textContent", saving ? "Saving…" : "Apply");
-	set("pi-default", "disabled", locked, "conflict", "hidden", !model.conflict, "options-error", "textContent", ops.failure?.task === "Variable" ? errorText : "",
+	set("pi-default", "disabled", locked, "conflict", "hidden", !model.conflict, "options-error", "textContent", optionsError, "options-error", "hidden", !optionsError,
 		"retry", "hidden", !model.loaded || !ops.failure?.retry || model.conflict, "retry", "disabled", ops.operation !== null, "feedback-bar", "hidden", !model.loaded || !statusText);
 	set("status", "textContent", statusText, "undo", "disabled", !model.loaded || !model.undoStack.length, "redo", "disabled", !model.loaded || !model.redoStack.length,
 		"profile-delete", "disabled", !model.loaded || model.draft.profiles.length <= 1, "keep-draft", "disabled", !model.remote || saving, "reload-remote", "disabled", saving);
@@ -712,7 +738,10 @@ function editorKeydown(/** @type {KeyboardEvent} */ event) {
 	replaceRange(edit.start, edit.end, edit.text, edit);
 }
 const findKeydown = (/** @type {KeyboardEvent} */ event) => event.key === "Enter" ? intercept(event, () => findNext(event.shiftKey ? -1 : 1)) : event.key === "Escape" && openFind(false);
-const profileChange = () => addVariable() ? changeConfig(() => (model.draft.active = byId("profile").value)) : renderProfiles();
+const profileChange = () => {
+	const next = byId("profile").value;
+	return addVariable() ? changeConfig(() => (model.draft.active = next)) : renderProfiles();
+};
 
 function pendingInput() {
 	model.setPendingVariable(byId("variable-name").value, byId("variable-value").value);
@@ -767,12 +796,24 @@ const intercept = (/** @type {KeyboardEvent} */ event, /** @type {() => unknown}
 
 function documentKeydown(/** @type {KeyboardEvent} */ event) {
 	const modifier = event.ctrlKey || event.metaKey;
-	if (modifier && event.key.toLowerCase() === "s") return intercept(event, () => void applyDraft());
-	if (!model.loaded || byId("action-dialog").open || byId("editor-options").open) return;
-	if (modifier && event.key.toLowerCase() === "f" && byId("composer").contains(win.document.activeElement)) return intercept(event, openFind);
+	const key = event.key.toLowerCase();
 	const target = /** @type {HTMLElement | null} */ (event.target ?? win.document.activeElement);
-	if (modifier && !["TEXTAREA", "INPUT"].includes(target?.tagName ?? "") && !target?.isContentEditable
-		&& (event.key.toLowerCase() === "z" || event.key.toLowerCase() === "y")) return intercept(event, () => undoModel(event.shiftKey || event.key.toLowerCase() === "y"));
+	const typing = ["TEXTAREA", "INPUT"].includes(target?.tagName ?? "") || Boolean(target?.isContentEditable);
+	const undoAction = event.shiftKey || key === "y" ? "Redo" : "Undo";
+	if (modifier && key === "s") return intercept(event, () => void applyDraft());
+	if (!model.loaded) return;
+	if (byId("action-dialog").open || byId("editor-options").open) {
+		if (modifier && key === "f" && byId("composer").contains(win.document.activeElement)) {
+			event.preventDefault();
+			blockAction("Find");
+		} else if (modifier && !typing && (key === "z" || key === "y")) {
+			event.preventDefault();
+			blockAction(undoAction);
+		}
+		return;
+	}
+	if (modifier && key === "f" && byId("composer").contains(win.document.activeElement)) return intercept(event, openFind);
+	if (modifier && !typing && (key === "z" || key === "y")) return intercept(event, () => undoModel(event.shiftKey || key === "y"));
 	if (event.key === "Escape") {
 		!byId("find-bar").hidden && byId("composer").contains(win.document.activeElement) && openFind(false);
 		byId("app").classList.remove("nav-open");

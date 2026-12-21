@@ -6,7 +6,7 @@ import {isAlive} from "../fs.ts";
 import {sessionBufferHeader} from "../session.ts";
 import {mapConcurrent as mapLimited} from "../flex/sessions.ts";
 import {dataDir, hostSessionsDir, projectKey, subagentSessionsDir} from "../paths.ts";
-import {JsonDirectory, readCachedJsonFile, readJsonFile, withPathMutationQueue, writeJsonFile} from "../storage.ts";
+import {JsonDirectory, readCachedJsonFile, readJsonFile, withFileLock, withPathMutationQueue, writeJsonFile} from "../storage.ts";
 import {isRecord} from "../util.ts";
 
 export interface SidebarSession {
@@ -54,6 +54,10 @@ const positivePid = (value: unknown): value is number => typeof value === "numbe
 const isProjectMetadata = (value: unknown): value is ProjectMetadata & Record<string, unknown> =>
   isRecord(value) && directoryPath(value.cwd) && timestamp(value.updatedAt) && (value.file === undefined || text(value.file));
 const entries = (path: string) => readdir(path, { withFileTypes: true }).catch(() => []);
+
+function isAcknowledge(value: unknown): value is { id: string; completion: string } & Record<string, unknown> {
+  return isRecord(value) && text(value.id) && text(value.completion);
+}
 
 function isSessionRecord(value: unknown): value is SessionRecord {
   if (!isRecord(value) || !isProjectMetadata(value)) return false;
@@ -145,6 +149,43 @@ export class SidebarProjects {
 
   update = (state: SidebarState | undefined, ctx: ExtensionContext): Promise<void> => this.change(state, ctx, false);
 
+  /** Update only the display name of the owned session record, preserving its lifecycle state. */
+  rename = (ctx: ExtensionContext): Promise<void> => {
+    if (this.closing) return Promise.resolve();
+    const manager = ctx.sessionManager;
+    const sessionId = manager.getSessionId();
+    const directory = manager.getSessionDir();
+    const id = `${process.pid}:${sessionId}`;
+    const name = manager.getSessionName() || sessionId;
+    const now = Date.now();
+    return this.queue(async () => {
+      await this.records.start();
+      if (directory) this.directories.add(directory);
+      const lock = { entered: false };
+      try {
+        await withFileLock(this.lockPath(id), async () => {
+          lock.entered = true;
+          const previous = await ownedRecord(this.path(id), this.owner, this.sessions.get(id));
+          if (!previous || previous.owner !== this.owner) return;
+          if (previous.name === name) {
+            this.sessions.set(id, previous);
+            await this.records.remember(recordName(id), previous);
+            return;
+          }
+          await this.save({ ...previous, name, updatedAt: Math.max(now, previous.updatedAt + 1) });
+        });
+      } catch (error) {
+        if (!lock.entered) {
+          const local = this.sessions.get(id);
+          if (local?.owner === this.owner && local.name !== name) {
+            this.sessions.set(id, { ...local, name, updatedAt: Math.max(now, local.updatedAt + 1) });
+          }
+        }
+        throw error;
+      }
+    });
+  };
+
   private change(state: SidebarState | undefined, ctx: ExtensionContext, entering: boolean): Promise<void> {
     if (this.closing) return Promise.resolve();
     const manager = ctx.sessionManager;
@@ -157,12 +198,7 @@ export class SidebarProjects {
     };
     const id = `${process.pid}:${sessionId}`;
     const name = manager.getSessionName() || sessionId;
-    return this.queue(async () => {
-      await this.records.start();
-      if (directory) this.directories.add(directory);
-      if (this.current && this.current !== id) await this.release(this.current, this.owner, this.sessions, this.records);
-      const previous = await ownedRecord(this.path(id), this.owner, this.sessions.get(id));
-      if (previous && previous.owner !== this.owner && this.sessions.has(id)) return;
+    const build = (previous: SessionRecord | undefined): SessionRecord => {
       const record: SessionRecord = {
         ...metadata,
         id,
@@ -180,8 +216,38 @@ export class SidebarProjects {
           ...(state ? { result: { state, completion: randomUUID(), updatedAt: record.updatedAt } } : {}),
         });
       }
-      this.current = id;
-      await this.save(record);
+      return record;
+    };
+    return this.queue(async () => {
+      await this.records.start();
+      if (directory) this.directories.add(directory);
+      if (this.current && this.current !== id) await this.release(this.current, this.owner, this.sessions, this.records);
+      const lock = { entered: false };
+      try {
+        await withFileLock(this.lockPath(id), async () => {
+          lock.entered = true;
+          const previous = await ownedRecord(this.path(id), this.owner, this.sessions.get(id));
+          if (previous && previous.owner !== this.owner && this.sessions.has(id)) return;
+          if (entering && this.current === id && previous?.owner === this.owner
+            && previous.cwd === metadata.cwd && previous.file === metadata.file && previous.name === name) {
+            this.sessions.set(id, previous);
+            await this.records.remember(recordName(id), previous);
+            return;
+          }
+          const record = build(previous);
+          this.current = id;
+          await this.save(record);
+        });
+      } catch (error) {
+        if (!lock.entered) {
+          const local = this.sessions.get(id);
+          if (!(local && local.owner !== this.owner && this.sessions.has(id))) {
+            this.current = id;
+            this.sessions.set(id, build(local));
+          }
+        }
+        throw error;
+      }
     });
   }
 
@@ -210,8 +276,8 @@ export class SidebarProjects {
       const now = Date.now();
       await this.prune(now);
       for (const record of records.values()) {
-        const current = await this.recover(record);
-        if (await this.expireStale(current, now)) continue;
+        const current = await this.expireStale(await this.recover(record), now);
+        if (!current) continue;
         const target = add({ cwd: current.cwd, file: current.file, updatedAt: current.updatedAt });
         if (current.running) target.sessions.push(sidebarSession(current, "running", current.updatedAt));
         else if (current.result && now - current.result.updatedAt < RESULT_TTL && !await this.isViewed(current.id, current.result.completion))
@@ -228,8 +294,13 @@ export class SidebarProjects {
     if (state === "running" || !completion) return Promise.resolve();
     return this.queue(async () => {
       const marker = ackName(id, completion);
-      await writeJsonFile(join(this.root, "acks", marker), { id, completion });
-      await this.acks.remember(marker, { id, completion });
+      const path = join(this.root, "acks", marker);
+      await withFileLock(`${path}.lock`, async () => {
+        const latest = await readJsonFile(path, isAcknowledge).catch(() => undefined);
+        const ack = { ...latest, id, completion };
+        await writeJsonFile(path, ack);
+        await this.acks.remember(marker, ack);
+      });
     });
   }
 
@@ -243,6 +314,7 @@ export class SidebarProjects {
   }
 
   private readonly path = (id: string): string => join(this.root, "sessions", recordName(id));
+  private readonly lockPath = (id: string): string => `${this.path(id)}.lock`;
 
   private async save(value: SessionRecord, records = this.records, sessions = this.sessions): Promise<void> {
     sessions.set(value.id, value);
@@ -251,8 +323,12 @@ export class SidebarProjects {
   }
 
   private async release(id: string, owner: string, sessions: Map<string, SessionRecord>, records: JsonDirectory): Promise<void> {
-    const record = await ownedRecord(this.path(id), owner, sessions.get(id));
-    if (record?.owner === owner && record.running) await this.save({ ...record, running: undefined }, records, sessions);
+    const local = sessions.get(id);
+    if (local?.owner === owner && !local.running) return;
+    await withFileLock(this.lockPath(id), async () => {
+      const record = await ownedRecord(this.path(id), owner, sessions.get(id));
+      if (record?.owner === owner && record.running) await this.save({ ...record, running: undefined }, records, sessions);
+    });
   }
 
   private async isViewed(id: string, completion: string): Promise<boolean> {
@@ -266,37 +342,59 @@ export class SidebarProjects {
     const directory = join(this.root, "acks");
     for (const entry of (await entries(directory)).filter((entry) => entry.isFile() && entry.name.endsWith(".json"))) {
       const file = join(directory, entry.name);
-      const info = await stat(file).catch(() => undefined);
-      if (info && now - info.mtimeMs > STALE_RECORD_MS) {
-        await rm(file, { force: true }).catch(() => {});
-        this.acks.forget(entry.name);
-      }
+      await withFileLock(`${file}.lock`, async () => {
+        const info = await stat(file).catch(() => undefined);
+        if (info && now - info.mtimeMs > STALE_RECORD_MS) {
+          await rm(file, { force: true }).catch(() => {});
+          this.acks.forget(entry.name);
+        }
+      }).catch(() => {});
     }
   }
 
   private async recover(record: SessionRecord): Promise<SessionRecord> {
     if (!record.running || isAlive(record.pid)) return record;
-    // recheck after the pid has died: it may have persisted a completion before exiting.
-    const latest = await readJsonFile(this.path(record.id), isSessionRecord).catch(() => record) ?? record;
-    if (!latest.running || isAlive(latest.pid)) {
-      await this.records.remember(recordName(latest.id), latest);
-      return latest;
-    }
-    const failed: SessionRecord = {
+    const fail = (latest: SessionRecord, running: string): SessionRecord => ({
       ...latest,
       running: undefined,
-      result: { state: "failed", completion: `failed:${latest.running}`, updatedAt: Date.now() },
-    };
-    await writeJsonFile(this.path(failed.id), failed).catch(() => {});
-    await this.records.remember(recordName(failed.id), failed);
-    return failed;
+      result: { state: "failed", completion: `failed:${running}`, updatedAt: Date.now() },
+    });
+    try {
+      return await withFileLock(this.lockPath(record.id), async () => {
+        // recheck under the shared lock: it may have persisted a completion before exiting.
+        const latest = await readJsonFile(this.path(record.id), isSessionRecord).catch(() => record) ?? record;
+        if (!latest.running || isAlive(latest.pid)) {
+          await this.records.remember(recordName(latest.id), latest);
+          return latest;
+        }
+        const failed = fail(latest, latest.running);
+        await writeJsonFile(this.path(failed.id), failed).catch(() => {});
+        await this.records.remember(recordName(failed.id), failed);
+        return failed;
+      });
+    } catch {
+      const failed = fail(record, record.running);
+      await this.records.remember(recordName(failed.id), failed);
+      return failed;
+    }
   }
 
-  private async expireStale(record: SessionRecord, now: number): Promise<boolean> {
-    if (record.running || now - record.updatedAt <= STALE_RECORD_MS || this.sessions.has(record.id)) return false;
-    await rm(this.path(record.id), { force: true }).catch(() => {});
-    this.records.forget(recordName(record.id));
-    return true;
+  private async expireStale(record: SessionRecord, now: number): Promise<SessionRecord | undefined> {
+    if (record.running || now - record.updatedAt <= STALE_RECORD_MS || this.sessions.has(record.id)) return record;
+    try {
+      return await withFileLock(this.lockPath(record.id), async () => {
+        const latest = await readJsonFile(this.path(record.id), isSessionRecord).catch(() => undefined) ?? record;
+        if (latest.running || now - latest.updatedAt <= STALE_RECORD_MS || this.sessions.has(latest.id)) {
+          if (latest !== record) await this.records.remember(recordName(latest.id), latest);
+          return latest;
+        }
+        await rm(this.path(record.id), { force: true }).catch(() => {});
+        this.records.forget(recordName(record.id));
+        return undefined;
+      });
+    } catch {
+      return record;
+    }
   }
 
   private async bootstrapHistory(): Promise<void> {
@@ -308,8 +406,22 @@ export class SidebarProjects {
     for (const directory of this.directories) directories.set(projectKey(directory), directory);
     const discovered = [...directories].filter(([id]) => id !== this.childrenRoot && !id.startsWith(`${this.childrenRoot}/`));
     for (const value of await mapLimited(discovered, 8, async ([, directory]) => historical(directory))) {
-      if (value && this.rememberMetadata(value)) await writeJsonFile(join(this.root, "projects", `${hash(projectKey(value.cwd))}.json`), value).catch(() => {});
+      if (value && this.rememberMetadata(value)) await this.saveMetadata(value).catch(() => {});
     }
+  }
+
+  private async saveMetadata(metadata: ProjectMetadata): Promise<void> {
+    const path = join(this.root, "projects", `${hash(projectKey(metadata.cwd))}.json`);
+    await withFileLock(`${path}.lock`, async () => {
+      const existing = await readJsonFile(path, isProjectMetadata).catch(() => undefined);
+      if (existing && existing.updatedAt >= metadata.updatedAt) {
+        this.rememberMetadata(existing);
+        return;
+      }
+      const merged = { ...metadata, ...(existing?.file && !metadata.file ? { file: existing.file } : {}) };
+      await writeJsonFile(path, merged);
+      this.rememberMetadata(merged);
+    });
   }
 
   private rememberMetadata(metadata: ProjectMetadata): boolean {

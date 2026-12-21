@@ -4,7 +4,6 @@ import { clockTime, compactTokens, formatCost } from "../format.ts";
 import { contributeSettings } from "../settings.ts";
 import type { FlexCoordinator } from "./activity-service.ts";
 import { isValidClientId } from "./config.ts";
-import type { PresenceState } from "./processes.ts";
 import { showUsage } from "./view.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 
@@ -36,8 +35,8 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): v
 	const { coordinator } = deps;
 	const describeStatus = (stats: UsageStats): string => {
 		const config = coordinator.config();
-		const { processes, chosen } = coordinator.selection();
-		const state: PresenceState = chosen?.pid === process.pid ? coordinator.presencePublicState() : chosen?.presence ?? "off";
+		const { processes } = coordinator.selection();
+		const state = coordinator.effectivePresenceState();
 		const client = config.presence.clientId ? `app ${config.presence.clientId}` : "no app id";
 		const windows = `${processes.length} pi ${processes.length === 1 ? "process" : "processes"}`;
 		return [
@@ -59,7 +58,7 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): v
 		const [first, second] = args.trim().split(/\s+/).filter(Boolean);
 		const sub = (first || "open").toLowerCase();
 		const show = async (): Promise<void> => {
-			await showUsage(ctx, await coordinator.usageStats(), coordinator.config(), coordinator.presencePublicState());
+			await showUsage(ctx, await coordinator.usageStats(), coordinator.config(), coordinator.effectivePresenceState());
 		};
 
 		switch (sub) {
@@ -78,11 +77,11 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): v
 					ctx.ui.notify("flex: set a Discord application id first", "warning");
 					return isInteractive(ctx) ? await coordinator.openPanel(ctx) : undefined;
 				}
-				return ctx.ui.notify(`flex: presence ${coordinator.presencePublicState()}`, "info");
+				return ctx.ui.notify(`flex: presence ${coordinator.effectivePresenceState()}`, "info");
 			}
 			case "reconnect":
 				await coordinator.reconnectPresence();
-				return ctx.ui.notify(`flex: presence ${coordinator.presencePublicState()}`, "info");
+				return ctx.ui.notify(`flex: presence ${coordinator.effectivePresenceState()}`, "info");
 			case "refresh":
 				coordinator.invalidateUsage();
 				await coordinator.syncPresence(true);

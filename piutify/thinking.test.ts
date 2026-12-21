@@ -194,6 +194,24 @@ test("collapsed live reasoning shows the newest text and stays collapsed on upda
   } finally { restore(); }
 });
 
+test("collapsed live streaming state survives single-argument updates and invalidation", () => {
+  const restore = installThinkingPanels(() => dark);
+  try {
+    const first = message([{ type: "thinking", thinking: "live reasoning" }]);
+    const long = message([{ type: "thinking", thinking: "start " + "x".repeat(70) + "\nnewest 界🙂e\u0301" }]);
+    const component = new AssistantMessageComponent(first, true);
+    component.updateContent(long, true);
+    component.invalidate();
+    assert.match(summaryText(render(regions(component)[0])[0]), /newest 界🙂e\u0301$/);
+    component.updateContent(long);
+    assert.match(summaryText(render(regions(component)[0])[0]), /newest 界🙂e\u0301$/);
+    component.setHideThinkingBlock(true);
+    assert.match(summaryText(render(regions(component)[0])[0]), /newest 界🙂e\u0301$/);
+    component.updateContent(first, false);
+    assert.equal(summaryText(render(regions(component)[0])[0]), "live reasoning");
+  } finally { restore(); }
+});
+
 test("terminal palettes also leave thinking backgrounds transparent", () => {
   const palette = getThemeByName("dark")!;
   const restore = installThinkingPanels(() => palette);

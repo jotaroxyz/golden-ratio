@@ -3,12 +3,13 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs, { type FSWatcher } from "node:fs";
-import promises, { mkdir, open, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
+import promises, { mkdir, open, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { isolateAgentDir } from "../tests/isolate.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { withFileLock } from "../storage.ts";
 import { SidebarProjects, type SidebarProject, type SidebarSession } from "./projects.ts";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -594,3 +595,151 @@ for (const operation of ["enter", "read"] as const) {
   });
 }
 
+function waitForOutput(child: ReturnType<typeof spawn>, marker: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let text = "";
+    const cleanup = (): void => {
+      child.stdout!.off("data", onData);
+      child.off("exit", onExit);
+    };
+    const onData = (chunk: Buffer): void => {
+      text += chunk.toString();
+      if (!text.includes(marker)) return;
+      cleanup();
+      resolve();
+    };
+    const onExit = (code: number | null): void => {
+      cleanup();
+      reject(new Error(`child exited ${code} before ${JSON.stringify(marker)}: ${text}`));
+    };
+    child.stdout!.on("data", onData);
+    child.on("exit", onExit);
+  });
+}
+
+test("same-session enter is idempotent and rename preserves lifecycle state from the latest record", async (t) => {
+  const f = await fixture(t);
+  const store = f.create();
+  const file = join(f.agent, "saved.jsonl");
+  const cwd = join(f.agent, "work");
+  const ctx = context(cwd, "session", { name: "before", file });
+  await store.enter(ctx);
+  const path = join(f.root, "sessions", `${hash(`${process.pid}:session`)}.json`);
+  const entered = JSON.parse(await readFile(path, "utf8"));
+  t.mock.timers.tick(10);
+  await store.enter(ctx);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), entered, "a repeat enter for the same session does not rewrite the record");
+  await store.update("running", ctx);
+  const running = JSON.parse(await readFile(path, "utf8"));
+  assert.ok(running.running);
+  await replace(path, {
+    ...running,
+    name: "external",
+    updatedAt: running.updatedAt + 50,
+    result: { state: "failed", completion: "external-completion", updatedAt: running.updatedAt + 50 },
+  });
+  await store.rename(context(cwd, "session", { name: "after", file }));
+  const renamed = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(renamed.name, "after");
+  assert.equal(renamed.running, running.running);
+  assert.equal(renamed.result.completion, "external-completion", "rename merges the latest lifecycle fields under the lock");
+  assert.equal(renamed.result.state, "failed");
+  assert.equal(renamed.owner, running.owner);
+  assert.equal(renamed.file, file);
+  assert.equal(renamed.cwd, cwd);
+  assert.ok(renamed.updatedAt > running.updatedAt + 50);
+  const snapshot = await readFile(path, "utf8");
+  t.mock.timers.tick(10);
+  await store.rename(context(cwd, "session", { name: "after", file }));
+  assert.equal(await readFile(path, "utf8"), snapshot, "renaming to the same name is idempotent");
+  await store.close();
+  assert.equal(onlyRow(await store.read()).name, "after");
+});
+
+test("record updates wait for the cross-process lock and merge another writer's latest state", { timeout: 15000 }, async (t) => {
+  const f = await fixture(t);
+  const store = f.create();
+  const cwd = join(f.agent, "work");
+  const file = join(f.agent, "saved.jsonl");
+  const ctx = context(cwd, "shared", { name: "task", file });
+  await store.enter(ctx);
+  const recordPath = join(f.root, "sessions", `${hash(`${process.pid}:shared`)}.json`);
+  const lockPath = `${recordPath}.lock`;
+  const storage = new URL("../storage.ts", import.meta.url).href;
+  const script = `
+    import { readFile, rename, writeFile } from "node:fs/promises";
+    import { withFileLock } from ${JSON.stringify(storage)};
+    process.stdout.write("ready\\n");
+    await withFileLock(process.env.LOCK_PATH, async () => {
+      const path = process.env.RECORD_PATH;
+      const record = JSON.parse(await readFile(path, "utf8"));
+      const updated = {
+        ...record,
+        updatedAt: record.updatedAt + 100,
+        result: { state: "done", completion: "external", updatedAt: record.updatedAt + 100 },
+      };
+      const temporary = path + ".tmp";
+      await writeFile(temporary, JSON.stringify(updated));
+      await rename(temporary, path);
+      process.stdout.write("locked\\n");
+      await new Promise((resolve) => process.stdin.once("data", resolve));
+    });
+    process.exit(0);
+  `;
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+    cwd: process.cwd(), stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, LOCK_PATH: lockPath, RECORD_PATH: recordPath },
+  });
+  const errors: string[] = [];
+  child.stderr.on("data", (chunk: Buffer) => errors.push(chunk.toString()));
+  try {
+    await waitForOutput(child, "ready\n");
+    await waitForOutput(child, "locked\n");
+    let settled = false;
+    const update = store.update("running", ctx).then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(settled, false, "the update waits while another process holds the record lock");
+    assert.equal(JSON.parse(await readFile(recordPath, "utf8")).result.completion, "external");
+    child.stdin.write("go\n");
+    const [code] = await once(child, "exit");
+    assert.equal(code, 0, errors.join(""));
+    await update;
+    const record = JSON.parse(await readFile(recordPath, "utf8"));
+    assert.ok(record.running, "the update publishes its running state after acquiring the lock");
+    assert.equal(record.result.completion, "external", "the update merges the latest record read under the lock");
+    await assert.rejects(stat(lockPath), { code: "ENOENT" });
+  } finally {
+    if (child.exitCode === null) {
+      child.kill();
+      await once(child, "exit").catch(() => {});
+    }
+  }
+});
+
+
+test("viewed waits for the acknowledgement lock and preserves another writer's fields", async (t) => {
+  const f = await fixture(t);
+  const store = f.create();
+  const id = `${process.pid}:viewed`;
+  const completion = "completion-1";
+  const path = join(f.root, "acks", `${hash(`${id}\0${completion}`)}.json`);
+  let release!: () => void;
+  const locked = new Promise<void>((resolve) => {
+    void withFileLock(`${path}.lock`, async () => {
+      await writeFile(path, JSON.stringify({ id, completion, preserved: "external" }));
+      resolve();
+      await new Promise<void>((done) => { release = done; });
+    });
+  });
+  await locked;
+  let settled = false;
+  const viewed = store.viewed({ id, cwd: f.agent, name: "task", state: "done", completion, updatedAt: 1 }).then(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(settled, false, "viewed waits while another writer holds the acknowledgement lock");
+  release();
+  await viewed;
+  const ack = JSON.parse(await readFile(path, "utf8"));
+  assert.deepEqual(ack, { id, completion, preserved: "external" });
+  await assert.rejects(stat(`${path}.lock`), { code: "ENOENT" });
+  await store.close();
+});

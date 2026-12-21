@@ -1,5 +1,27 @@
 import type { Capabilities } from "./personas.ts";
 
+const SHELL_KEYWORDS = new Set([
+  "!", "[[", "]]", "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for", "function",
+  "if", "in", "select", "then", "time", "until", "while", "{", "}",
+]);
+
+// Commands that execute operands or code that is not itself in the allowlist.
+const COMMAND_LAUNCHERS = new Set([
+  ".", "alias", "ash", "awk", "bash", "builtin", "bun", "busybox", "chroot", "command", "csh",
+  "dash", "deno", "doas", "enable", "env", "eval", "exec", "fc", "fish", "gawk", "hash", "ionice",
+  "ksh", "lua", "luajit", "mawk", "mksh", "nawk", "nice", "node", "nodejs", "nohup", "parallel",
+  "perl", "php", "python", "python2", "python3", "ruby", "runuser", "script", "setsid", "sh",
+  "source", "stdbuf", "su", "sudo", "tcsh", "tclsh", "timeout", "trap", "unalias", "watch", "wish",
+  "xargs", "zsh",
+]);
+
+export function reservedBashCommand(name: string): string | undefined {
+  const base = name.slice(name.lastIndexOf("/") + 1);
+  if (SHELL_KEYWORDS.has(base)) return `bash keyword is not allowed: ${name}`;
+  if (COMMAND_LAUNCHERS.has(base)) return `bash command is not allowed because it launches operands: ${name}`;
+  return undefined;
+}
+
 // a deliberately small shell grammar: literal commands, quoted arguments, and lists/pipelines.
 export function checkBash(command: string, allowed: readonly string[]): string | undefined {
   let quote = "";
@@ -8,6 +30,8 @@ export function checkBash(command: string, allowed: readonly string[]): string |
   function finishWord(): void {
     if (word === null) return;
     if (position !== "arguments") {
+      const reserved = reservedBashCommand(word);
+      if (reserved) throw new Error(reserved);
       if (!allowed.includes(word)) throw new Error(`bash command is not allowed: ${word || "(empty)"}`);
       position = "arguments";
     }

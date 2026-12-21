@@ -3,7 +3,7 @@
 /** @import { SessionScopeId } from "../../session-stats.ts" */
 import { num } from "./format.js";
 
-/** @typedef {readonly ["cacheRead" | "input" | "output" | "cacheWrite" | "reasoning", string, string]} MixEntry */
+/** @typedef {readonly ["cacheRead" | "input" | "output" | "cacheWrite", string, string]} MixEntry */
 /** @typedef {{ key: Period; label: string; description: string; range: { left: string; right: string; empty: string; unit: "hour" | "day" } }} PeriodDefinition */
 const ALL_TIME = /** @type {PeriodDefinition} */ ({
 	key: "allTime", label: "all time", description: "all time",
@@ -33,7 +33,6 @@ export const MIX_BUCKETS = [
 	["input", "input", "var(--mix-input)"],
 	["output", "output", "var(--mix-output)"],
 	["cacheWrite", "cache write", "var(--mix-write)"],
-	["reasoning", "reasoning", "var(--mix-reason)"],
 ];
 
 /** @param {object | null | undefined} totals */

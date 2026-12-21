@@ -44,18 +44,21 @@ export function createPromptProfileAdapter(options: PromptProfileAdapterOptions 
       if (!live(token)) return undefined;
       const config = activeConfig(ctx);
       if (!config || !live(token)) return undefined;
+      const disabled = disabledToolsOf(config);
+      const profile = config.profiles.find((candidate) => candidate.id === config.active)!;
+      const hiddenTools = disabled.length ? [...new Set([...(inputs.hiddenTools ?? []), ...disabled])] : inputs.hiddenTools;
+      const masked = hiddenTools === inputs.hiddenTools ? inputs : { ...inputs, hiddenTools };
       // A full prompt returned by another handler is opaque; sections are otherwise rendered from the final options.
-      const snapshot = await capturePrompt(externalForce === undefined ? { ...inputs, forceSystemPrompt: undefined } : inputs, { model: ctx.model },
+      const snapshot = await capturePrompt(externalForce === undefined ? { ...masked, forceSystemPrompt: undefined } : masked, { model: ctx.model },
         externalForce === undefined ? undefined : { upstream: externalForce });
       if (!live(token)) return undefined;
-      const profile = config.profiles.find((candidate) => candidate.id === config.active)!;
       if (config.enabled) {
         const prompt = compose(profile, snapshot).prompt;
         options.onApplied?.({ at: new Date().toISOString(), profile: profile.name, prompt });
-        return { forcePrompt: prompt };
+        return { forcePrompt: prompt, disabledTools: disabled };
       }
       options.onApplied?.({ at: new Date().toISOString(), profile: null, prompt: externalForce ?? getCurrentSystemPrompt(messages) });
-      return {};
+      return { disabledTools: disabled };
     },
   };
 }

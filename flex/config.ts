@@ -105,12 +105,34 @@ export function sanitizeConfig(raw: unknown, defaults: FlexConfig = DEFAULT_CONF
 export const withGeneratedWidgetKey = (config: FlexConfig): FlexConfig =>
 	sanitizeConfig({ ...config, widget: { ...config.widget, key: generateWidgetKey() } }, config);
 
+/** Merge only the config leaves supplied by a panel patch, falling back to the current section for omitted or invalid leaves. */
+export function applyConfigPatch(current: FlexConfig, patch: unknown): FlexConfig {
+	const value = isRecord(patch) ? patch : {};
+	const usage = isRecord(value.usage)
+		? { extraSessionDirs: Array.isArray(value.usage.extraSessionDirs) ? value.usage.extraSessionDirs : current.usage.extraSessionDirs }
+		: current.usage;
+	return sanitizeConfig({
+		source: current.source,
+		presence: sanitizePresence(value.presence, current.presence),
+		widget: sanitizeWidget(value.widget, current.widget),
+		usage,
+	}, current);
+}
+
 defineConfigSection("flex", { parse: sanitizeConfig, serialize: sanitizeConfig });
 
 /** Read the flex section and the stamp of the same document snapshot. */
 export function loadConfigSnapshot(): { config: FlexConfig; stamp: string } {
 	const { value, stamp } = readSectionSnapshotSync("flex");
 	return { config: value, stamp };
+}
+
+/** Transactional flex update: the callback receives the latest locked section and returns its replacement. */
+export function updateFlexConfig(update: (current: FlexConfig) => FlexConfig): Promise<FlexConfig> {
+	return updateSection("flex", (current) => {
+		const next = sanitizeConfig(update(current), current);
+		return next.widget.enabled && !next.widget.key ? withGeneratedWidgetKey(next) : next;
+	});
 }
 
 export async function saveConfig(config: FlexConfig): Promise<void> {

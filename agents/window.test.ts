@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { initTheme, SessionManager, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
+import { initTheme, SessionManager, type ExtensionCommandContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, stripTerminalSequences, TuiAltScreen, type KeyId, type TUI } from "@earendil-works/pi-tui";
 import { MockTerminal } from "../tests/mock-terminal.ts";
 import { SubagentsWindow } from "./window.ts";
+import { pickPersona } from "./picker.ts";
 import type { Child, Subagents } from "./subagents.ts";
+import type { Persona } from "./personas.ts";
 
 initTheme("dark", false);
 const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Theme;
@@ -24,17 +26,30 @@ const copiedTexts = (writes: string[]) => writes.flatMap((write) => {
   return end < 0 ? [] : [Buffer.from(write.slice(begin, end), "base64").toString("utf8")];
 });
 
-function fixture(messages: string[]) {
+function makeChild(id: string, messages: string[]): Child {
   const manager = SessionManager.inMemory("/work");
   for (const text of messages) manager.appendMessage({ role: "user", content: text, timestamp: 1 });
-  const child = {
-    id: "a", persona: { name: "worker" }, status: "done", revision: 1,
+  return {
+    id, persona: { name: "worker" }, status: "done", revision: 1,
     manager, streaming: undefined, error: undefined, run: undefined,
   } as unknown as Child;
+}
+
+function fixture(messages: string[]) {
+  const child = makeChild("a", messages);
+  let children = [child];
+  const resumeCalls: { child: Child; text: string }[] = [];
+  const interruptCalls: Child[] = [];
   const agents = {
-    list: () => [child], subscribe: () => () => {}, resume: async () => ({}), interrupt: async () => {},
+    list: () => children,
+    subscribe: () => () => {},
+    resume: async (target: Child, text: string) => { resumeCalls.push({ child: target, text }); return {}; },
+    interrupt: async (target: Child) => { interruptCalls.push(target); },
   } as unknown as Subagents;
-  return { agents, child };
+  return {
+    agents, child, resumeCalls, interruptCalls,
+    setChildren: (next: Child[]) => { children = next; },
+  };
 }
 
 test("subagent transcript is mouse-copyable and keeps click focus in fullscreen", async (t) => {
@@ -166,5 +181,144 @@ test("page up and page down move through the subagent transcript by half a page"
     assert.equal(Reflect.get(window, "scroll"), 0);
   } finally {
     window.dispose();
+  }
+});
+
+test("subagent window resolves the live replacement for transcript, resume, and interrupt", async () => {
+  const { agents, setChildren, resumeCalls, interruptCalls } = fixture(["stale transcript"]);
+  const tui = { terminal: { rows: 20 }, requestRender() {} } as unknown as TUI;
+  const window = new SubagentsWindow(agents, tui, theme, keysFor({}), () => {}, true);
+  try {
+    assert.match(window.render(100).join("\n"), /stale transcript/);
+    const replacement = makeChild("a", ["fresh transcript"]);
+    setChildren([replacement]);
+    const lines = window.render(100).join("\n");
+    assert.match(lines, /fresh transcript/);
+    assert.doesNotMatch(lines, /stale transcript/);
+
+    window.handleInput("r");
+    for (const char of "continue") window.handleInput(char);
+    window.handleInput("\r");
+    await Promise.resolve();
+    assert.equal(resumeCalls.length, 1);
+    assert.equal(resumeCalls[0]?.child, replacement);
+
+    replacement.run = { result: Promise.resolve(undefined as never), cancel: async () => {} };
+    window.render(100);
+    window.handleInput("i");
+    await Promise.resolve();
+    assert.equal(interruptCalls.at(-1), replacement);
+  } finally {
+    window.dispose();
+  }
+});
+
+test("resume input cancels on selection change instead of resuming the previous child", async () => {
+  const { agents, child, resumeCalls, setChildren } = fixture(["alpha transcript"]);
+  const second = makeChild("b", ["beta transcript"]);
+  setChildren([child, second]);
+  const tui = { terminal: { rows: 20 }, requestRender() {} } as unknown as TUI;
+  const window = new SubagentsWindow(agents, tui, theme, keysFor({}), () => {}, true);
+  try {
+    window.render(100);
+    window.handleInput("r");
+    for (const char of "draft") window.handleInput(char);
+    assert.equal(window.handleMouse({ x: 1, y: 2, type: "click", button: "left" } as never)?.handled, true);
+    assert.equal(Reflect.get(window, "input"), undefined);
+    assert.equal(Reflect.get(window, "selectedId"), "b");
+    window.handleInput("\r");
+    await Promise.resolve();
+    assert.deepEqual(resumeCalls, []);
+  } finally {
+    window.dispose();
+  }
+});
+
+test("resume input cancels on child list changes and empty lists never submit stale targets", async () => {
+  const { agents, child, resumeCalls, setChildren } = fixture(["alpha transcript"]);
+  const tui = { terminal: { rows: 20 }, requestRender() {} } as unknown as TUI;
+  const window = new SubagentsWindow(agents, tui, theme, keysFor({}), () => {}, true);
+  try {
+    window.render(100);
+    window.handleInput("r");
+    for (const char of "draft") window.handleInput(char);
+    setChildren([child, makeChild("b", ["beta transcript"])]);
+    window.render(100);
+    assert.equal(Reflect.get(window, "input"), undefined);
+    window.handleInput("\r");
+    await Promise.resolve();
+    assert.deepEqual(resumeCalls, []);
+
+    window.handleInput("r");
+    window.handleInput("x");
+    setChildren([]);
+    const lines = window.render(100);
+    assert.equal(Reflect.get(window, "input"), undefined);
+    assert.match(lines.at(-1) ?? "", /esc close/);
+    window.handleInput("\r");
+    await Promise.resolve();
+    assert.deepEqual(resumeCalls, []);
+  } finally {
+    window.dispose();
+  }
+});
+
+test("subagent window fits the overlay budget and keeps its footer on short terminals", () => {
+  const { agents, setChildren } = fixture(["alpha", "beta"]);
+  for (const rows of [4, 5, 6, 8, 10]) {
+    const tui = { terminal: { rows }, requestRender() {} } as unknown as TUI;
+    const window = new SubagentsWindow(agents, tui, theme, keysFor({}), () => {}, true);
+    try {
+      const budget = Math.max(1, Math.min(rows, Math.floor((rows * 90) / 100)));
+      const normal = window.render(100);
+      assert.ok(normal.length <= budget, `rows=${rows}: ${normal.length} > ${budget}`);
+      assert.match(normal.at(-1) ?? "", /esc close/);
+      window.handleInput("r");
+      const editing = window.render(100);
+      assert.ok(editing.length <= budget, `input rows=${rows}: ${editing.length} > ${budget}`);
+      assert.match(editing.join("\n"), /resume a/);
+      assert.match(editing.join("\n"), /esc cancel/);
+      setChildren([]);
+      const empty = window.render(100);
+      assert.ok(empty.length <= budget, `empty rows=${rows}: ${empty.length} > ${budget}`);
+      assert.match(empty.at(-1) ?? "", /esc close/);
+    } finally {
+      window.dispose();
+    }
+    setChildren([makeChild("a", ["alpha", "beta"])]);
+  }
+});
+
+test("persona picker fits the overlay budget and keeps its footer on short terminals", () => {
+  const personas: Persona[] = Array.from({ length: 20 }, (_, index) => ({
+    name: `persona-${index}`,
+    description: `description ${index} `.repeat(30).trim(),
+    mode: "subagent",
+    prompt: "",
+    tools: null,
+    bash: null,
+  }));
+  let factory: ((tui: TUI, theme: Theme, keys: KeybindingsManager, done: (value: string | undefined) => void) => { render(width: number): string[] }) | undefined;
+  const ctx = {
+    mode: "tui",
+    ui: {
+      custom: (next: typeof factory) => {
+        factory = next;
+        return new Promise(() => {});
+      },
+    },
+  } as unknown as ExtensionCommandContext;
+  const keys = {
+    getKeys: (action: string) => action === "tui.select.confirm" ? ["enter"] : ["escape"],
+  } as unknown as KeybindingsManager;
+  for (const rows of [1, 2, 3, 4, 6, 8, 10, 20]) {
+    const tui = { terminal: { rows }, requestRender() {} } as unknown as TUI;
+    void pickPersona(ctx, personas, "persona-0");
+    assert.ok(factory);
+    const component = factory(tui, theme, keys, () => {});
+    const budget = Math.max(1, Math.min(rows, Math.floor((rows * 85) / 100)));
+    const lines = component.render(80);
+    assert.ok(lines.length <= budget, `rows=${rows}: ${lines.length} > ${budget}`);
+    assert.match(stripTerminalSequences(lines.at(-1) ?? ""), /cancel/);
   }
 });

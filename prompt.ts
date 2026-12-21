@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import type { BuildSystemPromptOptions, ContextWithSystemEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sameTools, isRecord } from "./util.ts";
 import { PERSONA_SECTION, SUBAGENTS_SECTION, SUBAGENT_NOTE, personaPromptSection, personaToolSelection } from "./agents/policy.ts";
@@ -36,18 +37,23 @@ export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromp
     const agent = active ? personaPromptSection(active, persona.subagent ? SUBAGENT_NOTE : undefined) : undefined;
     if (agent === undefined) delete inputs.sections[PERSONA_SECTION];
     else inputs.sections[PERSONA_SECTION] = agent;
-    const available = !persona.subagent && persona.available?.length && (!active?.tools || active.tools.includes("delegate"))
+  }
+  const desired = personaTools ?? [...(inputs.selectedTools ?? [])];
+  const disabled = new Set(profile?.disabledTools ?? []);
+  const effective = disabled.size ? desired.filter((name) => !disabled.has(name)) : [...desired];
+  inputs.selectedTools = [...desired];
+  if (persona) {
+    const delegate = effective.includes("delegate") && !inputs.hiddenTools?.includes("delegate");
+    const available = !persona.subagent && persona.available?.length && delegate
       ? persona.available.map((c) => `${c.name}${c.description ? `: ${c.description}` : ""}`).join("\n")
       : undefined;
     if (available === undefined) delete inputs.sections[SUBAGENTS_SECTION];
     else inputs.sections[SUBAGENTS_SECTION] = available;
   }
-  const desired = personaTools ?? [...(inputs.selectedTools ?? [])];
-  const effective = desired.filter((name) => !profile?.disabledTools?.includes(name));
-  inputs.selectedTools = effective;
+  const activeTools = !sameTools(desired, pi.getActiveTools()) ? [...desired] : undefined;
   return {
     options: inputs as PromptInputs,
-    activeTools: sameTools(effective, desired) && !sameTools(effective, pi.getActiveTools()) ? [...effective] : undefined,
+    activeTools,
     selectedTools: effective,
   };
 }
@@ -56,7 +62,7 @@ export type AssemblyResult = ReturnType<typeof assemblePromptInputs>;
 
 /** The only place active tools are pushed to the host. */
 function applyActiveTools(pi: ExtensionAPI, tools: readonly string[] | undefined): void {
-  if (tools && !sameTools(pi.getActiveTools(), tools)) pi.setActiveTools([...tools]);
+  if (tools !== undefined && !sameTools(pi.getActiveTools(), tools)) pi.setActiveTools([...tools]);
 }
 
 function retainUpstream(current: unknown, base: unknown, incoming: unknown): unknown {
@@ -79,7 +85,7 @@ export interface ProfileFinalizeRequest {
   messages: ContextWithSystemEvent["messages"];
 }
 
-export type ProfileFinalizeResult = { forcePrompt?: string };
+export type ProfileFinalizeResult = { forcePrompt?: string; disabledTools?: readonly string[] };
 
 export interface ProfileAdapter {
   load(ctx?: ExtensionContext): ProfilePromptInput | undefined | Promise<ProfilePromptInput | undefined>; // load profile inputs for assembly
@@ -98,17 +104,22 @@ export interface PromptPipeline {
   dispose(): void; // release request hooks owned by this pipeline
 }
 
+interface RunState {
+  options: PromptInputs;
+  base: PromptInputs;
+  inputs: PromptInputs;
+  upstreamForce?: string;
+  ownPrompt?: string;
+  disabledTools: readonly string[];
+}
+
 interface PipelineState {
   beforeInstalled: boolean;
   contextInstalled: boolean;
+  toolInstalled: boolean;
   personaProvider?: () => PersonaPromptInput | undefined;
   profileAdapter?: ProfileAdapter;
-  run?: {
-    options: PromptInputs;
-    ownPrompt?: string;
-    base?: BuildSystemPromptOptions;
-    inputs: BuildSystemPromptOptions;
-  };
+  run?: RunState;
 }
 
 const PIPELINE_CHANNEL = "golden-ratio:prompt-pipeline";
@@ -120,7 +131,7 @@ function stateFor(pi: ExtensionAPI): PipelineState {
   if (pipelineStates.has(key)) return pipelineStates.get(key)!;
   const probe: { state?: PipelineState } = {};
   pi.events.emit(PIPELINE_CHANNEL, probe);
-  const state = probe.state ?? { beforeInstalled: false, contextInstalled: false };
+  const state = probe.state ?? { beforeInstalled: false, contextInstalled: false, toolInstalled: false };
   // Only the first extension on a bus answers later wrappers' probes; the host runtime drops this subscription on extension reload.
   if (!probe.state) {
     pi.events.on(PIPELINE_CHANNEL, (message) => {
@@ -133,67 +144,150 @@ function stateFor(pi: ExtensionAPI): PipelineState {
 
 const trackDisposer = (off: unknown): () => void => typeof off === "function" ? off as () => void : () => {};
 
+function cloneOptions(options: BuildSystemPromptOptions): PromptInputs {
+  const copy = structuredClone(options) as PromptOptionsInput;
+  copy.sections ??= {};
+  delete copy.forceSystemPrompt;
+  const record = copy as unknown as Record<string, unknown>;
+  for (const key of Object.keys(record)) if (record[key] === undefined) delete record[key];
+  return copy as PromptInputs;
+}
+
+function captureBaseline(adapter: ProfileAdapter | undefined, options: BuildSystemPromptOptions): PromptInputs {
+  const source = adapter?.baseOptions?.();
+  return cloneOptions(source ?? options);
+}
+
 function installBeforeAgentStart(pi: ExtensionAPI, state: PipelineState): () => void {
   return trackDisposer(pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions as PromptOptionsInput;
     options.sections ??= {};
+    const baseline = captureBaseline(state.profileAdapter, options);
+    const upstreamForce = options.forceSystemPrompt;
     function finish(profile: ProfilePromptInput | undefined): void {
-      const base = state.profileAdapter?.baseOptions?.();
-      state.run = {
+      const run: RunState = {
         options: options as PromptInputs,
-        base: base ? structuredClone(base) : undefined,
-        inputs: structuredClone(options),
+        base: baseline,
+        inputs: cloneOptions(options),
+        upstreamForce,
+        disabledTools: [...(profile?.disabledTools ?? [])],
       };
+      state.run = run;
       applyActiveTools(pi, assemblePromptInputs(pi, options, {
         persona: state.personaProvider?.(),
         profile,
       }).activeTools);
-      state.run.inputs = structuredClone(options);
+      run.inputs = cloneOptions(options);
     }
     return state.profileAdapter ? Promise.resolve(state.profileAdapter.load(ctx)).then(finish) : void finish(undefined);
   }));
 }
 
+interface SystemLike {
+  role: "system";
+  toolsAdded?: Array<{ name: string }>;
+  toolsRemoved?: Array<{ name: string }>;
+}
+
+function maskMessages(messages: ContextWithSystemEvent["messages"], disabled: ReadonlySet<string>): ContextWithSystemEvent["messages"] {
+  if (disabled.size === 0) return messages;
+  const masked = messages.map((message) => {
+    if (message.role !== "system") return message;
+    const system = message as unknown as SystemLike;
+    const added = system.toolsAdded?.filter((tool) => !disabled.has(tool.name));
+    const removed = system.toolsRemoved?.filter((tool) => !disabled.has(tool.name));
+    if ((added?.length ?? 0) === (system.toolsAdded?.length ?? 0) && (removed?.length ?? 0) === (system.toolsRemoved?.length ?? 0)) return message;
+    const rest: Record<string, unknown> = { ...system };
+    delete rest.toolsAdded;
+    delete rest.toolsRemoved;
+    return {
+      ...rest,
+      ...(added?.length ? { toolsAdded: added } : {}),
+      ...(removed?.length ? { toolsRemoved: removed } : {}),
+    } as unknown as ContextWithSystemEvent["messages"][number];
+  });
+  return masked.every((message, index) => message === messages[index]) ? messages : masked;
+}
+
+function forcePromptMessages(messages: ContextWithSystemEvent["messages"], prompt: string): ContextWithSystemEvent["messages"] {
+  const current = getCurrentSystemMessage(messages);
+  const head = {
+    role: "system" as const,
+    content: prompt,
+    ...(current?.toolsAdded ? { toolsAdded: current.toolsAdded } : {}),
+    timestamp: current?.timestamp ?? Date.now(),
+  };
+  return [head, ...messages.filter((message) => message.role !== "system")];
+}
+
 function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): () => void {
   return trackDisposer(pi.on("context_with_system", async (event, ctx) => {
     const { run, profileAdapter: adapter } = state;
-    if (!run || !adapter?.finalize) return;
-    // Our own force from an earlier turn in the same run is not an upstream override.
+    if (!run || !adapter) return;
     const options = run.options;
-    const externalForce = options.forceSystemPrompt === run.ownPrompt ? undefined : options.forceSystemPrompt;
-    const result = await adapter.finalize({
-      options,
-      externalForce,
-      ctx,
-      messages: event.messages,
-    });
-    if (!result) return;
-    const base = adapter.baseOptions?.();
-    run.base = base ? structuredClone(base) : run.base;
-    run.inputs = structuredClone(options);
-    run.ownPrompt = result.forcePrompt;
-    // The host's forced-prompt projection runs after context handlers and reads this live run-options object.
-    if (result.forcePrompt !== undefined) options.forceSystemPrompt = result.forcePrompt;
+    const currentForce = options.forceSystemPrompt;
+    if (currentForce !== undefined && currentForce !== run.ownPrompt) run.upstreamForce = currentForce;
+    const upstreamForce = run.upstreamForce;
+    run.inputs = cloneOptions(options);
+    let result: ProfileFinalizeResult | undefined;
+    if (adapter.finalize) {
+      result = await adapter.finalize({
+        options,
+        externalForce: upstreamForce,
+        ctx,
+        messages: event.messages,
+      });
+      if (!result) {
+        if (options.forceSystemPrompt !== undefined) delete options.forceSystemPrompt;
+        if (upstreamForce !== undefined) return { messages: forcePromptMessages(event.messages, upstreamForce) };
+        return;
+      }
+      delete options.forceSystemPrompt;
+      run.ownPrompt = result.forcePrompt;
+      run.disabledTools = result.disabledTools ?? run.disabledTools;
+      run.inputs = cloneOptions(options);
+    }
+    const masked = maskMessages(event.messages, new Set(run.disabledTools));
+    const effectivePrompt = result?.forcePrompt ?? upstreamForce;
+    if (effectivePrompt !== undefined) return { messages: forcePromptMessages(masked, effectivePrompt) };
+    return masked === event.messages ? undefined : { messages: masked };
+  }));
+}
+
+function installToolGuard(pi: ExtensionAPI, state: PipelineState): () => void {
+  return trackDisposer(pi.on("tool_call", (event) => {
+    if (!state.run?.disabledTools.includes(event.toolName)) return;
+    return { block: true, reason: `tool disabled by the active system prompt profile: ${event.toolName}` };
   }));
 }
 
 function previewFromState(pi: ExtensionAPI, state: PipelineState, base: BuildSystemPromptOptions, options: PromptPreviewOptions): PromptInputs {
-  const hostBase = structuredClone(base);
+  const hostBase = structuredClone(base) as PromptOptionsInput;
+  hostBase.sections ??= {};
+  const hostForce = hostBase.forceSystemPrompt;
   const upstream = state.run;
   const retained = upstream
-    ? retainUpstream(hostBase, upstream.base ??= structuredClone(hostBase), upstream.inputs) as BuildSystemPromptOptions
+    ? retainUpstream(hostBase, upstream.base, upstream.inputs) as BuildSystemPromptOptions
     : hostBase;
   const input: BuildSystemPromptOptions = {
     ...structuredClone(retained),
     selectedTools: [...new Set([...(hostBase.selectedTools ?? []), ...pi.getActiveTools()])],
   };
-  const result = assemblePromptInputs(pi, input, {
+  const assembled = assemblePromptInputs(pi, input, {
     persona: state.personaProvider?.(),
     profile: options.profile,
-  }).options;
-  // an opaque override cannot be refreshed after its structured inputs change.
-  if (upstream?.inputs.forceSystemPrompt !== undefined && !isDeepStrictEqual(result, upstream.inputs)) result.forceSystemPrompt = hostBase.forceSystemPrompt;
-  return result;
+  }).options as PromptOptionsInput;
+  const structured = cloneOptions(assembled);
+  const disabled = options.profile?.disabledTools ?? [];
+  if (disabled.length) assembled.hiddenTools = [...new Set([...(assembled.hiddenTools ?? []), ...disabled])];
+  if (upstream?.upstreamForce !== undefined && isDeepStrictEqual(structured, cloneOptions(upstream.inputs))) {
+    assembled.forceSystemPrompt = upstream.upstreamForce;
+  } else if (hostForce !== undefined) {
+    assembled.forceSystemPrompt = hostForce;
+  } else {
+    delete assembled.forceSystemPrompt;
+  }
+  return assembled as PromptInputs;
 }
 
 function makePipeline(pi: ExtensionAPI, state: PipelineState, disposers?: (() => void)[]): PromptPipeline {
@@ -203,9 +297,14 @@ function makePipeline(pi: ExtensionAPI, state: PipelineState, disposers?: (() =>
     },
     setProfile(adapter) {
       state.profileAdapter = adapter;
-      if (adapter.finalize && !state.contextInstalled) {
+      if (!state.contextInstalled) {
         state.contextInstalled = true;
         const off = installContextWithSystem(pi, state);
+        disposers?.push(off);
+      }
+      if (!state.toolInstalled) {
+        state.toolInstalled = true;
+        const off = installToolGuard(pi, state);
         disposers?.push(off);
       }
     },
@@ -223,6 +322,7 @@ function makePipeline(pi: ExtensionAPI, state: PipelineState, disposers?: (() =>
       if (disposers) {
         state.beforeInstalled = false;
         state.contextInstalled = false;
+        state.toolInstalled = false;
       }
       state.personaProvider = undefined;
       state.profileAdapter = undefined;
@@ -233,7 +333,7 @@ function makePipeline(pi: ExtensionAPI, state: PipelineState, disposers?: (() =>
 
 /** Create the pipeline owned by one composition root: fresh state, no event-bus discovery. */
 export function createPromptPipeline(pi: ExtensionAPI): PromptPipeline {
-  const state: PipelineState = { beforeInstalled: true, contextInstalled: false };
+  const state: PipelineState = { beforeInstalled: true, contextInstalled: false, toolInstalled: false };
   return makePipeline(pi, state, [installBeforeAgentStart(pi, state)]);
 }
 

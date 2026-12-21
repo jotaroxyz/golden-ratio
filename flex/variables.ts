@@ -38,10 +38,10 @@ const buildContext = (context: VariableContext, now: Date) => ({
 
 type Ready = ReturnType<typeof buildContext>;
 
-export const cacheHitRate = (stats: UsageStats): number | null =>
-	stats.allTime.input + stats.allTime.cacheRead > 0
-		? stats.allTime.cacheRead / (stats.allTime.input + stats.allTime.cacheRead)
-		: null;
+export const cacheHitRate = (stats: UsageStats): number | null => {
+	const prompt = stats.allTime.input + stats.allTime.cacheRead + stats.allTime.cacheWrite;
+	return prompt > 0 ? stats.allTime.cacheRead / prompt : null;
+};
 
 const cacheHitPercent = (stats: UsageStats): string => {
 	const rate = cacheHitRate(stats);

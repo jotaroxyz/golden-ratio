@@ -1,4 +1,8 @@
-import {getLanguageFromPath, highlightCode, renderDiff, type AgentToolResult, type ExtensionAPI, type ToolDefinition, type Theme} from "@earendil-works/pi-coding-agent";
+import {
+  createBashToolDefinition, createEditToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition,
+  createPowerShellToolDefinition, createReadToolDefinition, createWriteToolDefinition,
+  getLanguageFromPath, highlightCode, renderDiff, type AgentToolResult, type ExtensionAPI, type ToolDefinition, type ToolRenderers, type Theme,
+} from "@earendil-works/pi-coding-agent";
 import {Container, type Component, Text, type TuiMouseEvent, truncateToWidth, wrapTextWithAnsi} from "@earendil-works/pi-tui";
 import {patchToolUpdateDisplay, setToolShowImages, toolDisplayState} from "../host.ts";
 import {collectShellReceipts, type ShellEditReceipt, type ShellReceiptProvider} from "../qol/shell-receipts.ts";
@@ -10,6 +14,27 @@ type RenderContext = Parameters<NonNullable<ToolDefinition["renderCall"]>>[2];
 type Result = AgentToolResult<unknown>;
 
 const builtinNames = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
+const nativeCallSources = new Map<string, string>();
+const nativeCallSource = (name: string): string => {
+  let source = nativeCallSources.get(name);
+  if (source === undefined) {
+    const definition = name === "read" ? createReadToolDefinition("")
+      : name === "bash" ? createBashToolDefinition("")
+        : name === "powershell" ? createPowerShellToolDefinition("")
+          : name === "edit" ? createEditToolDefinition("")
+            : name === "write" ? createWriteToolDefinition("")
+              : name === "grep" ? createGrepToolDefinition("")
+                : name === "find" ? createFindToolDefinition("")
+                  : name === "ls" ? createLsToolDefinition("") : undefined;
+    source = definition?.renderCall?.toString() ?? "";
+    nativeCallSources.set(name, source);
+  }
+  return source;
+};
+const usesNativeBuiltinRenderer = (name: string, downstream: ToolRenderers | undefined): boolean => {
+  if (!builtinNames.has(name) || typeof downstream?.renderCall !== "function") return false;
+  return nativeCallSource(name) === downstream.renderCall.toString();
+};
 const isShell = (name: string): boolean => name === "bash" || name === "powershell";
 const field = (value: unknown, key: string): unknown => value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
 const statusGlyph = (theme: Theme, context: RenderContext): string =>
@@ -191,6 +216,7 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
       };
     }
     const builtin = builtinNames.has(name);
+    const native = usesNativeBuiltinRenderer(name, downstream) && !isShell(name);
     const editCount = (context: RenderContext): string | undefined =>
       context.state && typeof context.state === "object" ? editCounts.get(context.state) : undefined;
     return {
@@ -206,7 +232,7 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
             : isShell(name) ? `${glyph} ${theme.fg("accent", detail)}`
               : `${glyph} ${toolTitle(theme, singleLine(name) || "Tool")}${detail ? ` ${theme.fg("dim", detail)}` : ""}${counts ? ` ${colorCounts(counts, theme)}` : ""}`;
         };
-        return rescue(() => preview(context, theme, () => [], header, !builtin || context.expanded
+        return rescue(() => preview(context, theme, () => [], header, !native && (!builtin || context.expanded)
           ? (lastComponent: Component | undefined) => downstream?.renderCall?.(args, theme, { ...context, lastComponent })
           : undefined), () => errorPreview(context, theme, name));
       },
@@ -240,7 +266,7 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
           return [...rendered,
             ...(unsupportedBy ? [theme.fg("warning", `[${unsupportedBy} does not support images; it saw a placeholder instead]`)] : []),
             ...(remaining > 0 ? [theme.fg("dim", `…(${remaining} unread lines in file)`)] : [])].flatMap((line) => wrapTextWithAnsi(line, width));
-        }, undefined, !builtin || options.expanded
+        }, undefined, !native && (!builtin || options.expanded)
           ? (lastComponent: Component | undefined) => downstream?.renderResult?.(result, options, theme, { ...context, lastComponent })
           : undefined), () => errorPreview(context, theme, name));
       },

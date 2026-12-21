@@ -9,6 +9,7 @@ import {terminalLine as clean} from "../tui/text.ts";
 import {branchMessages, TranscriptRenderer} from "../tui/transcript.ts";
 import type { SidebarProject, SidebarSession } from "./projects.ts";
 import { bestEffort, rescue } from "./support.ts";
+import { withUserPromptIterations } from "./user.ts";
 
 const PROJECT_CLICK_DELAY = 550;
 const SESSION_MARKS: Record<SidebarSession["state"], [string, RowColor]> = { running: ["●", "warning"], done: ["✓", "success"], failed: ["×", "error"] };
@@ -91,7 +92,11 @@ export class PiutifySidebar implements Component {
   ) {}
 
   get focused(): boolean { return this.hasFocus; }
-  set focused(value: boolean) { this.hasFocus = value; this.invalidate(); }
+  set focused(value: boolean) {
+    if (!value) this.cancelProjectClick();
+    this.hasFocus = value;
+    this.invalidate();
+  }
 
   readonly update = (data: SidebarData | undefined): void => {
     if (data?.working !== this.data?.working) this.frame = 0;
@@ -246,12 +251,14 @@ export class PiutifySidebar implements Component {
       else if ((event.clickCount ?? 1) === 1) {
         // let pi's double-click window finish before opening a preview.
         const { cwd } = action.project;
-        this.projectClick = setTimeout(() => rescue(() => {
+        const timer = setTimeout(() => rescue(() => {
+          if (this.projectClick !== timer) return undefined;
           this.projectClick = undefined;
           const project = this.data?.projects.find((candidate) => candidate.cwd === cwd);
           return project ? this.act({ type: "project", project }) : undefined;
         }, () => undefined), PROJECT_CLICK_DELAY); // a late click cannot crash after state changed.
-        this.projectClick.unref();
+        this.projectClick = timer;
+        timer.unref();
       }
     } else this.act(action);
     return { handled: true };
@@ -271,19 +278,26 @@ export async function viewSidebarSession(ctx: ExtensionContext, file: string, vi
   const manager = SessionManager.inMemory(header.cwd, undefined, entries);
   await ctx.ui.custom<void>((tui, theme, keys, done) => {
     const content = new Container();
-    new TranscriptRenderer({ tui, hideThinking: true }).render(content, branchMessages(manager.getBranch(), { summaries: false }), { cwd: manager.getCwd() });
+    const messages = branchMessages(manager.getBranch(), { summaries: false });
+    let prompts = 0;
+    withUserPromptIterations(messages.flatMap((message) => message.role === "user" ? [++prompts] : []),
+      () => new TranscriptRenderer({ tui, hideThinking: true }).render(content, messages, { cwd: manager.getCwd() }));
     let scroll = Number.MAX_SAFE_INTEGER;
     let height = 1;
     let acknowledged = false;
     let state = { cachedWidth: -1, contentLines: [] as string[], titleLine: "" };
+    const cacheWidth = (width: number): void => {
+      if (width === state.cachedWidth) return;
+      state = { cachedWidth: width, contentLines: [...content.render(width)],
+        titleLine: theme.fg("muted", sectionLine(clean(manager.getSessionName() ?? directoryLabel(manager.getCwd())), width)) };
+    };
     return {
       invalidate: () => {
         state = { cachedWidth: -1, contentLines: [], titleLine: "" };
         content.invalidate();
       },
       render: (width) => rescue(() => {
-        if (width !== state.cachedWidth) Object.assign(state, { cachedWidth: width, contentLines: [...content.render(width)],
-          titleLine: theme.fg("muted", sectionLine(clean(manager.getSessionName() ?? directoryLabel(manager.getCwd())), width)) });
+        cacheWidth(width);
         height = Math.max(1, Math.floor((Number.isFinite(tui.terminal.rows) ? tui.terminal.rows : 1) * 0.85) - 1);
         scroll = Math.min(scroll, Math.max(0, state.contentLines.length - height));
         if (!acknowledged) {
@@ -298,12 +312,12 @@ export async function viewSidebarSession(ctx: ExtensionContext, file: string, vi
         tui.requestRender();
       }), // overlay input stays contained.
       handleMouse: (event) => rescue(() => {
+        cacheWidth(event.width);
         if (event.type === "wheel") {
           scroll = Math.max(0, scroll + (event.wheelDelta ?? 0));
           return { handled: true };
         }
         if (event.y < 1) return undefined;
-        if (state.cachedWidth !== event.width) Object.assign(state, { cachedWidth: event.width, contentLines: [...content.render(event.width)] });
         return content.handleMouse({ ...event, y: event.y - 1 + scroll, height: state.contentLines.length });
       }, () => undefined),
     };

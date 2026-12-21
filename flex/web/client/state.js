@@ -14,7 +14,7 @@ export function createStore(env) {
 	return /** @type {Store} */ ({
 		panel: null, currentPage: 0, activePeriod: "allTime", chartType, breakdownView: "models", showAllModels: false,
 		activeSessionScope: "allTime", sessionBreakdownView: "projects", showAllSessionTools: false, expandedSessionId: "",
-		initialLoaded: false, lastTarget: null, dirty: false, saving: false, editGeneration: 0,
+		initialLoaded: false, lastTarget: null, dirty: false, saving: false, editGeneration: 0, dirtyFields: new Map(),
 		shown: { details: "", state: "" }, hideTimer: undefined, heroAnim: { raf: 0, tokens: 0, cost: 0, initialized: false },
 	});
 }

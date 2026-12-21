@@ -24,6 +24,7 @@ export async function startEditor(deps: {
   state(): Promise<EditorState>;
   save(value: unknown): Promise<PromptDocument>;
   history(id: string): Promise<{ config: PromptConfig }>;
+  onClose?(): void;
 }): Promise<Editor> {
   const page = pageBundle();
   const routes: Record<string, PanelRoute> = {
@@ -33,7 +34,10 @@ export async function startEditor(deps: {
     "GET /api/history": async (_req, res, url) => json(res, 200, await deps.history(url.searchParams.get("id") ?? "")),
   };
   const idle = idleShutdown(() => panel.close());
-  const panel = await listenPanel({ page, publicPaths: ["/"], routes, touch: idle.touch, onClose: idle.stop });
+  const panel = await listenPanel({ page, publicPaths: ["/"], routes, touch: idle.touch, onClose: () => {
+    idle.stop();
+    deps.onClose?.();
+  } });
   idle.touch();
   return panel;
 }

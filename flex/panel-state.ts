@@ -30,6 +30,7 @@ export function buildPanelState(input: {
 	cwd?: string;
 	presenceState: PresenceState;
 	presenceError?: string;
+	effectivePresence?: { state: PresenceState; error?: string };
 	widgetStatus?: { running: boolean; error?: string; snapshotAt?: number };
 	startOfSession: number;
 	configPath: string;
@@ -53,6 +54,11 @@ export function buildPanelState(input: {
 		startedAt: selected?.startedAt ?? input.startOfSession,
 	};
 	const vars = buildVariables(localContext ?? fallbackContext);
+	const presence = input.effectivePresence
+		? { status: input.effectivePresence.state, error: input.effectivePresence.error || undefined }
+		: local
+			? { status: input.presenceState, error: input.presenceError }
+			: { status: selected?.presence ?? "off", error: selected?.presenceError || undefined };
 
 	const { today, week, month, allTime, models: modelMap, modelsByPeriod, projects: projectMap, projectsByPeriod, sessionReview, ...metrics } = stats;
 	const models = sortModels(modelMap);
@@ -95,8 +101,8 @@ export function buildPanelState(input: {
 		},
 		sessions: sessionReview ?? emptySessionReview(),
 		presence: {
-			status: local ? input.presenceState : selected?.presence ?? "off",
-			error: local ? input.presenceError : selected?.presenceError || undefined,
+			status: presence.status,
+			error: presence.error,
 			startedAt: selected?.startedAt ?? input.startOfSession,
 		},
 		meta: {

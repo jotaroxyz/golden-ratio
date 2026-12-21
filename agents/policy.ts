@@ -1,6 +1,7 @@
-import { dirname, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, SourceInfo } from "@earendil-works/pi-coding-agent";
 import type { PromptPipeline } from "../prompt.ts";
 import { createPromptProfileAdapter } from "../system-prompt/profile.ts";
 import { WAKE } from "../session.ts";
@@ -14,14 +15,35 @@ export const SUBAGENT_BLOCKED_TOOLS = ["delegate", "subagent"] as const;
 export const SUBAGENT_NOTE = "you are a subagent. complete the assigned task without delegating to other agents.";
 
 const ownDir = dirname(fileURLToPath(import.meta.url));
-const ownExtensions = new Set([
-  resolve(ownDir, "../index.ts"),
-  resolve(ownDir, "index.ts"),
-]);
+const ownRoot = resolve(ownDir, "..");
 
-/** True for golden-ratio entry modules that a child session must not load again. */
-export function isOwnExtension(resolvedPath: string): boolean {
-  return ownExtensions.has(resolve(resolvedPath));
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  if (!existsSync(absolute)) return absolute;
+  try {
+    return realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+const ownPackageRoot = canonicalPath(ownRoot);
+
+function pathWithin(root: string, path: string): boolean {
+  const relativePath = relative(root, path);
+  return relativePath === "" || (!relativePath.startsWith("..") && !isAbsolute(relativePath));
+}
+
+function realPath(path: string | undefined, baseDir?: string): string | undefined {
+  if (!path || path.startsWith("<") || path.startsWith("builtin:")) return undefined;
+  return canonicalPath(isAbsolute(path) ? path : resolve(baseDir ?? process.cwd(), path));
+}
+
+/** True for any golden-ratio entry module that a child session must not load again. */
+export function isOwnExtension(resolvedPath: string, sourceInfo?: Pick<SourceInfo, "path" | "baseDir">): boolean {
+  const baseDir = sourceInfo?.baseDir;
+  const paths = [realPath(resolvedPath, baseDir), realPath(sourceInfo?.path, baseDir), realPath(baseDir)];
+  return paths.some((path) => path !== undefined && pathWithin(ownPackageRoot, path));
 }
 
 export function isSubagentTool(name: string): boolean {
@@ -52,7 +74,7 @@ export function blockedToolReason(
  */
 export interface SubagentComposition {
   /** Extension paths excluded from the child's inherited host extension set. */
-  excludes(resolvedPath: string): boolean;
+  excludes(resolvedPath: string, sourceInfo?: Pick<SourceInfo, "path" | "baseDir">): boolean;
   /** Install child-only hooks on the shared prompt pipeline. */
   install(pi: ExtensionAPI, pipeline: PromptPipeline): void;
   /** Tools excluded from child sessions. */
@@ -61,7 +83,7 @@ export interface SubagentComposition {
 
 export function subagentComposition(persona: Persona): SubagentComposition {
   return {
-    excludes: isOwnExtension,
+    excludes: (resolvedPath, sourceInfo) => isOwnExtension(resolvedPath, sourceInfo),
     excludedTools: SUBAGENT_BLOCKED_TOOLS,
     install(pi, pipeline) {
       pi.on("context", (event) => ({ messages: event.messages.filter(modelContextFilter([WAKE])) }));

@@ -251,9 +251,14 @@ export function createCharts(ctx) {
 		const xRatioAt = (i) => (n > 1 ? (i + 0.5) / n : 0.5);
 		/** @param {number} v */
 		const yAt = (v) => padTop + (1 - Math.min(1, v / maxVal)) * usable;
-		const linePath = cumVals.map((v, i) => `${i === 0 ? "M" : "L"}${(xRatioAt(i) * W).toFixed(2)},${yAt(v).toFixed(2)}`).join(" ");
 		const base = (H - padBottom).toFixed(2);
-		const areaPath = `${linePath} L${(xRatioAt(n - 1) * W).toFixed(2)},${base} L${(xRatioAt(0) * W).toFixed(2)},${base} Z`;
+		const span = W.toFixed(2);
+		const linePath = n === 1
+			? `M0.00,${yAt(cumVals[0] ?? 0).toFixed(2)} L${span},${yAt(cumVals[0] ?? 0).toFixed(2)}`
+			: cumVals.map((v, i) => `${i === 0 ? "M" : "L"}${(xRatioAt(i) * W).toFixed(2)},${yAt(v).toFixed(2)}`).join(" ");
+		const areaPath = n === 1
+			? `${linePath} L${span},${base} L0.00,${base} Z`
+			: `${linePath} L${(xRatioAt(n - 1) * W).toFixed(2)},${base} L${(xRatioAt(0) * W).toFixed(2)},${base} Z`;
 
 		const svg = svgEl("svg", { class: animate ? "svg-graph reveal" : "svg-graph", viewBox: `0 0 ${W} ${H}`,
 			preserveAspectRatio: "none", "aria-hidden": "true" });
@@ -310,7 +315,7 @@ export function createCharts(ctx) {
 		wrap.textContent = "";
 		wrap.classList.remove("panel-enter");
 		const [recent, all, yr] = [store.panel?.stats?.recentDays || [], store.panel?.stats?.allDays || [], store.panel?.stats?.yearDays || []];
-		const allTimeDays = all.length >= yr.length && all.length ? all : yr.length ? yr : recent;
+		const allTimeDays = all.length ? all : yr.length ? yr : recent;
 		/** @type {ReadoutPoint[]} */
 		const calDays = store.activePeriod === "today" ? recent.slice(-1)
 			: store.activePeriod === "week" ? recent.slice(-7)
@@ -439,6 +444,10 @@ export function createCharts(ctx) {
 		const rhBars = /** @type {HTMLElement[]} */ ([...wrap.querySelectorAll("div.rh-bar")]);
 		const rdRows = /** @type {HTMLElement[]} */ ([...wrap.querySelectorAll("div.rd-row")]);
 		const stagger = shouldAnimate && firstBuild;
+		if (shouldAnimate) {
+			if (firstBuild) flush(wrap, "ready");
+			else wrap.classList.add("ready");
+		} else wrap.classList.remove("ready");
 
 		rhBars.forEach((bar, h) => {
 			const [v, fill] = [num(hours[h]), node(bar, "i")];
@@ -465,9 +474,7 @@ export function createCharts(ctx) {
 			Object.assign(fill.style, { transitionDelay: stagger ? `${orderIndex * 20}ms` : "", transform: `scaleX(${(v > 0 ? Math.max(0.03, v / maxDay) : 0).toFixed(5)})` });
 		});
 
-		if (!shouldAnimate) wrap.classList.remove("ready");
-		else if (!firstBuild) wrap.classList.add("ready");
-		if (!shouldAnimate || firstBuild) flush(wrap, "ready");
+		if (!shouldAnimate) flush(wrap, "ready");
 		rhythmDefaultReadout();
 
 		$("axis-left").textContent = "local time";
@@ -539,12 +546,33 @@ export function createUsagePage(ctx) {
 				models.renderModels(true);
 			});
 
-			const switchSource = async (/** @type {HTMLInputElement} */ radio) => {
-				const result = await ctx.api.source({ source: radio.value });
-				if (result.ok === false) throw new Error(result.error || "could not switch source");
-				await ctx.loadState(store.dirty);
+			let sourceSequence = 0;
+			const syncSourceInk = (animate = true) => {
+				const seg = ui.sourceRadios[0]?.closest(".seg") ?? null;
+				ui.syncSegInk(seg, animate);
 			};
-			ui.onSeg(ui.sourceRadios, (radio) => void switchSource(radio).catch(ctx.reportError));
+			const restoreSource = (animate = true) => {
+				const source = store.panel?.meta?.source || "latest";
+				for (const radio of ui.sourceRadios) radio.checked = radio.value === source;
+				syncSourceInk(animate);
+			};
+			const switchSource = async (/** @type {HTMLInputElement} */ radio) => {
+				const request = ++sourceSequence;
+				ctx.invalidateState();
+				try {
+					const result = await ctx.api.source({ source: radio.value });
+					if (request !== sourceSequence) return;
+					if (result.ok === false) throw new Error(result.error || "could not switch source");
+					await ctx.loadState(store.dirty);
+				} catch (error) {
+					if (request !== sourceSequence) return;
+					restoreSource();
+					ctx.reportError(error);
+				}
+			};
+			ui.onRadios(ui.sourceRadios, (radio) => {
+				if (radio.checked) void switchSource(radio);
+			});
 			$("models-toggle").addEventListener("click", () => {
 				store.showAllModels = !store.showAllModels;
 				models.renderModels(true);

@@ -59,8 +59,77 @@ export function migrateConfig(/** @type {unknown} */ section) {
 
 export const estimateTokens = (/** @type {string} */ text) => Math.ceil(text.length / 3.5);
 
+/** @param {string[]} tools @param {Record<string, string[]>} toolGuidelines @param {string[]} promptGuidelines */
+function buildRules(tools, toolGuidelines, promptGuidelines) {
+  const rules = /** @type {string[]} */ ([]);
+  const seen = new Set();
+  /** @param {string} rule */
+  const add = (rule) => {
+    const normalized = String(rule ?? "").trim();
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    rules.push(normalized);
+  };
+  const hasBash = tools.includes("bash");
+  const hasPowerShell = tools.includes("powershell");
+  const hasGrep = tools.includes("grep");
+  const hasFind = tools.includes("find");
+  const hasLs = tools.includes("ls");
+  if ((hasBash || hasPowerShell) && !hasGrep && !hasFind && !hasLs) {
+    add(hasBash && hasPowerShell ? "Use bash or PowerShell for file operations like listing, searching, and finding files"
+      : hasPowerShell ? "Use PowerShell for file operations like listing, searching, and finding files"
+        : "Use bash for file operations like ls, rg, find");
+  }
+  for (const name of tools) for (const rule of toolGuidelines[name] ?? []) add(rule);
+  for (const rule of promptGuidelines) add(rule);
+  add("Be concise in your responses");
+  add("Show file paths clearly when working with files");
+  return rules.map((rule) => `- ${rule}`).join("\n");
+}
+
+const skillUsage = /Use the read tool to load a skill's file when the task matches its description\.|Use bash to load a skill's file when the task matches its description\.|Load a skill's file when the task matches its description\./;
+
+/** @param {PromptProfile} profile @param {PromptSnapshot} snapshot @returns {{ snapshot: PromptSnapshot, tools: string[] }} */
+function effectiveSnapshot(profile, snapshot) {
+  const disabled = new Set((profile.disabledTools ?? []).filter((name) => snapshot.tools.includes(name)));
+  if (disabled.size === 0) return { snapshot, tools: snapshot.tools };
+  const tools = snapshot.tools.filter((name) => !disabled.has(name));
+  const sources = snapshot.sources.flatMap((source) => {
+    if (source.id === "golden_ratio_subagents" && disabled.has("delegate")) return [];
+    if (source.id === "tools") {
+      const snippets = snapshot.toolSnippets;
+      if (snippets) {
+        const visible = tools.filter((name) => Boolean(snippets[name]));
+        const body = visible.length > 0 ? visible.map((name) => `- ${name}: ${snippets[name]}`).join("\n") : "(none)";
+        return [{ ...source, text: `<tools>\n${body}\n\nAdditional tools may be available.\n</tools>` }];
+      }
+      if (/^tools:\s*[^\n]*$/.test(source.text)) return [{ ...source, text: tools.length > 0 ? `tools: ${tools.join(", ")}` : "" }];
+      const text = source.text.split("\n").filter((line) => {
+        const match = /^- ([^:]+): /.exec(line);
+        return !match?.[1] || !disabled.has(match[1]);
+      }).join("\n");
+      return [{ ...source, text }];
+    }
+    if (source.id === "rules" && snapshot.toolGuidelines) {
+      return [{ ...source, text: `<rules>\n${buildRules(tools, snapshot.toolGuidelines, snapshot.promptGuidelines ?? [])}\n</rules>` }];
+    }
+    if (source.id === "skills") {
+      const reader = tools.includes("read") ? "Use the read tool to load a skill's file when the task matches its description."
+        : tools.includes("bash") ? "Use bash to load a skill's file when the task matches its description."
+          : "Load a skill's file when the task matches its description.";
+      return [{ ...source, text: source.text.replace(skillUsage, reader) }];
+    }
+    return [source];
+  });
+  const joinSections = (/** @type {PromptSnapshot["sources"]} */ items) =>
+    items.map((source) => source.text).filter((text) => text.length > 0).join("\n\n");
+  const defaultPrompt = snapshot.defaultPrompt === joinSections(snapshot.sources) ? joinSections(sources) : snapshot.defaultPrompt;
+  return { snapshot: { ...snapshot, sources, defaultPrompt }, tools };
+}
+
 export function resolveBlocks(/** @type {PromptProfile} */ profile, /** @type {PromptSnapshot} */ snapshot) {
-  const sources = new Map(snapshot.sources.map((source) => [source.id, source]));
+  const current = effectiveSnapshot(profile, snapshot).snapshot;
+  const sources = new Map(current.sources.map((source) => [source.id, source]));
   const used = new Set(profile.blocks.map((block) => block.source));
   const ids = new Set(profile.blocks.map((block) => block.id));
   /** @param {string} id */
@@ -69,7 +138,7 @@ export function resolveBlocks(/** @type {PromptProfile} */ profile, /** @type {P
     ids.add(id);
     return id;
   };
-  const added = profile.includeNew ? snapshot.sources.filter((source) => !used.has(source.id)).map((source) => ({
+  const added = profile.includeNew ? current.sources.filter((source) => !used.has(source.id)).map((source) => ({
     id: fresh(`native:${source.id}`), name: source.name, source: source.id, enabled: true, text: null })) : [];
   return [...profile.blocks, ...added].map((block) => {
     const source = block.source === null ? undefined : sources.get(block.source);
@@ -78,8 +147,10 @@ export function resolveBlocks(/** @type {PromptProfile} */ profile, /** @type {P
 }
 
 export function compose(/** @type {PromptProfile} */ profile, /** @type {PromptSnapshot} */ snapshot) {
-  const values = /** @type {Record<string, string>} */ (Object.fromEntries([...Object.entries(snapshot.variables), ["pi", snapshot.defaultPrompt],
-    ...snapshot.sources.map((source) => [`section:${source.id}`, source.text]), ...Object.entries(profile.variables)]));
+  const effective = effectiveSnapshot(profile, snapshot);
+  const current = effective.snapshot;
+  const values = /** @type {Record<string, string>} */ (Object.fromEntries([...Object.entries(current.variables), ["pi", current.defaultPrompt],
+    ...current.sources.map((source) => [`section:${source.id}`, source.text]), ...Object.entries(profile.variables)]));
   const unresolved = /** @type {Set<string>} */ (new Set());
   // Intentionally stricter than the flex template helper: namespaced keys only, no fallback syntax,
   // and unknown placeholders are preserved so warning diagnostics can point at them.
@@ -89,12 +160,12 @@ export function compose(/** @type {PromptProfile} */ profile, /** @type {PromptS
     collect && unresolved.add(key);
     return match;
   });
-  const blocks = resolveBlocks(profile, snapshot).map((block) => {
+  const blocks = resolveBlocks(profile, current).map((block) => {
     const rendered = block.live ? block.content : expand(block.content, profile.mode === "blocks" && block.enabled);
     return { ...block, rendered, tokens: estimateTokens(rendered) };
   });
   const prompt = profile.mode === "raw" ? expand(profile.raw) : blocks.filter((block) => block.enabled && block.rendered !== "").map((block) => block.rendered).join("\n\n");
-  return { prompt, blocks, unresolved: [...unresolved],
+  return { prompt, blocks, tools: effective.tools, unresolved: [...unresolved],
     missing: profile.mode === "raw" ? [] : blocks.filter((block) => block.enabled && block.live && !block.available).map((block) => block.name),
     stats: { tokens: estimateTokens(prompt), characters: prompt.length, lines: prompt ? prompt.split("\n").length : 0, enabled: blocks.filter((block) => block.enabled).length,
       total: blocks.length } };
@@ -213,7 +284,12 @@ export class PromptDocumentModel {
 
   applyRefresh(/** @type {EditorState} */ state) {
     Object.assign(this, { _snapshot: state.snapshot, applied: state.applied, history: state.history });
-    state.revision === this.revision || (this.isDirty() || this.conflict ? Object.assign(this, { conflict: true, remote: state }) : this.reset(state));
+    if (state.revision === this.revision) {
+      if (this.conflict || this.remote) Object.assign(this, { conflict: false, remote: null });
+      return;
+    }
+    if (this.isDirty() || this.conflict) Object.assign(this, { conflict: true, remote: state });
+    else this.reset(state);
   }
 
   applySave(/** @type {PromptDocument} */ result, /** @type {boolean} */ unchanged) {
@@ -230,6 +306,10 @@ export class PromptDocumentModel {
     const now = this.clock();
     if (!group || group !== this.editGroup || now - this.editTime > 800) this.undoStack = [...this.undoStack, previous].slice(-80);
     Object.assign(this, { editGroup: group, editTime: now, redoStack: [] });
+    if (this.undoStack.length > 0 && serializedValue(this.undoStack[this.undoStack.length - 1]) === serializedValue(this._draft)) {
+      this.undoStack.pop();
+      this.editGroup = "";
+    }
     this.noteDraftChange();
   }
 

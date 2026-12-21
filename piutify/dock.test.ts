@@ -698,6 +698,26 @@ test("regular: composition preserves history and images, caches identities and n
   assert.equal(f.state.widths.at(-1), 25);
 });
 
+test("fullscreen: sidebar visibility and basis follow the rendered viewport width", (t) => {
+  const h = host(t, "fullscreen", 200);
+  const f = sidebarFixture();
+  const restore = installCompactDock(h.tui, f.sidebar);
+  t.after(restore);
+  const wrapper = Reflect.get(h.tui, "layoutRoot");
+  assert.ok(wrapper instanceof HStack);
+  const narrow = wrapper.render(80);
+  assert.ok(narrow.every((line) => !stripTerminalSequences(line).includes("│ side")));
+  assert.equal(entries(wrapper)[1]!.basis, 0);
+  const calls = f.state.widths.length;
+  const wide = wrapper.render(120);
+  const size = sidebarWidth(120);
+  assert.equal(entries(wrapper)[1]!.basis, size);
+  assert.equal(f.state.widths.length, calls + 2);
+  assert.equal(f.state.widths.at(-1), size);
+  assert.equal(column(wide, 120 - size, size)[0], "│ side 0");
+  assert.equal(h.terminal.columns, 200);
+});
+
 test("fullscreen: sidebar metadata keeps native transcript wheel and editor/sidebar mouse coordinates", (t) => {
   const h = host(t, "fullscreen", 120);
   assert.ok(h.tui instanceof TuiAltScreen);

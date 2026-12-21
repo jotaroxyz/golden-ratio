@@ -254,3 +254,41 @@ test("background jobs left by a finished command are reported without hanging", 
   assert.ok(survivors[0]!.members.some((member) => member.pid === pid));
   assert.equal(existsSync(`/proc/${pid}`), true, "the background job survives the finished command");
 });
+
+
+test("foreground pipelines are killed as a group while background jobs with default signals survive", { skip: !linux }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-groups-"));
+  const firstPid = join(dir, "first.pid");
+  const secondPid = join(dir, "second.pid");
+  const bgPid = join(dir, "bg.pid");
+  const survivors: BackgroundJob[] = [];
+  t.after(() => {
+    for (const job of survivors) {
+      try { process.kill(-job.pgid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    if (existsSync(bgPid)) killQuietly(readPid(bgPid));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ops = createBashqolOperations({ onSurvivors: (job) => { survivors.push(job); } });
+  const started = Date.now();
+  await assert.rejects(
+    ops.exec(
+      `(trap - INT QUIT; sleep 300) & echo $! > '${bgPid}'; trap '' INT; (echo $BASHPID > '${firstPid}'; sleep 300) | (echo $BASHPID > '${secondPid}'; cat)`,
+      process.cwd(),
+      { onData: () => {}, timeout: 0.25 },
+    ),
+    /timeout:0\.25/,
+  );
+  assert.ok(Date.now() - started < 1500, "ignored foreground signals do not delay SIGKILL");
+  for (const file of [firstPid, secondPid]) {
+    await waitFor(() => existsSync(file) && readFileSync(file, "utf8").trim().length > 0);
+    const pid = readPid(file);
+    await waitFor(() => !existsSync(`/proc/${pid}`), 3000);
+    assert.equal(existsSync(`/proc/${pid}`), false, `foreground pipeline member ${file} was killed`);
+  }
+  await waitFor(() => existsSync(bgPid) && readFileSync(bgPid, "utf8").trim().length > 0);
+  const bgLeader = readPid(bgPid);
+  await waitFor(() => survivors.length === 1);
+  assert.ok(survivors[0]!.members.some((member) => member.pid === bgLeader));
+  assert.doesNotThrow(() => { process.kill(bgLeader, 0); }, "the background job survives");
+});

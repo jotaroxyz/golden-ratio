@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -16,6 +17,15 @@ import { SubagentsWindow } from "./window.ts";
 import { pickPersona } from "./picker.ts";
 
 const usage = () => ({ input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+
+function subagentHarness(manager: SessionManager, root: string) {
+  const pi = {
+    getSettings: () => ({}),
+    appendEntry: (customType: string, data: unknown) => { manager.appendCustomEntry(customType, data); },
+  } as unknown as ExtensionAPI;
+  const context = { cwd: root, sessionManager: manager, isProjectTrusted: () => false } as unknown as ExtensionContext;
+  return { pi, context };
+}
 
 test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hidden storage", { timeout: 30000 }, async (t) => {
   const { root, restore } = await isolateAgentDir("golden-ratio-test-");
@@ -370,6 +380,33 @@ test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hid
     assert.ok(window.render(100).some((line) => line.includes("resume b")));
     window.handleInput("\x1b");
     window.dispose();
+    const missingAgents = new Subagents(pi, () => context);
+    try {
+      const missingIndex = context.sessionManager.getBranch().findLast((entry) =>
+        entry.type === "custom" && entry.customType === CHILD_STATE && (entry.data as { id?: string }).id === "a");
+      assert.ok(missingIndex?.type === "custom");
+      const missingFile = (missingIndex.data as { sessionFile: string }).sessionFile;
+      await rm(missingFile);
+      missingAgents.restore();
+      const rehydrated = missingAgents.list().find((item) => item.id === "a")!;
+      assert.notEqual(rehydrated.sessionFile, missingFile);
+      assert.ok(existsSync(rehydrated.sessionFile));
+      const updatedIndex = context.sessionManager.getBranch().findLast((entry) =>
+        entry.type === "custom" && entry.customType === CHILD_STATE && (entry.data as { id?: string }).id === "a");
+      assert.ok(updatedIndex?.type === "custom");
+      assert.equal((updatedIndex.data as { sessionFile: string }).sessionFile, rehydrated.sessionFile);
+      const missingRun = await missingAgents.delegate({ id: "a", task: "history after missing" }, [persona]);
+      assert.equal(missingRun.status, "done");
+      const reopened = new Subagents(pi, () => context);
+      reopened.restore();
+      const reopenedChild = reopened.list().find((item) => item.id === "a")!;
+      assert.equal(reopenedChild.sessionFile, rehydrated.sessionFile);
+      assert.ok(reopenedChild.manager.getBranch().some((entry) =>
+        entry.type === "message" && entry.message.role === "assistant" && JSON.stringify(entry.message.content).includes("history after missing")));
+      await reopened.close();
+    } finally {
+      await missingAgents.close();
+    }
     const collision = { ...resumed, manager: SessionManager.inMemory(root), revision: 0 };
     collision.manager.appendMessage({ role: "user", content: "cached user", timestamp: Date.now() });
     collision.manager.appendMessage({
@@ -400,6 +437,78 @@ test("real SDK: parallel sessions, prompt-free wake, user pause, reload, and hid
   } finally {
     await agents.close();
     parent.dispose();
+    await restore();
+  }
+});
+
+test("close keeps subscribers and restore notifies them", async () => {
+  const root = "/tmp";
+  const manager = SessionManager.inMemory(root);
+  const { pi, context } = subagentHarness(manager, root);
+  const agents = new Subagents(pi, () => context);
+  let calls = 0;
+  const unsubscribe = agents.subscribe(() => { calls++; });
+  await agents.close();
+  agents.restore();
+  assert.equal(calls, 1);
+  unsubscribe();
+  agents.restore();
+  assert.equal(calls, 1);
+});
+
+test("restore tolerates malformed assistant content when recovering last activity", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-malformed-");
+  try {
+    const parentManager = SessionManager.create(root, join(root, "parent"));
+    const parentId = parentManager.getSessionId();
+    const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");
+    const childManager = SessionManager.create(root, join(root, "children"), { id: "bad", parentSession: parentManager.getSessionFile() });
+    const sessionFile = childManager.getSessionFile()!;
+    const startedAt = Date.now() - 5000;
+    childManager.appendCustomEntry(CHILD_STATE, {
+      id: "bad", parentId, persona, sessionFile, status: "done", startedAt, finishedAt: startedAt + 1000,
+    });
+    childManager.appendMessage({
+      role: "assistant", content: "not-an-array", api: "fixture", provider: "fixture", model: "mock",
+      stopReason: "stop", usage: usage(), timestamp: startedAt + 1000,
+    } as never);
+    parentManager.appendCustomEntry(CHILD_STATE, { id: "bad", parentId, persona, sessionFile });
+    const { pi, context } = subagentHarness(parentManager, root);
+    const agents = new Subagents(pi, () => context);
+    agents.restore();
+    const child = agents.list().find((item) => item.id === "bad")!;
+    assert.equal(child.status, "done");
+    assert.equal(child.lastToolAt, undefined);
+    assert.equal(child.finishedAt, startedAt + 1000);
+    await agents.close();
+  } finally {
+    await restore();
+  }
+});
+
+test("restore freezes paused runs that lack finishedAt", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-paused-");
+  try {
+    const parentManager = SessionManager.create(root, join(root, "parent"));
+    const parentId = parentManager.getSessionId();
+    const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");
+    const childManager = SessionManager.create(root, join(root, "children"), { id: "paused" });
+    const sessionFile = childManager.getSessionFile()!;
+    const startedAt = Date.now() - 10_000;
+    childManager.appendMessage({ role: "user", content: [{ type: "text", text: "hi" }], timestamp: startedAt } as never);
+    childManager.appendCustomEntry(CHILD_STATE, { id: "paused", parentId, persona, sessionFile, status: "paused", startedAt });
+    parentManager.appendCustomEntry(CHILD_STATE, { id: "paused", parentId, persona, sessionFile });
+    const { pi, context } = subagentHarness(parentManager, root);
+    const agents = new Subagents(pi, () => context);
+    agents.restore();
+    const child = agents.list().find((item) => item.id === "paused")!;
+    assert.equal(child.status, "paused");
+    assert.ok(child.finishedAt !== undefined);
+    const frozen = elapsedTime(child);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(elapsedTime(child), frozen);
+    await agents.close();
+  } finally {
     await restore();
   }
 });

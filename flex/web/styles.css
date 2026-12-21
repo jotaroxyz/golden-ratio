@@ -14,7 +14,6 @@
 		--mix-input: #7fb58c;
 		--mix-output: #d6a84e;
 		--mix-write: #4c5360;
-		--mix-reason: #c87d55;
 		--rail-w: 48px;
 		--t-fast: 90ms;
 		--t-base: 140ms;
@@ -280,7 +279,7 @@
 	.mix-bar.ready .mix-seg { transition: transform var(--t-morph) var(--e-out), opacity 180ms var(--e-out); }
 	.mix-grid {
 		display: grid;
-		grid-template-columns: repeat(5, minmax(0, 1fr));
+		grid-template-columns: repeat(4, minmax(0, 1fr));
 		gap: 10px 16px;
 		margin-top: 10px;
 	}
@@ -693,7 +692,7 @@
 	.detail-token-cost { margin-left: auto; font: 15px var(--mono); color: var(--accent); }
 	.detail-mix { position: relative; display: flex; height: 6px; margin-top: 12px; background: var(--rule-soft); overflow: hidden; }
 	.tl-seg, .detail-mix-seg { display: block; height: 100%; flex: 0 0 auto; }
-	.detail-mix-legend { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; margin-top: 8px; font: 10px var(--mono); color: var(--ink-3); }
+	.detail-mix-legend { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 8px; font: 10px var(--mono); color: var(--ink-3); }
 	.tl-legend span, .detail-mix-legend span {
 		display: block;
 		min-width: 0;
@@ -931,7 +930,7 @@
 		.session-list-head .sr-model, .session-row .sr-model { display: none; }
 		.session-detail-inner { grid-template-columns: 1fr; }
 		.detail-tools, .detail-models { grid-template-columns: 1fr; }
-		.detail-mix-legend { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+		.detail-mix-legend { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 	}
 	@media (hover: hover) and (pointer: fine) {
 		.edge-nav:not([disabled]):hover {

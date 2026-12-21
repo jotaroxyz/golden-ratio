@@ -1,11 +1,12 @@
 import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import { createTerminalStripper } from "../tui/text.ts";
 
+export const SHELL_OUTPUT_IDLE_MS = 50;
+
 /** Split streamed text into lines, optionally treating carriage returns as terminal overwrites. */
 function createLineStream(
   carriageReturns: boolean,
   complete: (out: string[], line: string, terminated: boolean) => void,
-  flush?: (out: string[]) => void,
 ) {
   const state = { current: "", pendingCR: false };
   return {
@@ -31,10 +32,9 @@ function createLineStream(
     },
     flush(): string {
       const out: string[] = [];
-      complete(out, state.current, false);
+      if (state.current !== "" || state.pendingCR) complete(out, state.current, false);
       state.current = "";
       state.pendingCR = false;
-      flush?.(out);
       return out.join("");
     },
   };
@@ -61,7 +61,7 @@ export function createProgressCleaner() {
     out.push(held.terminated ? `${held.line}\n` : held.line);
     held.signature = "";
   };
-  return createLineStream(true, (out, line, terminated) => {
+  const stream = createLineStream(true, (out, line, terminated) => {
     const trimmed = line.trim();
     /** Shape of a progress update, with changing values blanked so equivalent lines match. */
     const signature = trimmed && PROGRESS.test(trimmed)
@@ -75,7 +75,18 @@ export function createProgressCleaner() {
     // Identical consecutive lines are repeated logs, not advancing progress.
     if (held.signature !== signature || held.line === line) flushHeld(out);
     Object.assign(held, { line, signature, terminated });
-  }, flushHeld);
+  });
+  const flush = () => {
+    const emitted = stream.flush();
+    const out: string[] = [emitted];
+    flushHeld(out);
+    return out.join("");
+  };
+  return {
+    push: (text: string) => stream.push(text),
+    idle: flush,
+    flush,
+  };
 }
 
 // Fold consecutive identical non-blank output lines into one `[Nx] ` line. Blank lines pass
@@ -87,7 +98,7 @@ export function createRepeatFolder() {
     out.push(`${held.count > 1 ? `[${held.count}x] ` : ""}${held.text}${held.terminated ? "\n" : ""}`);
     held.text = "";
   };
-  return createLineStream(false, (out, line, terminated) => {
+  const stream = createLineStream(false, (out, line, terminated) => {
     if (line.trim() !== "" && held.text === line) {
       held.count++;
       held.terminated = terminated;
@@ -96,24 +107,51 @@ export function createRepeatFolder() {
     emitHeld(out);
     if (line.trim() === "") out.push(terminated ? `${line}\n` : line);
     else Object.assign(held, { text: line, count: 1, terminated });
-  }, emitHeld);
+  });
+  const flush = () => {
+    const emitted = stream.flush();
+    const out: string[] = [emitted];
+    emitHeld(out);
+    return out.join("");
+  };
+  return {
+    push: (text: string) => stream.push(text),
+    idle: flush,
+    flush,
+  };
 }
 
 /** Streaming shell output pipeline: UTF-8 decode, ANSI strip, progress cleanup, repeat folding. */
-export function createShellOutput(onData: (data: Buffer) => void) {
+export function createShellOutput(onData: (data: Buffer) => void, options: { idleMs?: number } = {}) {
   const pipeline = {
     decoder: new TextDecoder(),
     ansi: createTerminalStripper(),
     progress: createProgressCleaner(),
     repeats: createRepeatFolder(),
   };
+  const idleMs = options.idleMs ?? SHELL_OUTPUT_IDLE_MS;
+  let idleTimer: NodeJS.Timeout | undefined;
+  const flushIdle = () => {
+    idleTimer = undefined;
+    const out = pipeline.repeats.push(pipeline.progress.idle()) + pipeline.repeats.idle();
+    if (out) onData(Buffer.from(out, "utf8"));
+  };
+  const scheduleIdle = () => {
+    if (idleTimer) return;
+    idleTimer = setTimeout(flushIdle, idleMs);
+  };
   return {
     push: (data: Buffer | string) => {
       const text = pipeline.ansi.push(typeof data === "string" ? data : pipeline.decoder.decode(data, { stream: true }));
       const output = pipeline.repeats.push(pipeline.progress.push(text));
       if (output) onData(Buffer.from(output, "utf8"));
+      scheduleIdle();
     },
     flush() {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
       const text =
         pipeline.repeats.push(
           pipeline.progress.push(pipeline.ansi.push(pipeline.decoder.decode()) + pipeline.ansi.flush()) + pipeline.progress.flush(),

@@ -43,8 +43,11 @@ const historyOf = (section: unknown): StoredRevision[] =>
 const documentOf = (config: PromptConfig, history: StoredRevision[], revision = revisionOf(config)): PromptDocument => ({ config, revision,
   history: history.map(({ id, at, name }) => ({ id, at, name })) });
 
+const storedPromptConfig = (section: unknown): unknown =>
+  isRecord(section) && Object.hasOwn(section, "config") ? section.config : section ?? {};
+
 export const systemPromptConfigSchema: ConfigSection<SystemPromptSection> = {
-  parse: (section) => ({ config: migrate(section ?? {}) }),
+  parse: (section) => ({ config: migrate(storedPromptConfig(section)) }),
   serialize: ({ config }) => ({ ...config }),
 };
 defineConfigSection("system-prompt", systemPromptConfigSchema);

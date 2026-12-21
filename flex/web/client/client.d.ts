@@ -21,7 +21,7 @@ export type Store = {
 	activeSessionScope: SessionScopeId; sessionBreakdownView: BreakdownView; showAllSessionTools: boolean;
 	expandedSessionId: string; initialLoaded: boolean;
 	lastTarget: HTMLInputElement | HTMLTextAreaElement | null;
-	dirty: boolean; saving: boolean; editGeneration: number;
+	dirty: boolean; saving: boolean; editGeneration: number; dirtyFields: Map<string, number>;
 	shown: { details: string; state: string };
 	hideTimer: ReturnType<typeof setTimeout> | undefined;
 	heroAnim: { raf: number; tokens: number; cost: number; initialized: boolean };
@@ -32,7 +32,7 @@ export type BreakdownColumn = { label: string; className: string; text: (item: B
 export type PageContext = {
 	env: FlexEnv; store: Store; ui: Ui;
 	api: ReturnType<typeof import("./api.js").createApi>;
-	reportError: (error: unknown) => void; loadState: (keepForm?: boolean) => Promise<void>;
+	reportError: (error: unknown) => void; loadState: (keepForm?: boolean) => Promise<void>; invalidateState: () => void;
 };
 export type DashboardPage = {
 	id: string;
@@ -70,7 +70,7 @@ export interface Elements extends
 	Record<"models" | "models-head" | "windows" | "session-tools" | "session-breakdown" | "session-breakdown-head", HTMLTableSectionElement>,
 	Record<"models-toggle" | "reconnect" | "session-tools-toggle" | "nav-prev" | "nav-next" | "export-card" | "reload" | "save" | "card-close" | "card-copy" | "card-download" | "widget-regenerate", HTMLButtonElement>,
 	Record<"details" | "state", HTMLTextAreaElement>,
-	Record<"largeImage" | "largeText" | "smallImage" | "smallText" | "btn1Label" | "btn1Url" | "btn2Label" | "btn2Url" | "clientId" | "widget-enabled" | "widget-port" | "widget-key" | "widget-url", HTMLInputElement>,
+	Record<"largeImage" | "largeText" | "smallImage" | "smallText" | "btn1Label" | "btn1Url" | "btn2Label" | "btn2Url" | "clientId" | "enabled" | "showElapsed" | "updateIntervalSec" | "widget-enabled" | "widget-port" | "widget-key" | "widget-url", HTMLInputElement>,
 	Record<"card-canvas", HTMLCanvasElement>,
 	Record<"card-modal", HTMLDivElement>,
 	Record<"axis-left" | "axis-right" | "breakdown-count" | "card-status" | "breakdown-margin-note" | "cf-config" | "cf-meta" | "chart" | "chart-axis" | "chart-margin-note" | "chart-readout" | "chart-summary" | "chart-wrap" | "chips" | "client-callout" | "guide-max" | "guide-mid" | "heatmap-wrap" | "hero-cents" | "hero-cost" | "hero-full" | "hero-tokens" | "mix" | "mix-bar" | "mix-grid" | "mix-title" | "mix-total" | "page-presence" | "page-sessions" | "page-usage" | "pages" | "periods" | "presence-error" | "presence-pill" | "presence-text" | "preview-assets" | "preview-buttons" | "preview-details" | "preview-empty" | "preview-state" | "preview-time" | "preview-verb" | "proc-count" | "records" | "rhythm-wrap" | "save-status" | "savebar" | "session" | "session-cf" | "session-cf-meta" | "session-counts" | "session-hero-cost" | "session-hero-count" | "session-hero-sub" | "session-hero-tokens" | "session-list" | "session-list-count" | "session-periods" | "session-records" | "session-shape-note" | "session-time" | "session-tools-count" | "session-breakdown-count" | "session-breakdown-note" | "windows-wrap" | "widget-status", HTMLElement> {}

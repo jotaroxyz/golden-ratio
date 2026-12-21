@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { checkBash, checkTool } from "./capabilities.ts";
 import { childPersonas, mainPersonas, parseCapabilities, parsePersona } from "./personas.ts";
@@ -55,4 +58,75 @@ test("restricted bash distinguishes empty input, optional separators, and requir
     ["echo one;\n; echo two", false],
     ["echo one |\n; echo two", false],
   ] as const) assert.equal(checkBash(command, ["echo"]) === undefined, valid, command);
+});
+
+test("frontmatter parsing fails closed on shifted or malformed fences", () => {
+  for (const source of [
+    "\n---\nmode: subagent\ntools: read\n---\nlook",
+    "  ---\nmode: subagent\ntools: read\n---\nlook",
+    "---\nmode: subagent\ntools: read\n---oops\nlook",
+    "---\nmode: subagent\ntools: read\n--- \nlook",
+    "--- \nmode: subagent\n---\nlook",
+    "---oops\nmode: subagent\n---\nlook",
+    "---\nmode: subagent\n---oops\n---\nlook",
+  ]) assert.throws(() => parsePersona("bad", source), JSON.stringify(source));
+});
+
+test("tool lists accept trailing separators and reject reserved bash commands", () => {
+  assert.deepEqual(parseCapabilities("read,"), { tools: ["read"], bash: null });
+  assert.deepEqual(parseCapabilities("read, bash(ls),"), { tools: ["read", "bash"], bash: ["ls"] });
+  assert.deepEqual(parseCapabilities("read, bash(ls), "), { tools: ["read", "bash"], bash: ["ls"] });
+  assert.throws(() => parseCapabilities(","));
+  for (const name of ["time", "exec", "command", "eval", ".", "source", "builtin", "env", "xargs", "sh", "bash", "sudo", "trap", "alias", "hash"]) {
+    assert.throws(() => parseCapabilities(`bash(${name})`), name);
+    assert.ok(checkBash(`${name} touch /tmp/x`, [name]), name);
+    assert.ok(checkBash(`'${name}' touch /tmp/x`, [name]), name);
+  }
+});
+
+test("restricted bash rejects shell keywords and control constructs even if allowlisted", () => {
+  const allowed = ["echo", "if", "then", "for", "do", "done", "while", "time", "exec", "command", "eval", ".", "source", "touch"];
+  for (const command of [
+    "if true; then touch /tmp/x; fi",
+    "for x in a; do touch /tmp/x; done",
+    "while true; do touch /tmp/x; done",
+    "time touch /tmp/x",
+    "exec touch /tmp/x",
+    "command touch /tmp/x",
+    "eval touch /tmp/x",
+    ". ./script",
+    "source ./script",
+  ]) assert.ok(checkBash(command, allowed), command);
+});
+
+test("restricted bash blocks literal file-creation attempts", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "golden-ratio-bash-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const target = join(dir, "pwned");
+  const allowed = [
+    "ls", "echo", "time", "exec", "command", "eval", ".", "source", "builtin", "env", "xargs", "sh", "bash",
+    "sudo", "nohup",
+  ];
+  for (const command of [
+    `touch ${target}`,
+    `echo x > ${target}`,
+    `ls; touch ${target}`,
+    `ls | touch ${target}`,
+    `time touch ${target}`,
+    `exec touch ${target}`,
+    `command touch ${target}`,
+    `eval touch ${target}`,
+    `. ${target}`,
+    `source ${target}`,
+    `builtin touch ${target}`,
+    `env touch ${target}`,
+    `xargs touch ${target}`,
+    `sh -c 'touch ${target}'`,
+    `bash -c 'touch ${target}'`,
+    `sudo touch ${target}`,
+    `nohup touch ${target}`,
+  ]) {
+    assert.ok(checkBash(command, allowed), command);
+    assert.equal(existsSync(target), false, command);
+  }
 });

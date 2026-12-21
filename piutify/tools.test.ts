@@ -699,6 +699,23 @@ test("actual native reads hide collapsed content and expand every highlighted li
   }
 });
 
+test("expanded native built-in calls render their title once", () => {
+  const read = host("read", { path: "a.ts", offset: 20 });
+  read.updateResult({ ...output("file line"), isError: false });
+  read.setExpanded(true);
+  const readLines = plain(read, 120);
+  assert.equal(readLines.filter((line) => line.includes("read a.ts")).length, 1);
+  assert.ok(readLines.some((line) => line.trimEnd().endsWith("file line")));
+
+  const edit = host("edit", { path: "a.ts", edits: [] });
+  edit.updateResult({ ...output("applied", { diff: "-1 old\n+1 new" }), isError: false });
+  edit.setExpanded(true);
+  const editLines = plain(edit, 120);
+  assert.equal(editLines.filter((line) => line.includes("edit a.ts")).length, 1);
+  assert.ok(editLines.some((line) => line.includes("-1 old")));
+  assert.ok(editLines.some((line) => line.includes("+1 new")));
+});
+
 test("native host image rows and spacers appear only when expanded with the image helper installed", () => {
   const capabilities = getCapabilities();
   const cleanup = installCollapsedToolImages(() => true);

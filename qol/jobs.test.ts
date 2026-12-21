@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createBackgroundJobs, readProcessStat, registerJobsCommand, type BackgroundJobs } from "./bash-process.ts";
@@ -177,4 +180,47 @@ test("the jobs command lists, kills, and reports bad arguments", async () => {
   });
   assert.deepEqual(await withJobs("kill"), { message: "killed 2 background processes", type: "info" });
   assert.deepEqual(await withJobs("kill 42"), { message: "killed background job 42 (2 processes)", type: "info" });
+});
+
+
+test("jobs retain live descendants after the leader exits and kill the whole group", { skip: !linux }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "jobs-descendant-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const childFile = join(dir, "child.pid");
+  const child = spawn("bash", ["-c", `sleep 300 & echo $! > '${childFile}'; exec sleep 301`], {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+  const leader = child.pid;
+  assert.ok(leader);
+  t.after(() => {
+    try { process.kill(-leader, "SIGKILL"); } catch { /* already gone */ }
+  });
+  await waitFor(() => existsSync(childFile) && readFileSync(childFile, "utf8").trim().length > 0);
+  const descendant = Number(readFileSync(childFile, "utf8").trim());
+  assert.ok(Number.isSafeInteger(descendant) && descendant > 0);
+  const leaderStat = readProcessStat(leader);
+  assert.ok(leaderStat);
+  const registry = createBackgroundJobs();
+  registry.add({
+    pgid: leader,
+    command: "sleep",
+    members: [{ pid: leader, startTime: leaderStat.startTime, command: "sleep 301" }],
+  });
+  process.kill(leader, "SIGKILL");
+  await waitFor(() => {
+    const stat = readProcessStat(leader);
+    return stat === undefined || stat.state === "Z";
+  });
+  const listed = registry.list();
+  assert.equal(listed.length, 1);
+  assert.ok(listed[0]!.members.some((member) => member.pid === descendant));
+  assert.ok(!listed[0]!.members.some((member) => member.pid === leader));
+  assert.equal(registry.kill(descendant), 1);
+  await waitFor(() => {
+    const stat = readProcessStat(descendant);
+    return stat === undefined || stat.state === "Z";
+  });
+  assert.deepEqual(registry.list(), []);
 });

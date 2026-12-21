@@ -117,18 +117,16 @@ export async function updateConfig(section: string, patch: ConfigPatch): Promise
 type SectionUpdate<K extends ConfigSectionKey> = Partial<ConfigSectionMap[K]>
   | ((current: ConfigSectionMap[K]) => ConfigSectionMap[K] | Promise<ConfigSectionMap[K]>);
 
-/** Typed update through the section schema: object patches merge and parse-validate; function patches replace and serialize the new value. */
+/** Typed update through the section schema: parse stored, apply the patch in typed form, then serialize, re-parse, and persist the canonical result. */
 export async function updateSection<K extends ConfigSectionKey>(key: K, update: SectionUpdate<K>): Promise<ConfigSectionMap[K]> {
   const section = schemaFor(key);
   let result!: ConfigSectionMap[K];
-  await updateConfig(key, async (stored) => {
-    if (typeof update === "function") {
-      result = await update(section.parse(stored));
-      return section.serialize(result);
-    }
-    const merged: Record<string, unknown> = Object.assign({}, stored, update);
-    result = section.parse(merged);
-    return merged;
+  await withConfigTransaction(async (config) => {
+    const current = section.parse(config[key]);
+    const next = typeof update === "function" ? await update(current) : { ...current, ...update };
+    const parsed = section.parse(section.serialize(next));
+    config[key] = section.serialize(parsed);
+    result = parsed;
   });
   return result;
 }

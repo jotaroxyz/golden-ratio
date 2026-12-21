@@ -26,7 +26,6 @@ import {
 } from "@earendil-works/pi-tui";
 
 // Every private host detail piutify and qol depend on lives in this adapter.
-const NATIVE_EDITOR_CHILD = 4;
 export const LAYOUT_NODE = Symbol.for("@earendil-works/pi-tui/layout-node");
 
 export type LayoutNode = { type: string; gap?: number; entries?: readonly StackEntry[]; component?: Component };
@@ -55,52 +54,113 @@ function stackEntries(component: Component): StackEntry[] | undefined {
   return entries.some((entry) => entry === undefined) ? undefined : entries as StackEntry[];
 }
 
-const subtreeHasEditor = (component: Component): boolean =>
-  component instanceof Editor
-  || ["getText", "setText", "handleInput"].every((key) => typeof Reflect.get(component, key) === "function")
-  || (component instanceof Container && component.children.some(subtreeHasEditor));
-
-function findEditorChild(tui: TUI): Container | undefined {
-  const matches = tui.children.filter((child): child is Container => child instanceof Container && subtreeHasEditor(child));
-  if (matches.length === 1) return matches[0];
-  if (matches.length > 0) return undefined;
-  const fallback = tui.children[NATIVE_EDITOR_CHILD];
-  return fallback instanceof Container ? fallback : undefined;
-}
-
 const isNativeSpacer = (component: Component | undefined): component is Spacer =>
   component instanceof Spacer && component.constructor === Spacer && component.render === Spacer.prototype.render;
 export const hasLeadingSpacer = (container: Container, width: number): boolean =>
   isNativeSpacer(container.children[0]) && container.children[0].render(width).length === 1;
 
-function dockLayout(tui: TUI, root: unknown) {
-  // pi has no public layout-root getter; locate the transcript and dock structurally before editing them.
-  if (!(root instanceof VStack)) return undefined;
-  const rootEntries = stackEntries(root);
-  if (!rootEntries || rootEntries.length !== 2) return undefined;
-  const [first, second] = rootEntries as [StackEntry, StackEntry];
+const hasInputMethods = (component: Component): boolean =>
+  ["getText", "setText", "handleInput"].every((key) => typeof Reflect.get(component, key) === "function");
+const subtreeHasInput = (component: Component): boolean =>
+  hasInputMethods(component) || (component instanceof Container && component.children.some(subtreeHasInput));
+const subtreeHasEditor = (component: Component): boolean =>
+  component instanceof Editor || (component instanceof Container && component.children.some(subtreeHasEditor));
+
+interface DockStructure {
+  readonly document: Component;
+  readonly entries: readonly StackEntry[];
+  readonly rootEntries: readonly StackEntry[];
+}
+
+function dockStructure(tui: TUI, root: unknown): DockStructure | undefined {
+  if (typeof root !== "object" || root === null) return undefined;
   const direct = new Set<Component>(tui.children);
-  const transcript = first.component instanceof ScrollView ? first.component : second.component instanceof ScrollView ? second.component : undefined;
-  const dock = first.component instanceof VStack ? first.component : second.component instanceof VStack ? second.component : undefined;
-  if (!transcript || !dock) return undefined;
-  const scroll = describe(transcript);
-  if (scroll?.type !== "scroll" || !scroll.component || !direct.has(scroll.component)) return undefined;
-  const transcriptChild = scroll.component;
-  const entries = stackEntries(dock);
-  if (!entries || entries.length < 4) return undefined;
-  if (new Set(entries.map((entry) => entry.component)).size !== entries.length
-    || entries.some(({ component }) => !direct.has(component) || component === transcriptChild)) return undefined;
+  const seen = new Set<Component>();
+  const pending: Component[] = [root as Component];
+  while (pending.length > 0) {
+    const candidate = pending.pop()!;
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (candidate instanceof VStack) {
+      const rootEntries = stackEntries(candidate);
+      if (rootEntries && rootEntries.length === 2) {
+        const [first, second] = rootEntries as [StackEntry, StackEntry];
+        const transcript = first.component instanceof ScrollView ? first.component : second.component instanceof ScrollView ? second.component : undefined;
+        const dock = first.component instanceof VStack ? first.component : second.component instanceof VStack ? second.component : undefined;
+        if (transcript && dock) {
+          const scroll = describe(transcript);
+          if (scroll?.type === "scroll" && scroll.component && direct.has(scroll.component)) {
+            const transcriptChild = scroll.component;
+            const entries = stackEntries(dock);
+            if (entries && entries.length >= 4
+              && new Set(entries.map((entry) => entry.component)).size === entries.length
+              && entries.every(({ component }) => direct.has(component) && component !== transcriptChild)) {
+              return { document: transcriptChild, entries, rootEntries };
+            }
+          }
+        }
+      }
+    }
+    const entries = describe(candidate)?.entries;
+    if (!Array.isArray(entries)) continue;
+    const components = entries.map(asStackEntry)
+      .filter((entry): entry is StackEntry => entry !== undefined)
+      .map((entry) => entry.component);
+    for (let index = components.length - 1; index >= 0; index--) pending.push(components[index]!);
+  }
+  return undefined;
+}
+
+function editorSlotIndex(children: readonly Component[]): number {
+  const count = children.length;
+  if (count >= 7) return 4;
+  if (count === 6) {
+    const before = children[3];
+    return before instanceof Container && isNativeSpacer(before.children[0]) ? 4 : 3;
+  }
+  if (count === 5) return 3;
+  return -1;
+}
+
+function selectEditorCandidate(tui: TUI, candidates: readonly Container[]): Container | undefined {
+  const structure = dockStructure(tui, layoutRoot(tui));
+  if (structure) {
+    const matching = structure.entries.filter((entry) => entry.component instanceof Container && candidates.includes(entry.component));
+    if (matching.length === 1) return matching[0]!.component as Container;
+    const sized = matching.filter((entry) => (entry.minSize ?? 0) > 0);
+    if (sized.length === 1) return sized[0]!.component as Container;
+  }
+  const slot = editorSlotIndex(tui.children);
+  const at = slot >= 0 ? tui.children[slot] : undefined;
+  return at instanceof Container && candidates.includes(at) ? at : undefined;
+}
+
+function findEditorChild(tui: TUI): Container | undefined {
+  const containers = tui.children.filter((child): child is Container => child instanceof Container);
+  const native = containers.filter(subtreeHasEditor);
+  if (native.length === 1) return native[0];
+  if (native.length > 1) return selectEditorCandidate(tui, native);
+  const candidates = containers.filter((child) => !isNativeSpacer(child.children[0]) && subtreeHasInput(child));
+  if (candidates.length === 1) return candidates[0];
+  if (candidates.length > 1) return selectEditorCandidate(tui, candidates);
+  const slot = editorSlotIndex(tui.children);
+  const at = slot >= 0 ? tui.children[slot] : undefined;
+  return at instanceof Container ? at : undefined;
+}
+
+function dockLayout(tui: TUI, root: unknown, editor = findEditorChild(tui)) {
+  // pi has no public layout-root getter; locate the transcript and dock structurally, unwrapping sidebar roots.
+  const structure = dockStructure(tui, root);
+  if (!structure || !editor) return undefined;
   return {
-    document: transcriptChild,
-    entries,
-    editorEntry: entries.find((entry) => entry.component === findEditorChild(tui)),
-    rootEntries,
+    ...structure,
+    editorEntry: structure.entries.find((entry) => entry.component === editor),
   };
 }
 
 /** The widget-above container keeps its identity even when the native child array is reordered. */
 function findAboveContainer(tui: TUI, children: readonly Container[], editor: Container): Container | undefined {
-  const layout = dockLayout(tui, layoutRoot(tui));
+  const layout = dockLayout(tui, layoutRoot(tui), editor);
   const entry = layout?.editorEntry;
   if (entry && entry.component === editor) {
     for (const { component } of layout.rootEntries) {
@@ -137,7 +197,7 @@ export function dockSlots(tui: TUI) {
   const root = layoutRoot(tui);
   if (!host) return undefined;
   if (root !== undefined) {
-    const layout = dockLayout(tui, root);
+    const layout = dockLayout(tui, root, host.editor);
     if (!layout?.editorEntry) return undefined;
     const pending = layout.entries[0]?.component;
     return {
@@ -146,10 +206,14 @@ export function dockSlots(tui: TUI) {
       pending: pending instanceof Container && pending !== host.editor ? pending : undefined,
     };
   }
-  // Without layout metadata the native child array is the only signal; verify the mount contract around the located editor before trusting positional slots.
+  // Native children are document, pending, status, optional widgetsAbove, editor, optional widgetsBelow, footer.
   const { children, editor } = host;
-  const expected = children.length === 7 ? 4 : children.length === 5 ? 3 : -1;
-  return children.indexOf(editor) === expected ? { editor, document: children[0], pending: children[1] } : undefined;
+  const editorIndex = children.indexOf(editor);
+  if (editorIndex < 3 || editorIndex > children.length - 2) return undefined;
+  const document = children[0];
+  const pending = children[1];
+  if (document === editor || pending === editor) return undefined;
+  return { editor, document, pending };
 }
 
 export type DockSlots = NonNullable<ReturnType<typeof dockSlots>>;
@@ -184,24 +248,123 @@ function assignMethod(target: object, key: PropertyKey, value: unknown, descript
   });
 }
 
+type Method = (this: unknown, ...args: unknown[]) => unknown;
+
+interface MethodPatch {
+  readonly wrap: (original: Method) => Method;
+  active: boolean;
+  next?: MethodPatch;
+  raw: Method;
+  wrapper: Method;
+}
+
+interface MethodStack {
+  readonly entries: MethodPatch[];
+  readonly baseDescriptor: PropertyDescriptor | undefined;
+  readonly baseValue: Method;
+  readonly preserveDescriptor: boolean;
+}
+
+const methodStacks = new WeakMap<object, Map<PropertyKey, MethodStack>>();
+
+function methodBelow(stack: MethodStack, entry: MethodPatch): Method {
+  let next = entry.next;
+  while (next && !next.active) next = next.next;
+  return next?.wrapper ?? stack.baseValue;
+}
+
+function methodPatchEntry(stack: MethodStack, wrap: (original: Method) => Method, next: MethodPatch | undefined): MethodPatch {
+  const original: Method = function (this: unknown, ...args: unknown[]) {
+    return methodBelow(stack, entry).apply(this, args);
+  };
+  const raw = wrap(original);
+  const entry: MethodPatch = {
+    wrap, active: true, next, raw,
+    wrapper: function (this: unknown, ...args: unknown[]) {
+      return entry.active ? raw.apply(this, args) : methodBelow(stack, entry).apply(this, args);
+    },
+  };
+  return entry;
+}
+
+interface MethodPatchOptions {
+  validate(): void;
+  preserveDescriptor: boolean;
+}
+
+function installMethodPatch(
+  target: object,
+  key: PropertyKey,
+  wrap: (original: Method) => Method,
+  options: MethodPatchOptions,
+): () => void {
+  options.validate();
+  const stackMap = methodStacks.get(target) ?? new Map<PropertyKey, MethodStack>();
+  const existing = stackMap.get(key);
+  let stack: MethodStack;
+  let entry: MethodPatch;
+  if (existing) {
+    stack = existing;
+    entry = methodPatchEntry(stack, wrap, stack.entries.at(-1));
+  } else {
+    const baseDescriptor = Object.getOwnPropertyDescriptor(target, key);
+    const original: unknown = Reflect.get(target, key);
+    if (typeof original !== "function") throw new TypeError(`host: ${String(key)} is not a method`);
+    stack = {
+      entries: [],
+      baseDescriptor,
+      baseValue: original as Method,
+      preserveDescriptor: options.preserveDescriptor,
+    };
+    entry = methodPatchEntry(stack, wrap, undefined);
+    stackMap.set(key, stack);
+    methodStacks.set(target, stackMap);
+  }
+  stack.entries.push(entry);
+  assignMethod(target, key, entry.wrapper, stack.preserveDescriptor ? stack.baseDescriptor : undefined);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const index = stack.entries.indexOf(entry);
+    if (index < 0) return;
+    const wasTop = index === stack.entries.length - 1;
+    stack.entries.splice(index, 1);
+    entry.active = false;
+    if (stack.entries.length === 0) {
+      if (wasTop && Object.is(ownValue(target, key), entry.wrapper)) restoreOwn(target, key, stack.baseDescriptor);
+      stackMap.delete(key);
+      if (stackMap.size === 0) methodStacks.delete(target);
+      return;
+    }
+    if (!wasTop) return;
+    const next = stack.entries.at(-1);
+    if (next && Object.is(ownValue(target, key), entry.wrapper)) {
+      assignMethod(target, key, next.wrapper, stack.preserveDescriptor ? stack.baseDescriptor : undefined);
+    }
+  };
+}
+
 /** Replace a prototype/object method, preserving its descriptor and restoring only our wrapper. */
 function replaceMethod<This, Args extends unknown[], Result>(
   target: object,
   key: PropertyKey,
   wrap: (original: (this: This, ...args: Args) => Result) => (this: This, ...args: Args) => Result,
 ): () => void {
-  const descriptor = Object.getOwnPropertyDescriptor(target, key);
-  const original: unknown = Reflect.get(target, key);
-  if (typeof original !== "function") throw new TypeError(`host: ${String(key)} is not a method`);
-  if (descriptor && (!("value" in descriptor) || !descriptor.writable)) throw new TypeError(`host: ${String(key)} is not a writable method`);
-  const wrapper = wrap(original as (this: This, ...args: Args) => Result);
-  assignMethod(target, key, wrapper, descriptor);
-  let restored = false;
-  return () => {
-    if (restored) return;
-    restored = true;
-    if (Object.is(ownValue(target, key), wrapper)) restoreOwn(target, key, descriptor);
-  };
+  return installMethodPatch(
+    target,
+    key,
+    (original) => wrap(original as unknown as (this: This, ...args: Args) => Result) as unknown as Method,
+    {
+      preserveDescriptor: true,
+      validate() {
+        const descriptor = Object.getOwnPropertyDescriptor(target, key);
+        const original: unknown = Reflect.get(target, key);
+        if (typeof original !== "function") throw new TypeError(`host: ${String(key)} is not a method`);
+        if (descriptor && (!("value" in descriptor) || !descriptor.writable)) throw new TypeError(`host: ${String(key)} is not a writable method`);
+      },
+    },
+  );
 }
 
 export interface ComponentMethodPatch {
@@ -212,19 +375,40 @@ export interface ComponentMethodPatch {
 /** Wrap a component's render and mouse methods, preserving its descriptors. */
 export function patchComponentMethods(target: Container, patch: ComponentMethodPatch, unsupported: () => Error): () => void {
   if (!Object.isExtensible(target)) throw unsupported();
-  const renderDescriptor = Object.getOwnPropertyDescriptor(target, "render");
-  const mouseDescriptor = Object.getOwnPropertyDescriptor(target, "handleMouse");
-  if ((renderDescriptor && !renderDescriptor.configurable) || (mouseDescriptor && !mouseDescriptor.configurable)) throw unsupported();
-  const render = patch.render(Reflect.get<Container, "render">(target, "render"));
-  const handleMouse = patch.handleMouse(Reflect.get<Container, "handleMouse">(target, "handleMouse"));
-  assignMethod(target, "render", render);
-  assignMethod(target, "handleMouse", handleMouse);
-  let restored = false;
+  const validate = (key: "render" | "handleMouse") => () => {
+    if (!Object.isExtensible(target)) throw unsupported();
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (descriptor && !descriptor.configurable) throw unsupported();
+    const method: unknown = Reflect.get(target, key);
+    if (typeof method !== "function") throw unsupported();
+  };
+  const validateRender = validate("render");
+  const validateMouse = validate("handleMouse");
+  validateRender();
+  validateMouse();
+  const disposers: (() => void)[] = [];
+  try {
+    disposers.push(installMethodPatch(
+      target,
+      "render",
+      (original) => patch.render(original as unknown as Container["render"]) as unknown as Method,
+      { validate: validateRender, preserveDescriptor: false },
+    ));
+    disposers.push(installMethodPatch(
+      target,
+      "handleMouse",
+      (original) => patch.handleMouse(original as unknown as Container["handleMouse"]) as unknown as Method,
+      { validate: validateMouse, preserveDescriptor: false },
+    ));
+  } catch (error) {
+    for (const dispose of disposers) dispose();
+    throw error;
+  }
+  let disposed = false;
   return () => {
-    if (restored) return;
-    restored = true;
-    if (Object.is(ownValue(target, "render"), render)) restoreOwn(target, "render", renderDescriptor);
-    if (Object.is(ownValue(target, "handleMouse"), handleMouse)) restoreOwn(target, "handleMouse", mouseDescriptor);
+    if (disposed) return;
+    disposed = true;
+    for (const dispose of disposers) dispose();
   };
 }
 
@@ -369,11 +553,10 @@ export type DockMountListener = (tui: TuiAltScreen, root: Component) => Componen
 export type DockRenderListener = (tui: TuiMainScreen, width: number, render: Component["render"]) => readonly string[];
 
 function listenerFor<L>(listeners: Map<Component, L>, tui: TUI, root?: Component): L | undefined {
-  const editor = findEditorChild(tui);
-  const direct = editor ? listeners.get(editor) : undefined;
-  if (direct) return direct;
+  // Renderers run every frame; resolve the listener from direct children before touching layout metadata.
   for (const child of tui.children) {
-    if (listeners.has(child)) return listeners.get(child);
+    const direct = listeners.get(child);
+    if (direct) return direct;
   }
   if (!root) return undefined;
   const seen = new Set<Component>();
