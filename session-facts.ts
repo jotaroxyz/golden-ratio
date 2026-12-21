@@ -142,11 +142,11 @@ export class SessionFacts implements SessionGuard {
     track(pi.on("session_shutdown", (_event, ctx) => this.handleSessionShutdown(ctx)));
     track(pi.on("input", (event) => {
       if (this.active && event.source !== "extension") this.lastActivity = Date.now();
-      void this.emit("input", { source: event.source });
+      return this.emit("input", { source: event.source });
     }));
     track(pi.on("before_agent_start", (event, ctx) => {
       this.syncContext(ctx);
-      void this.emit("before_agent_start", { messageType: event.messageType, ctx });
+      return this.emit("before_agent_start", { messageType: event.messageType, ctx });
     }));
     track(pi.on("agent_start", (_event, ctx) => {
       this.syncContext(ctx);
@@ -164,12 +164,12 @@ export class SessionFacts implements SessionGuard {
     }));
     track(pi.on("turn_end", (_event, ctx) => {
       this.syncContext(ctx);
-      void this.emit("turn_end", { ctx });
+      return this.emit("turn_end", { ctx });
     }));
     track(pi.on("message_end", (event) => {
       if (event.message.role !== "assistant") return;
       this.failed = event.message.stopReason === "error";
-      void this.emit("message_end", { role: event.message.role, stopReason: event.message.stopReason });
+      return this.emit("message_end", { role: event.message.role, stopReason: event.message.stopReason });
     }));
     track(pi.on("session_compact_failed", (event) => {
       if (!event.willRetry && !event.aborted) this.failed = true;

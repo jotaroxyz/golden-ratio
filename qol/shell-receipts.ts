@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { contributeToolLabels, type ToolLabel, type ToolLabelProvider } from "../tool-labels.ts";
 import { createRegistry } from "../registry.ts";
-import { summarizeShellEdit } from "./shell-edits.ts";
+import { summarizeShellEdit, type ShellEditSummary } from "./shell-edits.ts";
 import { singleLine } from "../tui/text.ts";
 
 export const SHELL_RECEIPTS = "golden-ratio:shell-receipts";
@@ -53,7 +53,12 @@ export function registerShellEditCounts(pi: ExtensionAPI, enabled: () => boolean
     if (typeof command !== "string") return undefined;
     const previous = cache.get(args);
     if (previous?.command === command) return previous;
-    const summary = summarizeShellEdit(command);
+    let summary: ShellEditSummary | undefined;
+    try {
+      summary = summarizeShellEdit(command);
+    } catch {
+      summary = undefined;
+    }
     const receipt: ShellEditReceipt | undefined = summary
       ? { kind: "edit", tool: name, path: summary.path, added: summary.added, removed: summary.removed }
       : undefined;

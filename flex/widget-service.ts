@@ -54,7 +54,20 @@ export class WidgetService {
 
   private async start(port: number, key: string, generation: number): Promise<WidgetStartResult> {
     try {
-      const server = await startWidgetServer({ port, key });
+      const server = await startWidgetServer({
+        port,
+        key,
+        onError: (error) => {
+          if (generation !== this.generation) return;
+          const message = error instanceof Error ? error.message : String(error);
+          this.widgetError = message;
+          if (message !== this.reportedWidgetError) {
+            this.reportedWidgetError = message;
+            this.deps.reportError(new Error(`widget endpoint: ${message}`));
+          }
+          this.stop();
+        },
+      });
       if (generation !== this.generation) {
         server.close();
         return { started: false, ready: false };

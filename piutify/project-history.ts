@@ -7,14 +7,32 @@ import { directoryPath, hash, isProjectMetadata, text, type ProjectMetadata } fr
 
 const entries = (path: string) => readdir(path, { withFileTypes: true }).catch(() => []);
 
+async function mapLimited<T, R>(items: readonly T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await run(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+  return results;
+}
+
 async function historical(directory: string): Promise<ProjectMetadata | undefined> {
-  let newest: { file: string; updatedAt: number } | undefined;
-  for (const entry of await entries(directory)) {
-    if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-    const file = join(directory, entry.name);
+  const files = (await entries(directory))
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+    .map((entry) => join(directory, entry.name));
+  const stats = await mapLimited(files, 16, async (file) => {
     const info = await stat(file).catch(() => undefined);
-    if (info?.isFile() && (!newest || info.mtimeMs > newest.updatedAt
-      || (info.mtimeMs === newest.updatedAt && file > newest.file))) newest = { file, updatedAt: info.mtimeMs };
+    return info?.isFile() ? { file, updatedAt: info.mtimeMs } : undefined;
+  });
+  let newest: { file: string; updatedAt: number } | undefined;
+  for (const candidate of stats) {
+    if (!candidate) continue;
+    if (!newest || candidate.updatedAt > newest.updatedAt
+      || (candidate.updatedAt === newest.updatedAt && candidate.file > newest.file)) newest = candidate;
   }
   if (!newest) return undefined;
   try {
@@ -43,9 +61,9 @@ export interface HistoryBootstrapOptions {
 
 export async function bootstrapHistory(options: HistoryBootstrapOptions): Promise<void> {
   const { root, historyRoot, childrenRoot } = options;
-  for (const entry of await entries(join(root, "projects"))) {
-    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-    const value = await readCachedJsonFile(join(root, "projects", entry.name), isProjectMetadata);
+  const stored = (await entries(join(root, "projects"))).filter((entry) => entry.isFile() && entry.name.endsWith(".json"));
+  const metadata = await mapLimited(stored, 16, (entry) => readCachedJsonFile(join(root, "projects", entry.name), isProjectMetadata));
+  for (const value of metadata) {
     if (value) options.remember({ cwd: value.cwd, file: value.file, updatedAt: value.updatedAt });
   }
   const directories = new Map<string, string>();
@@ -56,11 +74,11 @@ export async function bootstrapHistory(options: HistoryBootstrapOptions): Promis
     }
   }
   for (const directory of options.directories) directories.set(projectKey(directory), directory);
-  for (const [id, directory] of directories) {
-    if (id === childrenRoot || id.startsWith(`${childrenRoot}/`)) continue;
-    const metadata = await historical(directory);
-    if (metadata && options.remember(metadata)) {
-      await writeJsonFile(join(root, "projects", `${hash(projectKey(metadata.cwd))}.json`), metadata).catch(() => {});
+  const discovered = [...directories].filter(([id]) => id !== childrenRoot && !id.startsWith(`${childrenRoot}/`));
+  const found = await mapLimited(discovered, 8, async ([, directory]) => historical(directory));
+  for (const value of found) {
+    if (value && options.remember(value)) {
+      await writeJsonFile(join(root, "projects", `${hash(projectKey(value.cwd))}.json`), value).catch(() => {});
     }
   }
 }

@@ -40,6 +40,7 @@ export class SessionService {
   private cadenceTimer?: NodeJS.Timeout;
   private cadenceTicks = 0;
   private animationTimer?: NodeJS.Timeout;
+  private configRefreshAt = 0;
   private usageKey?: string;
   private usageLabel = "";
   private sidebarUsageKey?: string;
@@ -48,25 +49,30 @@ export class SessionService {
   private readonly offs: (() => void)[] = [];
 
   readonly reportError = (error: unknown): void => {
-    const message = String(error);
+    let message: string;
+    try { message = String(error); } catch { message = "unknown error"; }
     if (!this.currentContext || message === this.reportedError) return;
     this.reportedError = message;
-    this.currentContext.ui.notify(`piutify: ${message}`, "warning");
+    try { this.currentContext.ui.notify(`piutify: ${message}`, "warning"); } catch { /* a stale host context cannot be reported to. */ }
   };
 
   constructor(private readonly deps: SessionServiceDeps) {
     this.editor = new EditorService(() => this.getRenderTheme());
     const { facts } = deps;
     const refresh = (): void => {
-      this.refreshSidebarView();
-      deps.terminal.requestRender();
+      try {
+        this.refreshSidebarView();
+        deps.terminal.requestRender();
+      } catch (error) { this.reportError(error); }
     };
     this.offs.push(
-      facts.on("session_start", ({ ctx }) => this.start(ctx)),
+      facts.on("session_start", ({ ctx }) => this.start(ctx).catch(this.reportError)),
       facts.on("agent_start", ({ ctx }) => {
-        if (!facts.snapshot().tracking) return;
-        void deps.projects.update("running", ctx).catch(this.reportError);
-        refresh();
+        try {
+          if (!facts.snapshot().tracking) return;
+          void deps.projects.update("running", ctx).catch(this.reportError);
+          refresh();
+        } catch (error) { this.reportError(error); }
       }),
       facts.on("turn_start", () => {
         if (!facts.snapshot().tracking) return;
@@ -76,15 +82,19 @@ export class SessionService {
       facts.on("model_select", () => { refresh(); }),
       facts.on("thinking_level_select", () => { refresh(); }),
       facts.on("session_info_changed", ({ ctx }) => {
-        if (!facts.snapshot().tracking || !ctx) return;
-        void deps.projects.enter(ctx).catch(this.reportError);
+        try {
+          if (!facts.snapshot().tracking || !ctx) return;
+          void deps.projects.enter(ctx).catch(this.reportError);
+        } catch (error) { this.reportError(error); }
       }),
       facts.on("agent_settled", async ({ outcome, ctx }: SessionFactEvents["agent_settled"]) => {
-        if (!facts.snapshot().tracking) return;
-        await deps.projects.update(outcome, ctx).catch(this.reportError);
-        refresh();
-        await this.pollProjects().catch(this.reportError);
-        deps.terminal.requestRender();
+        try {
+          if (!facts.snapshot().tracking) return;
+          await deps.projects.update(outcome, ctx).catch(this.reportError);
+          refresh();
+          await this.pollProjects().catch(this.reportError);
+          deps.terminal.requestRender();
+        } catch (error) { this.reportError(error); }
       }),
       facts.on("session_shutdown", () => this.cleanup()),
     );
@@ -115,7 +125,7 @@ export class SessionService {
       this.deps.projects.reopen();
       await this.deps.projects.enter(ctx).catch(this.reportError);
       this.tracker = new SessionTracker(this.deps.pi, this.reportError, this.deps.facts);
-      this.disposers.push(installCollapsedToolImages(() => this.deps.config.get().toolPreviews));
+      this.disposers.push(installCollapsedToolImages(() => this.deps.config.cached().toolPreviews));
       this.disposers.push(installThinkingPanels(() => this.getRenderTheme()));
       this.disposers.push(installUserPrompts(() => this.getRenderTheme(), () => this.currentContext?.sessionManager.getBranch() ?? []));
       ctx.ui.setHeader((tui) => {
@@ -137,7 +147,7 @@ export class SessionService {
         return footer;
       });
       await this.deps.terminal.install(ctx.ui.theme);
-      this.editor.apply(ctx, this.deps.config.get().minimalPrompt);
+      this.editor.apply(ctx, this.deps.config.cached().minimalPrompt);
       const tui = this.deps.terminal.tui;
       if (tui) {
         // Resolve slots before the compact dock replaces the fullscreen root with the sidebar wrapper.
@@ -149,7 +159,7 @@ export class SessionService {
         }));
         for (const component of [slots.document, slots.pending]) {
           this.disposers.push(installConversationColumn(component, () => {
-            const config = this.deps.config.get();
+            const config = this.deps.config.cached();
             return config.centerConversation ? config.conversationWidth : undefined;
           }));
         }
@@ -160,7 +170,7 @@ export class SessionService {
       ctx.ui.setHiddenThinkingLabel("Thought");
     } catch (error) {
       await this.cleanup();
-      ctx.ui.notify(`piutify: ${String(error)}`, "error");
+      try { ctx.ui.notify(`piutify: ${String(error)}`, "error"); } catch { /* the host context may already be gone. */ }
     }
   }
 
@@ -176,15 +186,19 @@ export class SessionService {
     if (!this.deps.config.get().sidebar || !this.currentContext) {
       this.deps.sidebar.unfocus();
     } else {
-      this.refreshSidebarView();
+      try {
+        this.refreshSidebarView();
+      } catch (error) { this.reportError(error); }
       void this.pollProjects().catch(this.reportError);
       this.cadenceTimer = setInterval(() => {
-        if (!this.deps.sidebar.visible()) return;
-        if (this.deps.facts.snapshot().working) {
-          this.refreshSidebarView();
-          this.deps.terminal.requestRender();
-        }
-        if (++this.cadenceTicks % 2 === 0) void this.pollProjects().catch(this.reportError);
+        try {
+          if (!this.deps.sidebar.visible()) return;
+          if (this.deps.facts.snapshot().working) {
+            this.refreshSidebarView();
+            this.deps.terminal.requestRender();
+          }
+          if (++this.cadenceTicks % 2 === 0) void this.pollProjects().catch(this.reportError);
+        } catch (error) { this.reportError(error); }
       }, 1000);
       this.cadenceTimer.unref();
     }
@@ -211,19 +225,25 @@ export class SessionService {
     clearInterval(this.animationTimer);
     this.cadenceTimer = undefined;
     this.animationTimer = undefined;
-    this.tracker?.dispose();
+    this.cadenceTicks = 0;
+    try { this.tracker?.dispose(); } catch { /* teardown must still release every other resource. */ }
     this.tracker = undefined;
-    this.deps.sidebar.cleanup();
-    if (this.currentContext) this.renderTheme = this.currentContext.ui.theme;
+    try { this.deps.sidebar.cleanup(); } catch { /* teardown must still release every other resource. */ }
+    try {
+      if (this.currentContext) this.renderTheme = this.currentContext.ui.theme;
+    } catch { /* retain the last usable render theme. */ }
     this.currentContext = undefined;
-    this.footer?.dispose();
+    try { this.footer?.dispose(); } catch { /* teardown must still release every other resource. */ }
     this.footer = undefined;
     this.footerData = undefined;
-    for (const dispose of this.disposers.splice(0)) dispose();
-    this.deps.terminal.cleanup();
+    const disposers = this.disposers.splice(0);
+    for (const dispose of disposers) {
+      try { dispose(); } catch { /* keep restoring the remaining seams. */ }
+    }
+    try { this.deps.terminal.cleanup(); } catch { /* teardown must still release every other resource. */ }
     this.editor.reset();
     this.resetViewCaches();
-    await this.deps.projects.close();
+    try { await this.deps.projects.close(); } catch (error) { this.reportError(error); }
   }
 
   async dispose(): Promise<void> {
@@ -317,14 +337,22 @@ export class SessionService {
 
   private startAnimation(): void {
     clearInterval(this.animationTimer);
+    this.configRefreshAt = 0;
     this.animationTimer = setInterval(() => {
-      const ctx = this.currentContext;
-      if (!ctx || ctx.isIdle()) return;
-      if (this.deps.sidebar.visible()) {
-        this.deps.sidebar.animate();
-        return;
-      }
-      this.footer?.tick();
+      try {
+        const now = Date.now();
+        if (now - this.configRefreshAt >= 1000) {
+          this.configRefreshAt = now;
+          this.deps.config.get();
+        }
+        const ctx = this.currentContext;
+        if (!ctx || ctx.isIdle()) return;
+        if (this.deps.sidebar.visible()) {
+          this.deps.sidebar.animate();
+          return;
+        }
+        this.footer?.tick();
+      } catch (error) { this.reportError(error); }
     }, 80);
     this.animationTimer.unref();
   }

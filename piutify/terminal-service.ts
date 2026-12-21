@@ -26,11 +26,11 @@ export class TerminalService {
   }
 
   requestRender(): void {
-    this.activeTui?.requestRender();
+    try { this.activeTui?.requestRender(); } catch { /* a torn-down renderer cannot take the host down. */ }
   }
 
   invalidate(): void {
-    this.activeTui?.invalidate();
+    try { this.activeTui?.invalidate(); } catch { /* a torn-down renderer cannot take the host down. */ }
   }
 
   async install(theme: Theme): Promise<void> {
@@ -46,11 +46,12 @@ export class TerminalService {
   }
 
   cleanup(): void {
-    this.activeTui?.invalidate();
-    if (this.restore) {
-      this.restore();
-      process.off("exit", this.restore);
-      this.restore = undefined;
+    try { this.activeTui?.invalidate(); } catch { /* teardown must still restore the terminal. */ }
+    const restore = this.restore;
+    this.restore = undefined;
+    if (restore) {
+      process.off("exit", restore);
+      try { restore(); } catch { /* terminal restoration is best effort during teardown. */ }
     }
     this.canvasInstance = undefined;
     this.activeTui = undefined;

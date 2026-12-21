@@ -67,12 +67,10 @@ export function createBackgroundJobs(): BackgroundJobs {
       return [...jobs.values()].map((job) => ({ ...job, members: [...job.members] }));
     },
     killAll() {
+      if (jobs.size === 0) return 0;
       prune();
       let killed = 0;
-      for (const job of jobs.values()) {
-        const live = liveMembers(job);
-        if (live.length > 0) killed += killVerified(job, live);
-      }
+      for (const job of jobs.values()) killed += killVerified(job, job.members);
       jobs.clear();
       return killed;
     },
@@ -80,9 +78,7 @@ export function createBackgroundJobs(): BackgroundJobs {
       prune();
       for (const [pgid, job] of jobs) {
         if (!job.members.some((member) => member.pid === pid)) continue;
-        const live = liveMembers(job);
-        if (!live.some((member) => member.pid === pid)) return undefined;
-        const killed = killVerified(job, live);
+        const killed = killVerified(job, job.members);
         jobs.delete(pgid);
         return killed;
       }

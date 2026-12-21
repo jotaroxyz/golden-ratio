@@ -46,6 +46,11 @@ export class PiutifyConfigStore {
 
   constructor(private readonly notifyError?: (error: unknown) => void) {}
 
+  /** Last loaded value for render and input hot paths; refreshed by get(), load(), updates, and the session cadence. */
+  cached(): PiutifyConfig {
+    return this.value;
+  }
+
   /** Live read through the shared config snapshot: external edits are visible without a restart. */
   get(): PiutifyConfig {
     try {

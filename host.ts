@@ -488,8 +488,16 @@ const mountRegistry = hookRegistry<DockMountListener>((listeners) => {
     return replaceMethod<TuiAltScreen, [Component | undefined], void>(prototype, "setLayoutRoot", (original) =>
       function (this: TuiAltScreen, root: Component | undefined) {
         if (root) {
-          const listener = listenerFor(listeners, this, root);
-          if (listener) root = listener(this, root);
+          let listener: DockMountListener | undefined;
+          try {
+            listener = listenerFor(listeners, this, root);
+            if (listener) root = listener(this, root);
+          } catch {
+            // A layout the watcher cannot consume must not abort a host renderer switch.
+            // A fresh renderer still needs the native root; an existing root is kept intact.
+            if (layoutRoot(this) === undefined) original.call(this, root);
+            return;
+          }
         }
         original.call(this, root);
       });
@@ -509,8 +517,11 @@ const renderRegistry = hookRegistry<DockRenderListener>((listeners) => {
   try {
     return replaceMethod<TuiMainScreen, [number], readonly string[]>(prototype, "render", (original) =>
       function (this: TuiMainScreen, width: number) {
-        const listener = listenerFor(listeners, this);
-        return listener ? listener(this, width, original) : original.call(this, width);
+        try {
+          const listener = listenerFor(listeners, this);
+          if (listener) return listener(this, width, original);
+        } catch { /* a render listener failure falls back to the native renderer. */ }
+        return original.call(this, width);
       }, () => ({ configurable: true, writable: true }));
   } catch {
     return () => {};
@@ -526,11 +537,18 @@ let promptBuilder: Promise<PromptBuilder> | undefined;
 
 /** pi does not export its section renderer through the extension API. */
 export async function nativePromptSections(options: BuildSystemPromptOptions): Promise<Record<string, string>> {
-  promptBuilder ??= import(pathToFileURL(join(getPackageDir(), "dist/core/system-prompt.js")).href).then((module: unknown) => {
-    if (module === null || typeof module !== "object" || !("buildSystemPromptSections" in module) || typeof module.buildSystemPromptSections !== "function") {
-      throw new Error("this Pi version does not expose its native prompt section renderer");
-    }
-    return module as PromptBuilder;
-  });
-  return (await promptBuilder).buildSystemPromptSections(options);
+  let builder = promptBuilder;
+  if (!builder) {
+    builder = import(pathToFileURL(join(getPackageDir(), "dist/core/system-prompt.js")).href).then((module: unknown) => {
+      if (module === null || typeof module !== "object" || !("buildSystemPromptSections" in module) || typeof module.buildSystemPromptSections !== "function") {
+        throw new Error("this Pi version does not expose its native prompt section renderer");
+      }
+      return module as PromptBuilder;
+    });
+    promptBuilder = builder;
+    void builder.catch(() => {
+      if (promptBuilder === builder) promptBuilder = undefined;
+    });
+  }
+  return (await builder).buildSystemPromptSections(options);
 }

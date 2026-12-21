@@ -14,6 +14,7 @@ const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const EXIT_OUTPUT_GRACE_MS = 100;
 const SIGINT_GRACE_MS = 2000;
 const POLL_INTERVAL_MS = 50;
+const MAX_POLL_INTERVAL_MS = 250;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
 
@@ -88,8 +89,17 @@ function scanProcessGroup(groupPid: number): ProcessMember[] {
   return members;
 }
 
+function processGroupExists(groupPid: number): boolean {
+  try {
+    process.kill(-groupPid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 function scanSurvivors(groupPid: number, command: string): BackgroundJob | undefined {
-  if (process.platform !== "linux") return undefined;
+  if (process.platform !== "linux" || !processGroupExists(groupPid)) return undefined;
   const members: SurvivingProcess[] = [];
   forEachGroupMember(groupPid, (pid, stat) => {
     if (stat.state === "Z") return;
@@ -146,7 +156,9 @@ async function terminateProcessGroup(groupPid: number): Promise<void> {
     // The group already exited.
   }
   const deadline = Date.now() + SIGINT_GRACE_MS;
+  let pollInterval = POLL_INTERVAL_MS;
   for (;;) {
+    if (!processGroupExists(groupPid)) return;
     const foreground = scanProcessGroup(groupPid).filter((member) =>
       member.state !== "Z" && !isBackgroundJob(groupPid, member));
     if (foreground.length === 0) return;
@@ -155,7 +167,8 @@ async function terminateProcessGroup(groupPid: number): Promise<void> {
       for (const member of foreground) killForegroundMember(groupPid, member);
       return;
     }
-    await sleep(Math.min(POLL_INTERVAL_MS, remaining));
+    await sleep(Math.min(pollInterval, remaining));
+    pollInterval = Math.min(pollInterval * 2, MAX_POLL_INTERVAL_MS);
   }
 }
 
@@ -298,6 +311,10 @@ export function createBashqolOperations(options: BashqolOperationsOptions = {}):
       if (trackedPid !== undefined) tracker.trackDetachedChildPid(trackedPid);
       const stdout = child.stdout;
       const stderr = child.stderr;
+      const ignoreStreamError = () => {};
+      child.on("error", ignoreStreamError);
+      stdout.on("error", ignoreStreamError);
+      stderr.on("error", ignoreStreamError);
       const onRaw = (data: Buffer) => { forward(data); };
       stdout.on("data", onRaw);
       stderr.on("data", onRaw);
@@ -358,7 +375,6 @@ export function createBashqolOperations(options: BashqolOperationsOptions = {}):
           stream.off("data", onRaw);
           if (stream.destroyed || stream.readableEnded) continue;
           // A surviving background job may keep writing: drain its pipe instead of breaking it.
-          stream.on("error", () => {});
           stream.on("data", () => {});
           (stream as { unref?: () => void }).unref?.();
         }

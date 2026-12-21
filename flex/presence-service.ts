@@ -75,17 +75,21 @@ export class PresenceService {
     const existing = this.client;
     if (existing) return existing;
     const created = new DiscordPresence(() => {
-      const presence = this.client;
-      this.setPresenceState(presence?.state ?? "off", presence?.error ?? "");
-      // The status callback only warns on a new error; reconnect attempts stay quiet.
-      if (presence?.state === "connected") {
-        this.reportedPresenceError = "";
-        return;
+      try {
+        const presence = this.client;
+        this.setPresenceState(presence?.state ?? "off", presence?.error ?? "");
+        // The status callback only warns on a new error; reconnect attempts stay quiet.
+        if (presence?.state === "connected") {
+          this.reportedPresenceError = "";
+          return;
+        }
+        const error = presence?.state === "error" ? presence.error : undefined;
+        if (!error || error === this.reportedPresenceError) return;
+        this.reportedPresenceError = error;
+        this.deps.notify(`discord presence: ${error}`);
+      } catch (error) {
+        this.deps.reportError(error);
       }
-      const error = presence?.state === "error" ? presence.error : undefined;
-      if (!error || error === this.reportedPresenceError) return;
-      this.reportedPresenceError = error;
-      this.deps.notify(`discord presence: ${error}`);
     });
     this.client = created;
     return created;

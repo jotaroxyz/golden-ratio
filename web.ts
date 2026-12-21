@@ -232,7 +232,11 @@ export function withLoopbackAuth(
 			});
 		}
 	}
-	return (req, res) => { void serve(req, res); };
+	return (req, res) => {
+		void serve(req, res).catch(() => {
+			try { res.destroy(); } catch { /* the socket is already gone. */ }
+		});
+	};
 }
 
 export type PanelRoute = (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void> | void;

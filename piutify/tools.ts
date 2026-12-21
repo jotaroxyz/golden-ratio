@@ -132,36 +132,46 @@ class Preview implements Component {
   set focused(value: boolean) { if (this.child && "focused" in this.child) this.child.focused = value; }
   get wantsKeyRelease(): boolean { return this.child?.wantsKeyRelease ?? false; }
   get capturesViewportInput(): boolean { return this.child?.capturesViewportInput ?? false; }
-  handleInput(data: string): void { this.child?.handleInput?.(data); }
+  handleInput(data: string): void {
+    try { this.child?.handleInput?.(data); } catch { /* a failing downstream tool renderer cannot crash input. */ }
+  }
 
   handleMouse(event: TuiMouseEvent) {
-    const bounds = this.childBounds;
-    if (event.x < bounds.x || event.x >= bounds.x + bounds.width || event.y < bounds.y || event.y >= bounds.y + bounds.height) return undefined;
-    return this.child?.handleMouse?.({ ...event, x: event.x - bounds.x, y: event.y - bounds.y, width: bounds.width, height: bounds.height });
+    try {
+      const bounds = this.childBounds;
+      if (event.x < bounds.x || event.x >= bounds.x + bounds.width || event.y < bounds.y || event.y >= bounds.y + bounds.height) return undefined;
+      return this.child?.handleMouse?.({ ...event, x: event.x - bounds.x, y: event.y - bounds.y, width: bounds.width, height: bounds.height });
+    } catch { return undefined; }
   }
 
   render(width: number): string[] {
     width = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
     if (!width) return [];
     if (this.cachedWidth === width && this.cachedLines) return this.cachedLines;
-    const padding = Number.isFinite(this.context.outputPad) ? Math.max(0, Math.floor(this.context.outputPad)) : 0;
-    const pad = Math.min(padding, Math.floor((width - 1) / 2));
-    const available = width - pad * 2;
-    const indent = Math.min(4, available - 1);
-    const bodyWidth = available - indent;
-    const prefix = " ".repeat(pad) + this.theme.fg("dim", this.theme.fg("accent", "  │ ".slice(0, indent)));
-    const lines = this.context.expanded ? this.draw(bodyWidth) : [];
-    const header = this.header ? [" ".repeat(pad) + truncateToWidth(this.header(), available, "…")] : [];
-    this.childBounds = { x: pad + indent, y: header.length + 1, width: bodyWidth, height: lines.length };
-    this.cachedWidth = width;
-    this.cachedLines = lines.length ? [...header, "", ...lines.map((line) => prefix + (hasImageSequence(line) ? line : truncateToWidth(line, bodyWidth, "…")))] : header;
-    return this.cachedLines;
+    try {
+      const padding = Number.isFinite(this.context.outputPad) ? Math.max(0, Math.floor(this.context.outputPad)) : 0;
+      const pad = Math.min(padding, Math.floor((width - 1) / 2));
+      const available = width - pad * 2;
+      const indent = Math.min(4, available - 1);
+      const bodyWidth = available - indent;
+      const prefix = " ".repeat(pad) + this.theme.fg("dim", this.theme.fg("accent", "  │ ".slice(0, indent)));
+      const lines = this.context.expanded ? this.draw(bodyWidth) : [];
+      const header = this.header ? [" ".repeat(pad) + truncateToWidth(this.header(), available, "…")] : [];
+      this.childBounds = { x: pad + indent, y: header.length + 1, width: bodyWidth, height: lines.length };
+      this.cachedWidth = width;
+      this.cachedLines = lines.length ? [...header, "", ...lines.map((line) => prefix + (hasImageSequence(line) ? line : truncateToWidth(line, bodyWidth, "…")))] : header;
+      return this.cachedLines;
+    } catch {
+      this.cachedWidth = width;
+      this.cachedLines = [];
+      return this.cachedLines;
+    }
   }
 
   invalidate(): void {
     this.cachedWidth = undefined;
     this.cachedLines = undefined;
-    this.child?.invalidate();
+    try { this.child?.invalidate(); } catch { /* invalidation is best effort. */ }
   }
 }
 
@@ -171,7 +181,14 @@ function preview(context: RenderContext, theme: Theme, draw: Preview["draw"], he
   let child: Component | undefined;
   try { if (render) child = component.downstream = render(component.downstream); }
   catch { component.downstream = undefined; }
-  component.draw = child ? (width) => child.render(width) : draw;
+  component.draw = child ? (width) => {
+    try { return child.render(width); }
+    catch {
+      component.downstream = undefined;
+      component.child = undefined;
+      return draw(width);
+    }
+  } : draw;
   component.context = context;
   component.theme = theme;
   component.header = header;
@@ -180,11 +197,17 @@ function preview(context: RenderContext, theme: Theme, draw: Preview["draw"], he
   return component;
 }
 
+function provider<T>(read: () => T | undefined): T | undefined {
+  try { return read(); } catch { return undefined; }
+}
+
 // pi appends native images outside renderer slots and has no collapse-aware image option.
 export function installCollapsedToolImages(enabled: () => boolean): () => void {
   return patchToolUpdateDisplay((component, original) => {
     const { expanded, showImages } = toolDisplayState(component);
-    if (enabled() && !expanded) setToolShowImages(component, false);
+    let suppress: boolean;
+    try { suppress = enabled() && !expanded; } catch { suppress = false; }
+    if (suppress) setToolShowImages(component, false);
     try { original(); }
     finally { setToolShowImages(component, showImages); }
   });
@@ -195,8 +218,10 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
   let receiptFor: ShellReceiptProvider = () => undefined;
   const editCounts = new WeakMap<RenderContext["state"], string>();
   pi.on("session_start", () => {
-    labelFor = collectToolLabels(pi);
-    receiptFor = collectShellReceipts(pi);
+    try {
+      labelFor = collectToolLabels(pi);
+      receiptFor = collectShellReceipts(pi);
+    } catch { /* keep the built-in labels when a contributor cannot be collected. */ }
   });
   pi.registerToolRenderer((name, next) => {
     const downstream = next();
@@ -206,9 +231,10 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
         ...downstream,
         renderCall(args: unknown, theme, context: RenderContext) {
           const component = context.lastComponent instanceof NativeShellCall ? context.lastComponent : new NativeShellCall();
-          component.native = downstream?.renderCall?.(args, theme, { ...context, lastComponent: component.native });
-          const receipt = context.argsComplete && !context.expanded ? receiptFor(name, args) : undefined;
-          const label = !receipt && context.argsComplete && !context.expanded ? labelFor(name, args) : undefined;
+          try { component.native = downstream?.renderCall?.(args, theme, { ...context, lastComponent: component.native }); }
+          catch { component.native = undefined; }
+          const receipt = context.argsComplete && !context.expanded ? provider(() => receiptFor(name, args)) : undefined;
+          const label = !receipt && context.argsComplete && !context.expanded ? provider(() => labelFor(name, args)) : undefined;
           component.clear();
           if (receipt) component.addChild(new Text(receiptHeader(receipt, theme, context), 0, 0));
           else if (label) component.addChild(new Text(labelHeader(label, theme, context), 0, 0));
@@ -221,22 +247,26 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
     return {
       renderShell: "self",
       renderCall(args: unknown, theme, context: RenderContext) {
-        const receipt = context.argsComplete ? receiptFor(name, args) : undefined;
-        const label = !receipt && context.argsComplete ? labelFor(name, args) : undefined;
+        const receipt = context.argsComplete ? provider(() => receiptFor(name, args)) : undefined;
+        const label = !receipt && context.argsComplete ? provider(() => labelFor(name, args)) : undefined;
         const header = () => {
           if (receipt) return receiptHeader(receipt, theme, context);
           const glyph = statusGlyph(theme, context);
           const toolName = singleLine(label?.name ?? name) || "Tool";
           const detail = label ? singleLine(label.detail) : subject(name, args);
           if (!label && isShell(name)) return `${glyph} ${theme.fg("accent", detail)}`;
-          const counts = editCounts.get(context.state);
+          const counts = context.state && typeof context.state === "object" ? editCounts.get(context.state) : undefined;
           return `${glyph} ${theme.fg("accent", theme.bold(toolName))}${detail ? ` ${label ? colorCounts(detail, theme) : theme.fg("dim", detail)}` : ""}${counts ? ` ${colorCounts(counts, theme)}` : ""}`;
         };
-        return preview(context, theme, () => [], header, !builtin || context.expanded
-          ? (lastComponent) => downstream?.renderCall?.(args, theme, { ...context, lastComponent }) : undefined);
+        try {
+          return preview(context, theme, () => [], header, !builtin || context.expanded
+            ? (lastComponent) => downstream?.renderCall?.(args, theme, { ...context, lastComponent }) : undefined);
+        } catch {
+          return preview(context, theme, () => [], () => `${statusGlyph(theme, context)} ${theme.fg("accent", singleLine(name) || "Tool")}`);
+        }
       },
       renderResult(result: Result, options, theme, context: RenderContext) {
-        if (name === "edit") {
+        if (name === "edit" && context.state && typeof context.state === "object") {
           const diff: unknown = field(result.details, "diff");
           if (!context.isError && typeof diff === "string") {
             const added = diff.match(/^\+\s*\d+ /gm)?.length ?? 0;
@@ -244,7 +274,7 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
             editCounts.set(context.state, `+${added} -${removed}`);
           } else editCounts.delete(context.state);
         }
-        return preview(context, theme, (width) => {
+        try { return preview(context, theme, (width) => {
           const args: unknown = context.args;
           const content: unknown = result.content;
           const hasImage = Array.isArray(content) && content.some((block: unknown) => field(block, "type") === "image");
@@ -270,6 +300,9 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
           return rendered.flatMap((line) => wrapTextWithAnsi(line, width));
         }, undefined, !builtin || options.expanded
           ? (lastComponent) => downstream?.renderResult?.(result, options, theme, { ...context, lastComponent }) : undefined);
+        } catch {
+          return preview(context, theme, () => [], () => `${statusGlyph(theme, context)} ${theme.fg("accent", singleLine(name) || "Tool")}`);
+        }
       },
     };
   });

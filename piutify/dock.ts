@@ -46,21 +46,27 @@ export function installCompactDock(tui: TUI, sidebar?: { component: Component; e
     main: readonly string[]; side: readonly string[]; width: number; rows: number; lines: readonly string[];
   } | undefined;
   const unwatchRender = sidebar ? watchDockRender(editorContainer, (mounted, width, render) => {
-    const size = matches(mounted) && sidebar.enabled() ? sidebarWidth(width) : 0;
-    const main = render.call(mounted, width - size);
-    if (!size) return main;
-    const rows = mounted.terminal.rows;
-    const side = sidebar.component.render(size);
-    if (composition?.main === main && composition.side === side && composition.width === width && composition.rows === rows) {
-      return composition.lines;
+    try {
+      const size = matches(mounted) && sidebar.enabled() ? sidebarWidth(width) : 0;
+      const main = render.call(mounted, width - size);
+      if (!size) return main;
+      const rawRows = mounted.terminal.rows;
+      const rows = Number.isFinite(rawRows) ? Math.max(0, Math.floor(rawRows)) : main.length;
+      const side = sidebar.component.render(size);
+      if (composition?.main === main && composition.side === side && composition.width === width && composition.rows === rows) {
+        return composition.lines;
+      }
+      const lines = [...Array<string>(Math.max(0, rows - main.length)).fill(""), ...main];
+      const start = Math.max(0, lines.length - rows);
+      for (let row = 0; row < rows; row++) {
+        lines[start + row] = compositeTuiLine(lines[start + row] ?? "", side[row] ?? "", width - size, size, width);
+      }
+      composition = { main, side, width, rows, lines };
+      return lines;
+    } catch {
+      composition = undefined;
+      try { return render.call(mounted, width); } catch { return []; }
     }
-    const lines = [...Array<string>(Math.max(0, rows - main.length)).fill(""), ...main];
-    const start = Math.max(0, lines.length - rows);
-    for (let row = 0; row < rows; row++) {
-      lines[start + row] = compositeTuiLine(lines[start + row] ?? "", side[row] ?? "", width - size, size, width);
-    }
-    composition = { main, side, width, rows, lines };
-    return lines;
   }) : () => {};
   let unwatchMount: () => void;
   try {
@@ -89,37 +95,47 @@ export function installCompactDock(tui: TUI, sidebar?: { component: Component; e
   const restoreAbove = patchComponentMethods(above, {
     render: (render) => (width) => {
       const lines = render.call(above, width);
-      if (!hasLeadingSpacer(above, width)) return lines;
-      if (lines !== source) {
-        source = lines;
-        compact = lines.slice(1);
-      }
-      return compact;
+      try {
+        if (!hasLeadingSpacer(above, width)) return lines;
+        if (lines !== source) {
+          source = lines;
+          compact = lines.slice(1);
+        }
+        return compact;
+      } catch { return lines; }
     },
     handleMouse: (handleMouse) => (event) => {
-      if (event.y < 0 || event.y >= event.height) return;
-      const offset = hasLeadingSpacer(above, event.width) ? 1 : 0;
-      return handleMouse.call(above, { ...event, y: event.y + offset, height: event.height + offset });
+      try {
+        if (event.y < 0 || event.y >= event.height) return;
+        const offset = hasLeadingSpacer(above, event.width) ? 1 : 0;
+        return handleMouse.call(above, { ...event, y: event.y + offset, height: event.height + offset });
+      } catch {
+        try { return handleMouse.call(above, event); } catch { return undefined; }
+      }
     },
   }, unsupported);
   if (editor) compactEditor(editor);
   if (sidebar && isViewportTUI(tui) && isStackRoot(nativeRoot)) tui.setLayoutRoot(nativeRoot);
-  tui.requestRender();
+  try { tui.requestRender(); } catch { /* a stopped renderer cannot block installation cleanup. */ }
 
   let restored = false;
   return () => {
     if (restored) return;
     restored = true;
-    unwatchMount();
-    unwatchRender();
+    try { unwatchMount(); } catch { /* keep releasing the remaining seams. */ }
+    try { unwatchRender(); } catch { /* keep releasing the remaining seams. */ }
     for (const [mounted, { native, wrapper }] of roots) {
-      if (layoutRoot(mounted) === wrapper) mounted.setLayoutRoot(native);
+      try {
+        if (layoutRoot(mounted) === wrapper) mounted.setLayoutRoot(native);
+      } catch { /* continue restoring other mounted roots. */ }
     }
     roots.clear();
     composition = undefined;
-    restoreAbove();
-    for (const restore of minSizes.values()) restore();
+    try { restoreAbove(); } catch { /* keep releasing the remaining seams. */ }
+    for (const restore of minSizes.values()) {
+      try { restore(); } catch { /* keep restoring the remaining layout entries. */ }
+    }
     minSizes.clear();
-    tui.requestRender();
+    try { tui.requestRender(); } catch { /* the renderer may already be stopped. */ }
   };
 }

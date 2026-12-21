@@ -57,14 +57,16 @@ export interface FooterDependencies {
 /** Renders the controller-prepared footer view; scheduling and sidebar updates live outside it. */
 export function createFooter(deps: FooterDependencies) {
   const { tui, theme, footerData, terminal } = deps;
-  const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
+  const unsubscribe = footerData.onBranchChange(() => {
+    try { tui.requestRender(); } catch { /* a stale renderer cannot crash branch updates. */ }
+  });
   let frame = 0;
   let disposed = false;
 
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    unsubscribe();
+    try { unsubscribe(); } catch { /* releasing a stale footer listener cannot crash teardown. */ }
   };
 
   return {
@@ -73,19 +75,21 @@ export function createFooter(deps: FooterDependencies) {
     tick() {
       if (disposed) return;
       frame++;
-      tui.requestRender();
+      try { tui.requestRender(); } catch { /* a stopped renderer cannot crash animation. */ }
     },
     invalidate() {
       terminal.canvas?.apply(theme);
     },
     render(width: number): string[] {
-      const view = deps.view();
-      if (!view.active) return [];
-      // pi reapplies its saved cursor setting after session_start during /reload.
-      if (terminal.restoreTerminal && !tui.getShowHardwareCursor()) tui.setShowHardwareCursor(true);
-      if (view.sidebarVisible) return [];
-      const lines = footerLine(view.left, view.right, width);
-      return lines.map((line) => view.idle ? theme.fg("dim", line) : footerShimmer(line, theme, frame));
+      try {
+        const view = deps.view();
+        if (!view.active) return [];
+        // pi reapplies its saved cursor setting after session_start during /reload.
+        if (terminal.restoreTerminal && !tui.getShowHardwareCursor()) tui.setShowHardwareCursor(true);
+        if (view.sidebarVisible) return [];
+        const lines = footerLine(view.left, view.right, width);
+        return lines.map((line) => view.idle ? theme.fg("dim", line) : footerShimmer(line, theme, frame));
+      } catch { return []; }
     },
   };
 }

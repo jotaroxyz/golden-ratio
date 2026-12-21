@@ -13,6 +13,7 @@ const BAR_GLYPHS = /[█▓▒░▏▎▍▌▋▊▉]{2,}/;
 const ASCII_BAR = /\[[=#> .-]{3,}\]/;
 const SPINNER = /[\u2800-\u28FF]/;
 const SIZE = /\d+(?:\.\d+)?\s*(?:[kKMGT]i?B|B)\b/;
+const PROGRESS = new RegExp([PERCENT, FRACTION, BAR_GLYPHS, ASCII_BAR, SPINNER, SIZE].map((pattern) => `(?:${pattern.source})`).join("|"));
 
 const NORMALIZE_ASCII_BAR = /\[[=#> .-]{3,}\]/g;
 const NORMALIZE_BAR_GLYPHS = /[█▓▒░▏▎▍▌▋▊▉]+/g;
@@ -23,8 +24,7 @@ const NORMALIZE_BRACKETS = /\[[\s#=#>.-]*\]/g;
 const NORMALIZE_SPACE = /\s+/g;
 
 function isProgressLine(line: string): boolean {
-  return PERCENT.test(line) || FRACTION.test(line) || BAR_GLYPHS.test(line) || ASCII_BAR.test(line) ||
-    SPINNER.test(line) || SIZE.test(line);
+  return PROGRESS.test(line);
 }
 
 /** Shape of a progress update, with changing values blanked so equivalent lines match. */
@@ -76,6 +76,8 @@ export function createProgressCleaner(): ProgressCleaner {
     push(text: string): string {
       const out: string[] = [];
       let index = 0;
+      let cr = text.indexOf("\r");
+      let lf = text.indexOf("\n");
       while (index < text.length) {
         if (pendingCR) {
           pendingCR = false;
@@ -90,8 +92,8 @@ export function createProgressCleaner(): ProgressCleaner {
           current = "";
           openLine = false;
         }
-        const cr = text.indexOf("\r", index);
-        const lf = text.indexOf("\n", index);
+        if (cr !== -1 && cr < index) cr = text.indexOf("\r", index);
+        if (lf !== -1 && lf < index) lf = text.indexOf("\n", index);
         let next: number;
         if (cr === -1) next = lf;
         else if (lf === -1) next = cr;

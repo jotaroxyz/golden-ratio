@@ -23,9 +23,8 @@ export function registerAutoResume(
   enabled: () => boolean = autoResumeEnabled,
   facts = new SessionFacts(pi),
 ): void {
-  pi.on("context", (event) => ({
-    messages: event.messages.filter(modelContextFilter([AUTO_RESUME])),
-  }));
+  const keepMessage = modelContextFilter([AUTO_RESUME]);
+  pi.on("context", (event) => ({ messages: event.messages.filter(keepMessage) }));
   facts.on("agent_settled", (event) => {
     if (event.outcome !== "failed" || event.aborted || !enabled()) return;
     pi.sendMessage({ customType: AUTO_RESUME, content: "", display: false }, { triggerTurn: true });

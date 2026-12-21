@@ -96,10 +96,12 @@ export class PiutifySidebar implements Component {
   invalidate(): void { this.layout = undefined; }
 
   animate(): void {
-    if (!this.data?.working) return;
-    this.frame++;
-    this.invalidate();
-    this.requestRender();
+    try {
+      if (!this.data?.working) return;
+      this.frame++;
+      this.invalidate();
+      this.requestRender();
+    } catch { /* a stopped renderer cannot crash animation. */ }
   }
 
   private cancelProjectClick(): void {
@@ -108,10 +110,13 @@ export class PiutifySidebar implements Component {
   }
 
   private currentLayout(width: number): SidebarLayout | undefined {
+    if (!Number.isFinite(width)) return undefined;
+    width = Math.max(0, Math.floor(width));
     this.lastWidth = width;
     const data = this.data;
     if (!data || width <= 0) return undefined;
-    const height = Math.max(1, this.height());
+    const rawHeight = this.height();
+    const height = Number.isFinite(rawHeight) ? Math.max(1, Math.floor(rawHeight)) : 1;
     const theme = this.theme();
     if (this.layout?.width === width && this.layout.height === height && this.layout.theme === theme) return this.layout;
     return this.layout = this.buildLayout(width, height, theme, data);
@@ -196,67 +201,73 @@ export class PiutifySidebar implements Component {
   }
 
   handleInput(data: string): void {
-    this.cancelProjectClick();
-    if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) { this.unfocus(); return; }
-    const layout = this.currentLayout(this.lastWidth);
-    if (!layout) return;
-    const action = layout.targets.find((target) => target.key === this.selectedKey)?.action;
-    const move = (delta: number) => {
-      const index = layout.targets.findIndex((target) => target.key === this.selectedKey);
-      this.selectedKey = layout.targets[Math.max(0, Math.min(layout.targets.length - 1, index + delta))]?.key;
-    };
-    if (matchesKey(data, "shift+enter")) {
-      if (action?.type === "project") this.act({ type: "terminal", cwd: action.project.cwd });
-    } else if (matchesKey(data, "enter")) {
-      if (action) this.act(action);
-    } else if (matchesKey(data, "up") || matchesKey(data, "shift+tab")) {
-      move(-1);
-    } else if (matchesKey(data, "down") || matchesKey(data, "tab")) {
-      move(1);
-    } else if (matchesKey(data, "pageUp")) {
-      this.scroll = Math.max(0, this.scroll - layout.projectHeight);
-    } else if (matchesKey(data, "pageDown")) {
-      this.scroll = Math.min(layout.maxScroll, this.scroll + layout.projectHeight);
-    }
-    this.invalidate();
-    this.requestRender();
+    try {
+      this.cancelProjectClick();
+      if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) { this.unfocus(); return; }
+      const layout = this.currentLayout(this.lastWidth);
+      if (!layout) return;
+      const action = layout.targets.find((target) => target.key === this.selectedKey)?.action;
+      const move = (delta: number) => {
+        const index = layout.targets.findIndex((target) => target.key === this.selectedKey);
+        this.selectedKey = layout.targets[Math.max(0, Math.min(layout.targets.length - 1, index + delta))]?.key;
+      };
+      if (matchesKey(data, "shift+enter")) {
+        if (action?.type === "project") this.act({ type: "terminal", cwd: action.project.cwd });
+      } else if (matchesKey(data, "enter")) {
+        if (action) this.act(action);
+      } else if (matchesKey(data, "up") || matchesKey(data, "shift+tab")) {
+        move(-1);
+      } else if (matchesKey(data, "down") || matchesKey(data, "tab")) {
+        move(1);
+      } else if (matchesKey(data, "pageUp")) {
+        this.scroll = Math.max(0, this.scroll - layout.projectHeight);
+      } else if (matchesKey(data, "pageDown")) {
+        this.scroll = Math.min(layout.maxScroll, this.scroll + layout.projectHeight);
+      }
+      this.invalidate();
+      this.requestRender();
+    } catch { /* input must never crash the host renderer. */ }
   }
 
   handleMouse(event: TuiMouseEvent) {
-    const layout = this.currentLayout(event.width);
-    if (!layout) return undefined;
-    if (event.type === "wheel") {
-      this.cancelProjectClick();
-      this.scroll = Math.min(layout.maxScroll, Math.max(0, this.scroll + (event.wheelDelta ?? 0)));
-      this.invalidate();
-      return { handled: true };
-    }
-    if ((event.type !== "click" && event.type !== "press") || event.button !== "left") return undefined;
-    const target = layout.targets.find((candidate) => candidate.row === event.y && event.x >= candidate.start && event.x < candidate.end);
-    if (!target) return undefined;
-    this.cancelProjectClick();
-    if (event.type === "press") return { handled: true };
-    this.selectedKey = target.key;
-    this.invalidate();
-    const action = target.action;
-    if (action.type === "project") {
-      if (event.clickCount === 2) this.act({ type: "terminal", cwd: action.project.cwd });
-      else if ((event.clickCount ?? 1) === 1) {
-        // let pi's double-click window finish before opening a preview.
-        const { cwd } = action.project;
-        this.projectClick = setTimeout(() => {
-          this.projectClick = undefined;
-          const project = this.data?.projects.find((project) => project.cwd === cwd);
-          if (project) this.act({ type: "project", project });
-        }, PROJECT_CLICK_DELAY);
-        this.projectClick.unref();
+    try {
+      const layout = this.currentLayout(event.width);
+      if (!layout) return undefined;
+      if (event.type === "wheel") {
+        this.cancelProjectClick();
+        this.scroll = Math.min(layout.maxScroll, Math.max(0, this.scroll + (event.wheelDelta ?? 0)));
+        this.invalidate();
+        return { handled: true };
       }
-    } else this.act(action);
-    return { handled: true };
+      if ((event.type !== "click" && event.type !== "press") || event.button !== "left") return undefined;
+      const target = layout.targets.find((candidate) => candidate.row === event.y && event.x >= candidate.start && event.x < candidate.end);
+      if (!target) return undefined;
+      this.cancelProjectClick();
+      if (event.type === "press") return { handled: true };
+      this.selectedKey = target.key;
+      this.invalidate();
+      const action = target.action;
+      if (action.type === "project") {
+        if (event.clickCount === 2) this.act({ type: "terminal", cwd: action.project.cwd });
+        else if ((event.clickCount ?? 1) === 1) {
+          // let pi's double-click window finish before opening a preview.
+          const { cwd } = action.project;
+          this.projectClick = setTimeout(() => {
+            this.projectClick = undefined;
+            try {
+              const project = this.data?.projects.find((project) => project.cwd === cwd);
+              if (project) this.act({ type: "project", project });
+            } catch { /* a late click cannot crash after state changed. */ }
+          }, PROJECT_CLICK_DELAY);
+          this.projectClick.unref();
+        }
+      } else this.act(action);
+      return { handled: true };
+    } catch { return undefined; }
   }
 
   render(width: number): readonly string[] {
-    return this.currentLayout(width)?.lines ?? [];
+    try { return this.currentLayout(width)?.lines ?? []; } catch { return []; }
   }
 }
 
@@ -272,32 +283,55 @@ export async function viewSidebarSession(ctx: ExtensionContext, file: string, vi
     let scroll = Number.MAX_SAFE_INTEGER;
     let height = 1;
     let acknowledged = false;
+    let cachedWidth = -1;
+    let contentLines: string[] = [];
+    let titleLine = "";
     return {
-      invalidate() { content.invalidate(); },
+      invalidate() {
+        cachedWidth = -1;
+        contentLines = [];
+        titleLine = "";
+        content.invalidate();
+      },
       render(width) {
-        height = Math.max(1, Math.floor(tui.terminal.rows * 0.85) - 1);
-        const lines = content.render(width);
-        scroll = Math.min(scroll, Math.max(0, lines.length - height));
-        if (!acknowledged) { acknowledged = true; viewed(); }
-        return [theme.fg("muted", sectionLine(clean(manager.getSessionName() ?? directoryLabel(manager.getCwd())), width)), ...lines.slice(scroll, scroll + height)];
+        try {
+          if (width !== cachedWidth) {
+            cachedWidth = width;
+            contentLines = [...content.render(width)];
+            titleLine = theme.fg("muted", sectionLine(clean(manager.getSessionName() ?? directoryLabel(manager.getCwd())), width));
+          }
+          const rows = Number.isFinite(tui.terminal.rows) ? tui.terminal.rows : 1;
+          height = Math.max(1, Math.floor(rows * 0.85) - 1);
+          scroll = Math.min(scroll, Math.max(0, contentLines.length - height));
+          if (!acknowledged) { acknowledged = true; viewed(); }
+          return [titleLine, ...contentLines.slice(scroll, scroll + height)];
+        } catch { return []; }
       },
       handleInput(data) {
-        if (keys.matches(data, "tui.select.cancel") || matchesKey(data, "ctrl+c")) { done(); return; }
-        if (matchesKey(data, "up")) scroll = Math.max(0, scroll - 1);
-        else if (matchesKey(data, "down")) scroll++;
-        else if (matchesKey(data, "pageUp")) scroll = Math.max(0, scroll - height);
-        else if (matchesKey(data, "pageDown")) scroll += height;
-        else if (matchesKey(data, "home")) scroll = 0;
-        else if (matchesKey(data, "end")) scroll = Number.MAX_SAFE_INTEGER;
-        tui.requestRender();
+        try {
+          if (keys.matches(data, "tui.select.cancel") || matchesKey(data, "ctrl+c")) { done(); return; }
+          if (matchesKey(data, "up")) scroll = Math.max(0, scroll - 1);
+          else if (matchesKey(data, "down")) scroll++;
+          else if (matchesKey(data, "pageUp")) scroll = Math.max(0, scroll - height);
+          else if (matchesKey(data, "pageDown")) scroll += height;
+          else if (matchesKey(data, "home")) scroll = 0;
+          else if (matchesKey(data, "end")) scroll = Number.MAX_SAFE_INTEGER;
+          tui.requestRender();
+        } catch { /* overlay input stays contained. */ }
       },
       handleMouse(event) {
-        if (event.type === "wheel") {
-          scroll = Math.max(0, scroll + (event.wheelDelta ?? 0));
-          return { handled: true };
-        }
-        if (event.y < 1) return undefined;
-        return content.handleMouse({ ...event, y: event.y - 1 + scroll, height: content.render(event.width).length });
+        try {
+          if (event.type === "wheel") {
+            scroll = Math.max(0, scroll + (event.wheelDelta ?? 0));
+            return { handled: true };
+          }
+          if (event.y < 1) return undefined;
+          if (cachedWidth !== event.width) {
+            cachedWidth = event.width;
+            contentLines = [...content.render(event.width)];
+          }
+          return content.handleMouse({ ...event, y: event.y - 1 + scroll, height: contentLines.length });
+        } catch { return undefined; }
       },
     };
   }, { overlay: true, overlayOptions: { width: "86%", maxHeight: "90%" } });

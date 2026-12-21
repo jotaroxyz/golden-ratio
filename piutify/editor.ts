@@ -9,14 +9,14 @@ const promptWidth = (width: number) => Math.min(2, Math.max(0, width - 2));
 
 export function installThinCursor(tui: TUI): () => void {
   const previous = tui.getShowHardwareCursor();
-  tui.setShowHardwareCursor(true);
-  tui.terminal.write("\x1b[6 q");
+  try { tui.setShowHardwareCursor(true); } catch { /* keep the native cursor if the host rejects cursor updates. */ }
+  try { tui.terminal.write("\x1b[6 q"); } catch { /* an unavailable terminal cannot crash startup. */ }
   let restored = false;
   return () => {
     if (restored) return;
     restored = true;
-    tui.setShowHardwareCursor(previous);
-    tui.terminal.write("\x1b[0 q");
+    try { tui.setShowHardwareCursor(previous); } catch { /* restore is best effort. */ }
+    try { tui.terminal.write("\x1b[0 q"); } catch { /* the terminal may already be closed. */ }
   };
 }
 
@@ -38,28 +38,39 @@ export class PiutifyEditor extends CustomEditor {
     width = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
     if (!width) return [];
     const prefixWidth = promptWidth(width);
-    const lines = super.render(width - prefixWidth);
+    let lines: string[];
+    try { lines = super.render(width - prefixWidth); } catch { return []; }
     const bottom = lines.indexOf(bottomBorder);
-    this.contentRows = bottom - 1;
-    const theme = this.getTheme();
-    return [
-      ...lines.slice(1, bottom).map((line) => {
-        const active = line.includes(CURSOR_MARKER) || line.includes(fakeCursorStart);
-        const prefix = prefixWidth ? theme.fg(active ? "success" : "dim", (active ? ">" : "|") + " ".repeat(prefixWidth - 1)) : "";
-        return truncateToWidth(prefix + theme.fg("text", line), width, "");
-      }),
-      ...lines.slice(bottom + 1),
-    ];
+    if (bottom > 0) this.contentRows = bottom - 1;
+    try {
+      const theme = this.getTheme();
+      const content = bottom > 0 ? lines.slice(1, bottom) : lines;
+      const tail = bottom > 0 ? lines.slice(bottom + 1) : [];
+      return [
+        ...content.map((line) => {
+          const active = line.includes(CURSOR_MARKER) || line.includes(fakeCursorStart);
+          const prefix = prefixWidth ? theme.fg(active ? "success" : "dim", (active ? ">" : "|") + " ".repeat(prefixWidth - 1)) : "";
+          return truncateToWidth(prefix + theme.fg("text", line), width, "");
+        }),
+        ...tail,
+      ];
+    } catch {
+      return bottom > 0 ? lines.slice(1, bottom) : lines;
+    }
   }
 
   override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    const prefixWidth = promptWidth(event.width);
-    return super.handleMouse({
-      ...event,
-      x: event.y < this.contentRows ? Math.max(0, event.x - prefixWidth) : event.x,
-      y: event.y + (event.y < this.contentRows ? 1 : 2),
-      width: Math.max(1, event.width - prefixWidth),
-      height: event.height + 2,
-    });
+    try {
+      const eventWidth = Number.isFinite(event.width) ? Math.max(1, Math.floor(event.width)) : 0;
+      const prefixWidth = promptWidth(eventWidth);
+      const row = event.y < this.contentRows ? 1 : 2;
+      return super.handleMouse({
+        ...event,
+        x: event.y < this.contentRows ? Math.max(0, event.x - prefixWidth) : event.x,
+        y: event.y + row,
+        width: Math.max(1, eventWidth - prefixWidth),
+        height: Number.isFinite(event.height) ? Math.max(0, Math.floor(event.height)) + 2 : event.height,
+      });
+    } catch { return undefined; }
   }
 }

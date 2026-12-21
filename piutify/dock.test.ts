@@ -390,7 +390,7 @@ test("native remount hook scopes sessions, shares one patch and restores every t
   }
   assert.equal(originalEditor.minSize, 1);
   assert.equal(replacementEditor.minSize, 1);
-  assert.throws(() => mounted.setLayoutRoot(new VStack([h.document, h.editor])), /unsupported native .* dock layout/);
+  assert.doesNotThrow(() => mounted.setLayoutRoot(new VStack([h.document, h.editor])));
   assert.equal(Reflect.get(mounted, "layoutRoot"), h.viewport.root, "a rejected root never replaces the native viewport");
 
   const unrelated = host(t);
@@ -807,7 +807,7 @@ test("sidebar hooks scope full child sets, share prototypes and restore every to
     assert.equal(Reflect.get(mounted, "layoutRoot"), wrapper, "remounting our own wrapper is idempotent");
   }
   const current = Reflect.get(mounted, "layoutRoot");
-  assert.throws(() => mounted.setLayoutRoot(new VStack([h.document, h.editor])), /unsupported native .* dock layout/);
+  assert.doesNotThrow(() => mounted.setLayoutRoot(new VStack([h.document, h.editor])));
   assert.equal(Reflect.get(mounted, "layoutRoot"), current);
   const foreign = new TuiMainScreen(new MockTerminal());
   t.after(() => foreign.stop());

@@ -27,17 +27,24 @@ class Transcript {
     this.revision = child?.revision ?? -1;
     this.content.clear();
     if (!child) { this.content.addChild(new Text("no subagents", 0, 0)); return; }
-    const messages = branchMessages(child.manager.getBranch());
-    if (child.streaming) messages.push(child.streaming);
-    this.renderer.render(this.content, messages, {
-      cwd: child.manager.getCwd(),
-      streaming: child.streaming,
-      resolveTool: (name) => child.session?.getToolDefinition(name),
-    });
-    if (child.error) this.content.addChild(new Text(child.error, 1, 0));
+    try {
+      const messages = branchMessages(child.manager.getBranch());
+      if (child.streaming) messages.push(child.streaming);
+      this.renderer.render(this.content, messages, {
+        cwd: child.manager.getCwd(),
+        streaming: child.streaming,
+        resolveTool: (name) => child.session?.getToolDefinition(name),
+      });
+      if (child.error) this.content.addChild(new Text(child.error, 1, 0));
+    } catch {
+      this.content.clear();
+      this.content.addChild(new Text("transcript unavailable", 0, 0));
+    }
   }
 
-  invalidate(): void { this.content.invalidate(); }
+  invalidate(): void {
+    try { this.content.invalidate(); } catch { /* a malformed entry cannot break invalidation. */ }
+  }
 }
 
 const STATUS: Record<Child["status"], { icon: string; color: Parameters<Theme["fg"]>[0] }> = {
@@ -68,9 +75,22 @@ export class SubagentsWindow implements Component {
     private keys: KeybindingsManager, private done: () => void, hideThinking: boolean,
   ) {
     this.transcript = new Transcript(tui, hideThinking);
-    this.unsubscribe = agents.subscribe(() => tui.requestRender());
-    this.timer = setInterval(() => { if (agents.list().length) tui.requestRender(); }, 1000);
+    this.unsubscribe = agents.subscribe(() => this.requestRender());
+    this.timer = setInterval(() => {
+      try {
+        if (agents.list().some((child) => child.status === "running")) this.requestRender();
+      } catch { /* an agent list failure must not escape the timer. */ }
+    }, 1000);
     this.timer.unref();
+  }
+
+  private requestRender(): void {
+    try { this.tui.requestRender(); } catch { /* a torn-down renderer cannot block state updates. */ }
+  }
+
+  private reportError(error: unknown): void {
+    try { this.error = error instanceof Error ? error.message : String(error); } catch { this.error = "subagent window error"; }
+    this.requestRender();
   }
 
   private syncList(children: Child[]): void {
@@ -121,7 +141,7 @@ export class SubagentsWindow implements Component {
     control.onSubmit = (text) => {
       this.input = undefined;
       this.error = "";
-      void this.agents.resume(child, text).catch((error) => { this.error = String(error); this.tui.requestRender(); });
+      void this.agents.resume(child, text).catch((error) => this.reportError(error));
     };
     control.onEscape = () => { this.input = undefined; };
   }
@@ -132,14 +152,24 @@ export class SubagentsWindow implements Component {
   }
 
   handleInput(data: string): void {
+    try {
+      this.handleKey(data);
+    } catch (error) {
+      this.reportError(error);
+    }
+  }
+
+  private handleKey(data: string): void {
     if (this.input) this.input.control.handleInput(data);
     else if (this.keys.matches(data, "tui.select.cancel") || matchesKey(data, "ctrl+c")) this.done();
     else if (matchesKey(data, "r")) this.beginResume();
     else if (matchesKey(data, "i") && this.selected?.run) {
-      void this.agents.interrupt(this.selected).catch((error) => { this.error = String(error); this.tui.requestRender(); });
+      void this.agents.interrupt(this.selected).catch((error) => this.reportError(error));
     } else if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) this.rightFocus = !this.rightFocus;
     else if (this.keys.matches(data, "app.message.copy")) {
-      if (this.tui instanceof TuiAltScreen && this.tui.hasActiveSelection()) void this.tui.copyActiveSelectionToClipboard();
+      if (this.tui instanceof TuiAltScreen && this.tui.hasActiveSelection()) {
+        void this.tui.copyActiveSelectionToClipboard().catch((error) => this.reportError(error));
+      }
     } else if (matchesKey(data, "pageUp")) this.scrollBy(-Math.max(1, Math.floor(this.pageSize / 2)));
     else if (matchesKey(data, "pageDown")) this.scrollBy(Math.max(1, Math.floor(this.pageSize / 2)));
     else if (matchesKey(data, "home")) { this.scroll = 0; this.follow = false; }
@@ -149,31 +179,47 @@ export class SubagentsWindow implements Component {
       else if (this.keys.matches(data, "tui.select.down")) this.scrollBy(1);
       else if (matchesKey(data, "left")) this.rightFocus = false;
     } else this.list?.handleInput(data);
-    this.tui.requestRender();
+    this.requestRender();
   }
 
   handleMouse(event: TuiMouseEvent) {
+    try {
+      return this.handleMouseEvent(event);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private handleMouseEvent(event: TuiMouseEvent) {
     if (event.x > 0 && event.x <= this.leftWidth) {
       if (event.type !== "wheel" && (event.y < 1 || event.y >= this.pageSize + 1)) return undefined;
       this.rightFocus = false;
       const result = this.list?.handleMouse({ ...event, x: event.x - 2, y: event.y - 1, width: Math.max(1, this.leftWidth - 2), height: this.pageSize });
-      if (result?.handled) this.tui.requestRender();
+      if (result?.handled) this.requestRender();
       return result;
     }
     if (event.type === "wheel") {
       this.scrollBy(event.wheelDelta ?? 0);
-      this.tui.requestRender();
+      this.requestRender();
       return { handled: true };
     }
     if (event.type === "click" && event.button === "left") {
       this.rightFocus = true;
-      this.tui.requestRender();
+      this.requestRender();
       return { handled: true };
     }
     return undefined;
   }
 
   render(width: number): string[] {
+    try {
+      return this.renderWindow(width);
+    } catch {
+      return width > 0 ? [truncateToWidth("subagents unavailable", width)] : [];
+    }
+  }
+
+  private renderWindow(width: number): string[] {
     if (width < 8) return [truncateToWidth("subagents", width)];
     const children = this.agents.list();
     const height = Math.max(8, Math.floor(this.tui.terminal.rows * 0.84));
@@ -236,8 +282,16 @@ export class SubagentsWindow implements Component {
     return lines;
   }
 
-  invalidate(): void { this.list?.invalidate(); this.transcript.invalidate(); this.input?.control.invalidate(); }
-  dispose(): void { clearInterval(this.timer); this.unsubscribe(); }
+  invalidate(): void {
+    try { this.list?.invalidate(); } catch { /* keep invalidating the rest of the window. */ }
+    try { this.transcript.invalidate(); } catch { /* keep invalidating the rest of the window. */ }
+    try { this.input?.control.invalidate(); } catch { /* keep the window usable. */ }
+  }
+
+  dispose(): void {
+    try { clearInterval(this.timer); } catch { /* release the subscription regardless. */ }
+    try { this.unsubscribe(); } catch { /* window teardown is best effort. */ }
+  }
 }
 
 export async function showSubagents(agents: Subagents, ctx: ExtensionCommandContext, hideThinking: boolean): Promise<void> {

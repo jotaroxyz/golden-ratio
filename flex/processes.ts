@@ -98,17 +98,19 @@ export function createPresenceLock(lockPath: () => string, pid = process.pid): P
 			const path = lockPath();
 			try {
 				mkdirSync(dirname(path), { recursive: true });
+				owns = ownsLock(path, token) || tryAcquireLock(path, token);
+				return owns;
 			} catch {
 				owns = false;
 				return false;
 			}
-			owns = ownsLock(path, token) || tryAcquireLock(path, token);
-			return owns;
 		},
 		release(): void {
 			if (!owns) return;
 			owns = false;
-			releaseLock(lockPath(), token);
+			try {
+				releaseLock(lockPath(), token);
+			} catch {}
 		},
 	};
 }

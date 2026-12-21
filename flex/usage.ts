@@ -1,5 +1,8 @@
 import { readFile, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { atomicWriteFile } from "../fs.ts";
 import { isRecord, isRecordOf } from "../util.ts";
@@ -10,7 +13,7 @@ import { isFileRecord, parseFilesLocal, toFileRecord, type FileRecord, type Pars
 
 const CACHE_VERSION = 10;
 const WORKER_MIN_FILES = 32;
-const WORKER_MIN_BYTES = 4 * 1024 * 1024;
+const WORKER_MIN_BYTES = 48 * 1024 * 1024;
 type Cache = { version: typeof CACHE_VERSION; files: Record<string, FileRecord> };
 type Scan = { records: Record<string, FileRecord>; sessions: number; changed: boolean };
 type Snapshot = { day: string } & (
@@ -31,9 +34,40 @@ export type UsageStore = {
 	invalidate: () => void;
 };
 
+function workerLoaderArgs(): string[] | undefined {
+	const loaderArgs: string[] = [];
+	const execArgv = process.execArgv;
+	for (let index = 0; index < execArgv.length; index++) {
+		const arg = execArgv[index];
+		if (arg === "--import" || arg === "--loader" || arg === "--require" || arg === "-r") {
+			const value = execArgv[index + 1];
+			if (value !== undefined) {
+				loaderArgs.push(arg, value);
+				index++;
+			}
+		} else if (arg?.startsWith("--import=") || arg?.startsWith("--require=")) {
+			loaderArgs.push(arg);
+		}
+	}
+	if (loaderArgs.length) return loaderArgs;
+	const candidates = [import.meta.url, ...(process.argv[1] ? [pathToFileURL(process.argv[1]).href] : [])];
+	for (const parent of candidates) {
+		const require = createRequire(parent);
+		try {
+			return ["--import", pathToFileURL(require.resolve("tsx")).href];
+		} catch {}
+		try {
+			const pkg = require.resolve("jiti/package.json");
+			return ["--no-deprecation", "--import", pathToFileURL(join(dirname(pkg), "lib/jiti-register.mjs")).href];
+		} catch {}
+	}
+	return undefined;
+}
+
 async function parseFilesInWorkers(files: readonly SessionFile[]): Promise<ParseResults> {
 	const count = Math.min(4, Math.max(1, availableParallelism()), Math.ceil(files.length / 8));
-	if (count <= 1) return parseFilesLocal(files);
+	const loaderArgs = workerLoaderArgs();
+	if (count <= 1 || !loaderArgs) return parseFilesLocal(files);
 	const buckets: SessionFile[][] = Array.from({ length: count }, () => []);
 	[...files].sort((a, b) => b.size - a.size).forEach((file, index) => (buckets[index % count] ??= []).push(file));
 	const workerUrl = new URL("./usage-worker.ts", import.meta.url);
@@ -43,9 +77,15 @@ async function parseFilesInWorkers(files: readonly SessionFile[]): Promise<Parse
 			buckets.map(
 				(bucket) =>
 					new Promise<ParseResults>((resolve, reject) => {
-						const worker = new Worker(workerUrl, { execArgv: [], workerData: bucket });
+						const worker = new Worker(workerUrl, { execArgv: loaderArgs, workerData: bucket });
 						workers.push(worker);
-						worker.once("message", resolve);
+						worker.once("message", (message: unknown) => {
+							if (isRecord(message) && message.ok === true && Array.isArray(message.results)) {
+								resolve(message.results as ParseResults);
+							} else {
+								reject(new Error(isRecord(message) && typeof message.error === "string" ? message.error : "usage worker returned an invalid result"));
+							}
+						});
 						worker.once("error", reject);
 						worker.once("exit", (code) => reject(new Error(`usage worker exited with code ${code}`)));
 					}),

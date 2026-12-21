@@ -56,6 +56,7 @@ export class Subagents {
   private children = new Map<string, Child>();
   private listeners = new Set<() => void>();
   private runtime?: Promise<ModelRuntime>;
+  private providers = new Map<string, { native: unknown; config: unknown }>();
   private closing = false;
 
   constructor(private pi: ExtensionAPI, private context: () => ExtensionContext, private autoResume: () => boolean = () => false) {}
@@ -69,7 +70,9 @@ export class Subagents {
 
   private changed(child: Child): void {
     child.revision++;
-    for (const listener of this.listeners) listener();
+    for (const listener of this.listeners) {
+      try { listener(); } catch {}
+    }
   }
 
   private save(child: Child): void {
@@ -129,15 +132,15 @@ export class Subagents {
     }
   }
 
-  delegate(task: Task, personas: Persona[], signal?: AbortSignal): Promise<ChildResult> {
-    if (this.closing) return Promise.reject(new Error("subagent session is closing"));
-    if (signal?.aborted) return Promise.reject(new Error("delegation interrupted"));
+  async delegate(task: Task, personas: Persona[], signal?: AbortSignal): Promise<ChildResult> {
+    if (this.closing) throw new Error("subagent session is closing");
+    if (signal?.aborted) throw new Error("delegation interrupted");
     let child = this.children.get(task.id);
     if (!child) {
-      if (!task.persona || !task.task?.trim()) return Promise.reject(new Error(`new subagent ${task.id} needs persona and task`));
-      if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?$/.test(task.id)) return Promise.reject(new Error("id must start and end with a letter or digit and contain only letters, digits, dots, hyphens, or underscores"));
+      if (!task.persona || !task.task?.trim()) throw new Error(`new subagent ${task.id} needs persona and task`);
+      if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?$/.test(task.id)) throw new Error("id must start and end with a letter or digit and contain only letters, digits, dots, hyphens, or underscores");
       const persona = personas.find((candidate) => candidate.name === task.persona && candidate.mode !== "agent");
-      if (!persona) return Promise.reject(new Error(`unknown subagent persona: ${task.persona}`));
+      if (!persona) throw new Error(`unknown subagent persona: ${task.persona}`);
       const ctx = this.context();
       const parentId = ctx.sessionManager.getSessionId();
       const directory = subagentDir(parentId);
@@ -150,13 +153,13 @@ export class Subagents {
       this.save(child);
       this.indexParent(child);
     }
-    if (task.persona && task.persona !== child.persona.name) return Promise.reject(new Error(`${task.id} already uses persona ${child.persona.name}`));
-    if (child.status === "paused") return Promise.reject(new Error(`${task.id} is paused by the user; only manual resume in /subagents can release it`));
+    if (task.persona && task.persona !== child.persona.name) throw new Error(`${task.id} already uses persona ${child.persona.name}`);
+    if (child.status === "paused") throw new Error(`${task.id} is paused by the user; only manual resume in /subagents can release it`);
     return this.start(child, task.task, signal);
   }
 
-  resume(child: Child, task: string): Promise<ChildResult> {
-    if (child.run) return Promise.reject(new Error(`${child.id} is running`));
+  async resume(child: Child, task: string): Promise<ChildResult> {
+    if (child.run) throw new Error(`${child.id} is running`);
     return this.start(child, task);
   }
 
@@ -164,13 +167,16 @@ export class Subagents {
     const run = child.run;
     if (!run) return;
     child.status = "paused";
-    this.save(child);
-    await run.cancel();
+    try {
+      this.save(child);
+    } finally {
+      await run.cancel();
+    }
   }
 
-  private start(child: Child, task?: string, signal?: AbortSignal): Promise<ChildResult> {
-    if (child.run) return Promise.reject(new Error(`${child.id} is already running`));
-    if (this.closing) return Promise.reject(new Error("subagent session is closing"));
+  private async start(child: Child, task?: string, signal?: AbortSignal): Promise<ChildResult> {
+    if (child.run) throw new Error(`${child.id} is already running`);
+    if (this.closing) throw new Error("subagent session is closing");
     this.prepare(child);
     const controller = new AbortController();
     const cancel = async () => {
@@ -178,7 +184,16 @@ export class Subagents {
       child.session?.clearQueue();
       await child.session?.abort();
     };
-    const abort = () => { void cancel(); };
+    const abort = () => { void cancel().catch(() => {}); };
+    try {
+      this.save(child);
+    } catch (error) {
+      child.error = error instanceof Error ? error.message : String(error);
+      child.status = "error";
+      child.finishedAt = Date.now();
+      this.changed(child);
+      throw error;
+    }
     signal?.addEventListener("abort", abort, { once: true });
     const result = Promise.resolve().then(() => this.runUntilSettled(child, task, controller.signal)).finally(() => {
       signal?.removeEventListener("abort", abort);
@@ -186,7 +201,6 @@ export class Subagents {
       this.changed(child);
     });
     child.run = { result, cancel };
-    this.save(child);
     if (signal?.aborted) abort();
     return result;
   }
@@ -204,21 +218,36 @@ export class Subagents {
     let result = await this.run(child, task, signal);
     while (result.status === "error" && !signal.aborted && !this.closing && this.autoResume()) {
       this.prepare(child);
-      this.save(child);
+      try {
+        this.save(child);
+      } catch (error) {
+        child.error = error instanceof Error ? error.message : String(error);
+        child.status = "error";
+        child.finishedAt = Date.now();
+        throw error;
+      }
       result = await this.run(child, undefined, signal);
     }
     return result;
   }
 
   private async getRuntime(): Promise<ModelRuntime> {
-    this.runtime ??= ModelRuntime.create({ authPath: hostAuthPath(), modelsPath: hostModelsPath() });
+    if (!this.runtime) {
+      this.runtime = ModelRuntime.create({ authPath: hostAuthPath(), modelsPath: hostModelsPath() }).catch((error: unknown) => {
+        this.runtime = undefined;
+        throw error;
+      });
+    }
     const runtime = await this.runtime;
     const registry = this.context().modelRegistry;
     for (const id of registry.getRegisteredProviderIds()) {
       const native = registry.getRegisteredNativeProvider(id);
       const config = registry.getRegisteredProviderConfig(id);
+      const previous = this.providers.get(id);
+      if (previous && previous.native === native && previous.config === config) continue;
       if (native) runtime.registerNativeProvider(native);
       else if (config) runtime.registerProvider(id, config);
+      this.providers.set(id, { native, config });
     }
     return runtime;
   }
@@ -253,7 +282,7 @@ export class Subagents {
     session.subscribe((event) => {
       if (event.type === "tool_execution_start") {
         child.lastToolAt = Date.now();
-        this.save(child);
+        try { this.save(child); } catch { this.changed(child); }
         return;
       }
       if (event.type === "message_start" || event.type === "message_update") {
@@ -275,9 +304,16 @@ export class Subagents {
       signal.throwIfAborted();
       if (task?.trim()) await session.prompt(task, { expandPromptTemplates: false, source: "extension" });
       else await session.sendCustomMessage({ customType: WAKE, content: "", display: false }, { triggerTurn: true });
-      const last = child.manager.getEntries().slice(entryCount)
-        .flatMap((entry) => isMessageEntry(entry) ? [entry.message] : [])
-        .findLast((message): message is AssistantMessage => message.role === ASSISTANT_ROLE);
+      const entries = child.manager.getEntries();
+      let last: AssistantMessage | undefined;
+      for (let index = entries.length - 1; index >= entryCount; index--) {
+        const entry = entries[index];
+        if (!entry || !isMessageEntry(entry)) continue;
+        const message = entry.message;
+        if (message.role !== ASSISTANT_ROLE) continue;
+        last = message;
+        break;
+      }
       const output = last ? textContent(last) : "";
       outcome = last?.stopReason === "error"
         ? { status: "error", error: last.errorMessage || "subagent request failed", output }
@@ -299,13 +335,18 @@ export class Subagents {
 
   async close(): Promise<void> {
     this.closing = true;
-    await Promise.all(this.list().map(async (child) => {
-      const run = child.run;
-      await run?.cancel();
-      await run?.result;
-      child.session?.dispose();
-      child.session = undefined;
-    }));
-    this.listeners.clear();
+    try {
+      await Promise.all(this.list().map(async (child) => {
+        const run = child.run;
+        if (run) {
+          await run.cancel().catch(() => {});
+          await run.result.catch(() => {});
+        }
+        try { child.session?.dispose(); } catch {}
+        child.session = undefined;
+      }));
+    } finally {
+      this.listeners.clear();
+    }
   }
 }

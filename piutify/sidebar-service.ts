@@ -64,8 +64,10 @@ export class SidebarService {
     const sidebar = this.sidebar;
     const tui = this.deps.getTui();
     if (!sidebar?.focused || !tui) return;
-    const editor = dockHost(tui)?.editor;
-    if (editor) tui.setFocus(editor.children[0] ?? null);
+    try {
+      const editor = dockHost(tui)?.editor;
+      if (editor) tui.setFocus(editor.children[0] ?? null);
+    } catch { /* the dock may already be torn down. */ }
   }
 
   update(data: SidebarData | undefined): void {
@@ -94,7 +96,7 @@ export class SidebarService {
   cleanup(): void {
     this.polling = false;
     this.unfocus();
-    this.sidebar?.update(undefined);
+    try { this.sidebar?.update(undefined); } catch { /* cleanup must still release the component. */ }
     this.sidebar = undefined;
   }
 }

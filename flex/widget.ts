@@ -71,7 +71,7 @@ export type WidgetServer = {
  * public https URL, so a tunnel (cloudflared, ngrok, ...) fronts this port;
  * the ?key= check here is the only auth on that public URL.
  */
-export async function startWidgetServer(options: { port: number; key: string }): Promise<WidgetServer> {
+export async function startWidgetServer(options: { port: number; key: string; onError?: (error: unknown) => void }): Promise<WidgetServer> {
 	let snapshot: unknown;
 	let closed = false;
 	const expectedKey = Buffer.from(options.key);
@@ -110,6 +110,12 @@ export async function startWidgetServer(options: { port: number; key: string }):
 			else res.destroy();
 		}
 	});
+	const close = () => {
+		if (closed) return;
+		closed = true;
+		server.close();
+		server.closeAllConnections();
+	};
 	await new Promise<void>((resolve, reject) => {
 		server.once("error", reject);
 		server.listen(options.port, "127.0.0.1", () => {
@@ -118,6 +124,14 @@ export async function startWidgetServer(options: { port: number; key: string }):
 		});
 	});
 	server.unref();
+	server.on("error", (error) => {
+		if (closed) return;
+		try {
+			options.onError?.(error);
+		} finally {
+			close();
+		}
+	});
 	const address = server.address();
 	const port = address && typeof address === "object" ? address.port : options.port;
 	return {
@@ -126,12 +140,7 @@ export async function startWidgetServer(options: { port: number; key: string }):
 		setSnapshot: (next) => {
 			snapshot = next;
 		},
-		close: () => {
-			if (closed) return;
-			closed = true;
-			server.close();
-			server.closeAllConnections();
-		},
+		close,
 		closed: () => closed,
 	};
 }

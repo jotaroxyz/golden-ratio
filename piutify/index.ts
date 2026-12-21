@@ -21,14 +21,14 @@ export function installPiutify(runtime: SessionRuntime): void {
   const { pi, facts, scope } = runtime;
   const wiring: { session?: SessionService } = {};
   const config = new PiutifyConfigStore((error) => { wiring.session?.reportError(error); });
-  registerToolReceipts(pi, () => config.get().toolPreviews);
+  registerToolReceipts(pi, () => config.cached().toolPreviews);
 
   const terminal = new TerminalService();
   const projects = new SidebarProjects();
   const actions = new PiutifyActions({ pi, projects, session: facts });
   const sidebar = new SidebarService({
     projects,
-    config: () => config.get(),
+    config: () => config.cached(),
     active: () => wiring.session?.context() !== undefined,
     theme: () => wiring.session!.getRenderTheme(),
     getTui: () => terminal.tui,

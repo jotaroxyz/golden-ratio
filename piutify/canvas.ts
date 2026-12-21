@@ -17,16 +17,15 @@ export class TerminalCanvas {
     }
     const sequence = osc(10, colorToHex(theme.colors.text)) + osc(11, colorToHex(theme.colors.toolSuccessBg));
     if (sequence === this.applied) return;
-    this.terminal.write(sequence);
+    try { this.terminal.write(sequence); } catch { return; }
     this.applied = sequence;
   }
 
   restore(): void {
     if (!this.applied) return;
-    this.terminal.write(
-      (this.original.foreground ? osc(10, rgb(this.original.foreground)) : osc(110)) +
-      (this.original.background ? osc(11, rgb(this.original.background)) : osc(111)),
-    );
+    const sequence = (this.original.foreground ? osc(10, rgb(this.original.foreground)) : osc(110)) +
+      (this.original.background ? osc(11, rgb(this.original.background)) : osc(111));
     this.applied = undefined;
+    try { this.terminal.write(sequence); } catch { /* the terminal may already be closed. */ }
   }
 }

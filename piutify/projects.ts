@@ -160,9 +160,11 @@ export class SidebarProjects {
 
   close(): Promise<void> {
     this.closed = true;
-    this.records.close();
+    const records = this.records;
+    const session = this.current;
+    records.close();
     this.acks.close();
-    return this.closing ??= this.queue(async () => { if (this.current) await this.records.stop(this.current); });
+    return this.closing ??= this.queue(async () => { if (session) await records.stop(session); });
   }
 
   private queue<T>(action: () => Promise<T>): Promise<T> {

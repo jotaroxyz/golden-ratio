@@ -97,6 +97,22 @@ test("dockEditorEntry rejects incomplete or unrelated roots", () => {
   ])])), undefined);
 });
 
+test("render listener failures fall back to the native renderer", () => {
+  const editorContainer = new Container();
+  editorContainer.addChild(editorComponent());
+  const filler = () => new Container();
+  const tui = fakeTui([filler(), editorContainer, filler(), filler(), filler()], "regular") as unknown as TuiMainScreen;
+  const original = Object.getOwnPropertyDescriptor(TuiMainScreen.prototype, "render");
+  const unwatch = watchDockRender(editorContainer, () => { throw new Error("broken listener"); });
+  try {
+    const lines = Reflect.apply(TuiMainScreen.prototype.render, tui, [80]);
+    assert.ok(Array.isArray(lines));
+  } finally {
+    unwatch();
+  }
+  assert.deepEqual(Object.getOwnPropertyDescriptor(TuiMainScreen.prototype, "render"), original);
+});
+
 test("render hook locates its listener by editor identity when children are reordered", () => {
   const editorContainer = new Container();
   editorContainer.addChild(editorComponent());

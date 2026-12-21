@@ -20,7 +20,9 @@ export class ProjectMaintenance {
   async recover(record: SessionRecord): Promise<SessionRecord> {
     if (!record.running || isAlive(record.pid)) return record;
     // recheck after the pid has died: it may have persisted a completion before exiting.
-    const latest = await readJsonFile(this.records.path(record.id), isSessionRecord) ?? record;
+    let latest: SessionRecord;
+    try { latest = await readJsonFile(this.records.path(record.id), isSessionRecord) ?? record; }
+    catch { latest = record; }
     if (!latest.running || isAlive(latest.pid)) {
       await this.records.remember(latest.id, latest);
       return latest;

@@ -14,16 +14,19 @@ export default function flex(pi: ExtensionAPI): void {
 
 export function installFlex(runtime: SessionRuntime): void {
   const { pi, facts, scope } = runtime;
-  const errors = new ErrorReporter((message) => {
-    facts.context()?.ui.notify(`flex: ${message}`, "warning");
-  });
-  const reportError = (error: unknown): void => { errors.report(error); };
+  const notify = (message: string, level: "info" | "warning" | "error"): void => {
+    try { facts.context()?.ui.notify(message, level); } catch {}
+  };
+  const errors = new ErrorReporter((message) => { notify(`flex: ${message}`, "warning"); });
+  const reportError = (error: unknown): void => {
+    try { errors.report(error); } catch {}
+  };
   scope.onDispose(facts.on("session_start", () => { errors.reset(); }));
 
   const wiring: { coordinator?: FlexCoordinator; panel?: PanelController } = {};
   const presence = new PresenceService({
     reportError,
-    notify: (message) => { facts.context()?.ui.notify(message, "warning"); },
+    notify: (message) => { notify(message, "warning"); },
     onStateChange: (state, error) => { wiring.coordinator?.presenceChanged(state, error); },
   });
   const widget = new WidgetService({ reportError });

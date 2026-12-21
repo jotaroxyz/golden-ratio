@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import type { PresenceState } from "./processes.ts";
 import type { PresenceConfig } from "./config.ts";
@@ -77,7 +78,7 @@ function pipePaths(): string[] {
 		dirs.add(`${clean}/snap.discord`);
 		dirs.add(`${clean}/app/com.discordapp.Discord`);
 	}
-	return [...dirs].flatMap((dir) => pipes(`${dir}/`));
+	return [...dirs].filter((dir) => existsSync(dir)).flatMap((dir) => pipes(`${dir}/`));
 }
 
 type HandshakeResult = { socket: Socket; rest: Buffer };
@@ -142,7 +143,15 @@ export class DiscordPresence {
 		this.stopped = false;
 		this.epoch++;
 		this.setState("connecting");
-		void this.connect(this.epoch);
+		this.connectLater(this.epoch);
+	}
+
+	private connectLater(epoch: number): void {
+		void this.connect(epoch).catch((error) => {
+			if (this.stopped || epoch !== this.epoch) return;
+			this.setState("error", error instanceof Error ? error.message : String(error));
+			this.scheduleRetry(epoch);
+		});
 	}
 
 	stop(): void {
@@ -150,6 +159,7 @@ export class DiscordPresence {
 		this.epoch++;
 		this.attempts = 0;
 		clearTimeout(this.retryTimer);
+		this.retryTimer = undefined;
 		clearTimeout(this.sendTimer);
 		this.sendTimer = undefined;
 		this.pending?.destroy();
@@ -242,7 +252,13 @@ export class DiscordPresence {
 			socket.on("data", onData);
 			socket.on("error", onError);
 			socket.on("close", onClose);
-			socket.once("connect", () => socket.write(frame(OP.HANDSHAKE, { v: 1, client_id: this.clientId })));
+			socket.once("connect", () => {
+				try {
+					socket.write(frame(OP.HANDSHAKE, { v: 1, client_id: this.clientId }));
+				} catch (error) {
+					finish(error instanceof Error ? error : new Error(String(error)));
+				}
+			});
 		});
 	}
 
@@ -275,7 +291,7 @@ export class DiscordPresence {
 		if (this.stopped || epoch !== this.epoch) return;
 		clearTimeout(this.retryTimer);
 		const delay = RETRY_MS[Math.min(this.attempts++, RETRY_MS.length - 1)];
-		this.retryTimer = setTimeout(() => { void this.connect(epoch); }, delay);
+		this.retryTimer = setTimeout(() => { this.connectLater(epoch); }, delay);
 		this.retryTimer.unref();
 	}
 
@@ -294,12 +310,16 @@ export class DiscordPresence {
 		if (payload === this.sentPayload) return;
 		this.sentPayload = payload;
 		this.lastSent = Date.now();
-		this.socket.write(
-			frame(OP.FRAME, {
-				cmd: "SET_ACTIVITY",
-				args: { pid: process.pid, activity: this.activity },
-				nonce: randomUUID(),
-			}),
-		);
+		try {
+			this.socket.write(
+				frame(OP.FRAME, {
+					cmd: "SET_ACTIVITY",
+					args: { pid: process.pid, activity: this.activity },
+					nonce: randomUUID(),
+				}),
+			);
+		} catch {
+			this.socket.destroy();
+		}
 	}
 }

@@ -3,10 +3,17 @@ import { buildPage, htmlHeaders, idleShutdown, json, listenPanel, readBody, stat
 
 const PAGE = fileURLToPath(new URL("./page.html", import.meta.url));
 const STYLE = fileURLToPath(new URL("./styles.css", import.meta.url));
-const MODULES = staticModuleAssets({
-	url: "/assets/flex/main.js",
-	file: fileURLToPath(new URL("./client/main.js", import.meta.url)),
-});
+const MAIN = fileURLToPath(new URL("./client/main.js", import.meta.url));
+type PageBundle = ReturnType<typeof buildPage>;
+let cachedPage: PageBundle | undefined;
+const pageBundle = (): PageBundle => (cachedPage ??= buildPage({
+	html: PAGE,
+	assets: [{ url: "/assets/flex/styles.css", file: STYLE }, ...staticModuleAssets({ url: "/assets/flex/main.js", file: MAIN })],
+	replace: {
+		__PAGE_STYLE__: "/assets/flex/styles.css",
+		__PAGE_SCRIPT__: "/assets/flex/main.js",
+	},
+}));
 
 export type PanelDeps = {
 	state: () => Promise<unknown>;
@@ -19,14 +26,7 @@ export type PanelDeps = {
 export type Panel = { url: string; close: () => void; closed: () => boolean };
 
 export async function startPanel(deps: PanelDeps): Promise<Panel> {
-	const page = buildPage({
-		html: PAGE,
-		assets: [{ url: "/assets/flex/styles.css", file: STYLE }, ...MODULES],
-		replace: {
-			__PAGE_STYLE__: "/assets/flex/styles.css",
-			__PAGE_SCRIPT__: "/assets/flex/main.js",
-		},
-	});
+	const page = pageBundle();
 	const pageRoute: PanelRoute = (_req, res) => {
 		res.writeHead(200, htmlHeaders());
 		res.end(page.html);

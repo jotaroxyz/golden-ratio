@@ -1,6 +1,6 @@
 /* eslint-disable no-control-regex -- terminal sanitization deliberately matches control bytes. */
 
-const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f]/g;
+const DISPLAY_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f\t]/g;
 
 export interface TerminalStripper {
   push(text: string): string;
@@ -45,19 +45,54 @@ export function createTerminalStripper(options: TerminalStripperOptions = {}): T
   return {
     push(text: string): string {
       let out = "";
-      for (let index = 0; index < text.length; index++) {
-        const code = text.charCodeAt(index);
+      let index = 0;
+      const length = text.length;
+      while (index < length) {
+        if (state === "text") {
+          let end = index;
+          while (end < length) {
+            const code = text.charCodeAt(end);
+            if (code === 0x1b) break;
+            if (code < 0x20) {
+              if (code === 0x09 || code === 0x0a || code === 0x0d || preserveControls) {
+                end++;
+                continue;
+              }
+              break;
+            }
+            if (code < 0x7f) {
+              end++;
+              continue;
+            }
+            if (code === 0x7f) {
+              if (preserveControls) {
+                end++;
+                continue;
+              }
+              break;
+            }
+            if (code <= 0x9f || isBidi(code) || isLineSeparator(code) || isAnnotation(code)) break;
+            end++;
+          }
+          if (end > index) {
+            out += text.slice(index, end);
+            index = end;
+          }
+          if (index >= length) break;
+          const code = text.charCodeAt(index);
+          if (code === 0x1b) state = "esc";
+          else if (code >= 0x80 && code <= 0x9f) state = c1Introducer(code) ?? "text";
+          else if (isLineSeparator(code)) out += "\n";
+          else if (isBidi(code) || isAnnotation(code)) {
+            // Drop invisible control characters.
+          } else if (code < 0x20 || code === 0x7f) {
+            if (preserveControls) out += text.charAt(index);
+          } else out += text.charAt(index);
+          index++;
+          continue;
+        }
+        const code = text.charCodeAt(index++);
         switch (state) {
-          case "text":
-            if (code === 0x1b) state = "esc";
-            else if (code >= 0x80 && code <= 0x9f) state = c1Introducer(code) ?? "text";
-            else if (isBidi(code)) break;
-            else if (isLineSeparator(code)) out += "\n";
-            else if (isAnnotation(code)) break;
-            else if (code < 0x20 || code === 0x7f) {
-              if (preserveControls || code === 0x09 || code === 0x0a || code === 0x0d) out += text.charAt(index);
-            } else out += text.charAt(index);
-            break;
           case "esc":
             if (code === 0x1b) break;
             if (code === 0x5b) state = "csi";
@@ -126,9 +161,8 @@ export function stripTerminalControls(value: string): string {
 /** Multi-line terminal output safe to render: controls removed, line breaks preserved. */
 export function sanitizeTerminal(value: unknown, tabWidth = 3): string {
   if (typeof value !== "string") return "";
-  return stripTerminalControls(value)
-    .replace(CONTROLS, "")
-    .replace(/\t/g, " ".repeat(Math.max(0, tabWidth)));
+  const spaces = " ".repeat(Math.max(0, tabWidth));
+  return stripTerminalControls(value).replace(DISPLAY_CONTROLS, (character) => character === "\t" ? spaces : "");
 }
 
 /** Single-row display text: controls become spaces without collapsing content spacing. */

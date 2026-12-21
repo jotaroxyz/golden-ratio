@@ -57,6 +57,7 @@ export class FlexCoordinator {
   private presenceState: PresenceState = "off";
   private presenceError = "";
   private pendingTotals?: UsageTotals;
+  private totalsCache?: { manager: unknown; key: string; count: number; totals: UsageTotals };
   private presenceEpoch = 0;
   private refreshTimer?: NodeJS.Timeout;
   private selectionTimer?: NodeJS.Timeout;
@@ -135,7 +136,7 @@ export class FlexCoordinator {
     const contextUsage = ctx.getContextUsage();
     const info = this.self;
     const snapshot = this.deps.facts.snapshot();
-    const totals = sessionTotals ?? transcriptTotals(ctx.sessionManager.getEntries());
+    const totals = sessionTotals ?? this.sessionTotals(ctx);
     return {
       stats: stats ?? (light ? await this.store.getSummary(statsAgeMs) : await this.store.get(statsAgeMs)),
       model: info?.model || snapshot.model?.id,
@@ -153,6 +154,20 @@ export class FlexCoordinator {
       processes,
       startedAt: snapshot.startedAt,
     };
+  }
+
+  private sessionTotals(ctx: ExtensionContext): UsageTotals {
+    const manager = ctx.sessionManager as ExtensionContext["sessionManager"] & { getEntryCount?: () => number };
+    const identity = this.deps.facts.identity();
+    const key = `${identity.key}:${identity.generation}`;
+    const count = typeof manager.getEntryCount === "function" ? manager.getEntryCount() : undefined;
+    const cached = this.totalsCache;
+    if (count !== undefined && cached && cached.manager === manager && cached.key === key && cached.count === count) {
+      return cached.totals;
+    }
+    const totals = transcriptTotals(manager.getEntries());
+    if (count !== undefined) this.totalsCache = { manager, key, count, totals };
+    return totals;
   }
 
   activeProcesses(): ProcessInfo[] {
@@ -201,7 +216,20 @@ export class FlexCoordinator {
   }
 
   private every(ms: number, tick: () => Promise<void>): NodeJS.Timeout {
-    const timer = setInterval(() => { void tick().catch(this.deps.reportError); }, ms);
+    let busy = false;
+    const timer = setInterval(() => {
+      if (busy) return;
+      busy = true;
+      void (async () => {
+        try {
+          await tick();
+        } catch (error) {
+          this.deps.reportError(error);
+        } finally {
+          busy = false;
+        }
+      })();
+    }, ms);
     timer.unref();
     return timer;
   }
@@ -212,6 +240,8 @@ export class FlexCoordinator {
 
   private startRefreshTimer(): void {
     clearInterval(this.refreshTimer);
+    this.refreshTimer = undefined;
+    if (this.stopped) return;
     this.refreshTimer = this.every(this.intervalMs(), async () => {
       this.reloadConfig();
       await this.syncPresence(true);
@@ -220,8 +250,15 @@ export class FlexCoordinator {
   }
 
   reloadConfig(): void {
-    const snapshot = loadConfigSnapshot();
-    if (snapshot.stamp === this.configStamp || this.stopped) return;
+    if (this.stopped) return;
+    let snapshot: { config: FlexConfig; stamp: string };
+    try {
+      snapshot = loadConfigSnapshot();
+    } catch (error) {
+      this.deps.reportError(error);
+      return;
+    }
+    if (snapshot.stamp === this.configStamp) return;
     const intervalChanged = snapshot.config.presence.updateIntervalSec !== this.configValue.presence.updateIntervalSec;
     this.configValue = snapshot.config;
     this.configStamp = snapshot.stamp;
@@ -264,6 +301,7 @@ export class FlexCoordinator {
     this.presenceState = "off";
     this.presenceError = "";
     this.self = undefined;
+    this.totalsCache = undefined;
     this.deps.widget.resetSession();
     this.stopped = false;
     this.reloadConfig();
@@ -287,6 +325,7 @@ export class FlexCoordinator {
     this.presenceError = "";
     removeProcess();
     this.self = undefined;
+    this.totalsCache = undefined;
     this.deps.widget.shutdown();
     this.deps.onSessionEnd?.();
   }
@@ -297,31 +336,35 @@ export class FlexCoordinator {
   }
 
   publishSelfProcess(totals?: UsageTotals): void {
-    const ctx = this.deps.facts.context();
-    const snapshot = this.deps.facts.snapshot();
-    if (!snapshot.interactive || this.stopped || !ctx) return;
-    const sessionTotals = totals ?? this.pendingTotals ?? transcriptTotals(ctx.sessionManager.getEntries());
-    this.self = {
-      pid: process.pid,
-      sessionId: snapshot.sessionId,
-      sessionName: snapshot.sessionName,
-      model: snapshot.model?.id ?? "",
-      provider: snapshot.model?.provider ?? "",
-      project: basename(snapshot.cwd),
-      cwd: snapshot.cwd,
-      branch: gitBranch(snapshot.cwd),
-      thinking: snapshot.thinking,
-      contextPercent: ctx.getContextUsage()?.percent ?? null,
-      sessionTokens: sessionTotals.total,
-      sessionCost: sessionTotals.cost,
-      streaming: snapshot.working,
-      lastActivity: snapshot.lastActivity,
-      startedAt: snapshot.startedAt,
-      updatedAt: Date.now(),
-      presence: this.presenceState,
-      presenceError: this.presenceError,
-    };
-    try { publish(this.self); } catch (error) { this.deps.reportError(error); }
+    try {
+      const ctx = this.deps.facts.context();
+      const snapshot = this.deps.facts.snapshot();
+      if (!snapshot.interactive || this.stopped || !ctx) return;
+      const sessionTotals = totals ?? this.pendingTotals ?? this.sessionTotals(ctx);
+      this.self = {
+        pid: process.pid,
+        sessionId: snapshot.sessionId,
+        sessionName: snapshot.sessionName,
+        model: snapshot.model?.id ?? "",
+        provider: snapshot.model?.provider ?? "",
+        project: basename(snapshot.cwd),
+        cwd: snapshot.cwd,
+        branch: gitBranch(snapshot.cwd),
+        thinking: snapshot.thinking,
+        contextPercent: ctx.getContextUsage()?.percent ?? null,
+        sessionTokens: sessionTotals.total,
+        sessionCost: sessionTotals.cost,
+        streaming: snapshot.working,
+        lastActivity: snapshot.lastActivity,
+        startedAt: snapshot.startedAt,
+        updatedAt: Date.now(),
+        presence: this.presenceState,
+        presenceError: this.presenceError,
+      };
+      publish(this.self);
+    } catch (error) {
+      this.deps.reportError(error);
+    }
   }
 
   private stopPresence(): void {
@@ -341,7 +384,7 @@ export class FlexCoordinator {
     try {
       // Session fields are live; all-time/day totals can lag two minutes without anyone noticing,
       // and that turns the only expensive part (walking the session tree) into a rare scan.
-      const totals = transcriptTotals(ctx.sessionManager.getEntries());
+      const totals = this.sessionTotals(ctx);
       const vars = buildVariables(await this.variableContext(ctx, processes, 120_000, undefined, true, totals));
       const profile = this.configValue.presence;
       if (this.stopped || epoch !== this.presenceEpoch || !this.deps.facts.isCurrent(session)
@@ -425,7 +468,7 @@ export class FlexCoordinator {
     this.configValue = loaded.config;
     this.configStamp = loaded.stamp;
     this.deps.clearError();
-    if (this.deps.facts.snapshot().interactive) this.startRefreshTimer();
+    if (!this.stopped && this.deps.facts.snapshot().interactive) this.startRefreshTimer();
     this.publishSelfProcess();
     if (this.stopped || !this.deps.facts.snapshot().interactive) return;
     await this.syncPresence(true);

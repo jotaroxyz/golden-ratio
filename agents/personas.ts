@@ -23,18 +23,22 @@ export function parseCapabilities(value: unknown): Capabilities {
   const trimmed = value.trim();
   if (trimmed === "all") return { tools: null, bash: null };
   const tools: string[] = [];
+  const seen = new Set<string>();
   let bash: string[] | null = null;
   const entry = /([a-zA-Z_][\w:.-]*)(?:\(([^()]*)\))?/y;
+  const separator = /[\s,]+/y;
   let offset = 0;
   while (offset < value.length) {
-    offset += value.slice(offset).match(/^[\s,]*/)?.[0].length ?? 0;
+    separator.lastIndex = offset;
+    if (separator.exec(value)) offset = separator.lastIndex;
     if (offset === value.length) break;
     entry.lastIndex = offset;
     const [, name, commands] = entry.exec(value) ?? [];
     if (!name || (entry.lastIndex < value.length && !/[\s,]/.test(value.charAt(entry.lastIndex)))) {
       throw new Error(`invalid tools near ${JSON.stringify(value.slice(offset))}`);
     }
-    if (tools.includes(name)) throw new Error(`duplicate tool: ${name}`);
+    if (seen.has(name)) throw new Error(`duplicate tool: ${name}`);
+    seen.add(name);
     if (commands !== undefined) {
       if (name !== "bash") throw new Error("only bash accepts a command list");
       bash = commands.split(/[\s,]+/).filter(Boolean);

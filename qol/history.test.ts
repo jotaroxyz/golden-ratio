@@ -183,6 +183,20 @@ test("keeps native duplicate promotion and the 100-entry bound without compactin
   assert.deepEqual(f.errors, []);
 });
 
+test("loads the navigation bound from the tail of a large journal", (t) => {
+  const entries = Array.from({ length: 4000 }, (_, index) => `prompt ${index} ${"x".repeat(80)}`);
+  const source = entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  assert.ok(Buffer.byteLength(source) > 256 * 1024);
+  const f = fixture(t, source);
+  f.install();
+  const input = editors.PiutifyEditor();
+  assert.equal(press(input, up), entries[3999]!);
+  let last = "";
+  for (let index = 0; index < 99; index++) last = press(input, up);
+  assert.equal(last, entries[3900]!);
+  assert.equal(press(input, up), entries[3900]!, "older journal entries stay outside the bound");
+});
+
 test("plain Editor dialogs retain only local history and never read or write the persistent journal", (t) => {
   const source = '"main prompt"\n';
   const f = fixture(t, source);
