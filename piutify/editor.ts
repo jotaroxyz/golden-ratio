@@ -1,6 +1,6 @@
 import {CustomEditor, type KeybindingsManager, type Theme} from "@earendil-works/pi-coding-agent";
 import {CURSOR_MARKER, renderFakeCursor, truncateToWidth, type EditorTheme, type TUI, type TuiMouseEvent, type TuiMouseEventResult} from "@earendil-works/pi-tui";
-import {attempt, columns, rescue} from "./support.ts";
+import {attempt, columns, rescue, themeKey} from "./support.ts";
 
 const fakeCursorStart = renderFakeCursor(" ").split(" ")[0]!;
 const topBorder = "\x1b_piutify:top\x07";
@@ -11,7 +11,7 @@ interface EditorRenderCache {
   width: number;
   rows: number | undefined;
   focused: boolean;
-  theme: Theme | undefined;
+  theme: unknown;
   editorTheme: unknown;
   paddingX: unknown;
   scrollOffset: unknown;
@@ -23,15 +23,37 @@ interface EditorRenderCache {
   lines: string[];
 }
 
+interface CursorOwner {
+  refs: number;
+  previous: boolean;
+  written: boolean;
+}
+
+const cursorOwners = new WeakMap<object, CursorOwner>();
+
 export function installThinCursor(tui: TUI): () => void {
-  const previous = tui.getShowHardwareCursor();
-  attempt(() => tui.setShowHardwareCursor(true), undefined); // keep the native cursor if the host rejects cursor updates.
-  attempt(() => tui.terminal.write("\x1b[6 q"), undefined); // an unavailable terminal cannot crash startup.
+  let owner = cursorOwners.get(tui);
+  if (!owner) {
+    owner = { refs: 0, previous: attempt(() => tui.getShowHardwareCursor(), false), written: false };
+    cursorOwners.set(tui, owner);
+  }
+  owner.refs++;
+  if (owner.refs === 1) {
+    attempt(() => tui.setShowHardwareCursor(true), undefined); // keep the native cursor if the host rejects cursor updates.
+    attempt(() => tui.terminal.write("\x1b[6 q"), undefined); // an unavailable terminal cannot crash startup.
+    owner.written = true;
+  }
   let restored = false;
   return () => {
     if (restored) return;
     restored = true;
-    attempt(() => tui.setShowHardwareCursor(previous), undefined); // restore is best effort.
+    const current = cursorOwners.get(tui);
+    if (!current) return;
+    current.refs = Math.max(0, current.refs - 1);
+    if (current.refs > 0) return;
+    cursorOwners.delete(tui);
+    if (!current.written) return;
+    attempt(() => tui.setShowHardwareCursor(current.previous), undefined); // restore is best effort.
     attempt(() => tui.terminal.write("\x1b[0 q"), undefined); // the terminal may already be closed.
   };
 }
@@ -54,7 +76,7 @@ export class PiutifyEditor extends CustomEditor {
       && cache.width === width
       && cache.rows === this.tui.terminal.rows
       && cache.focused === this.focused
-      && cache.theme === theme
+      && cache.theme === themeKey(theme)
       && cache.editorTheme === Reflect.get(this, "theme")
       && cache.paddingX === Reflect.get(this, "paddingX")
       && cache.scrollOffset === Reflect.get(this, "scrollOffset")
@@ -104,7 +126,7 @@ export class PiutifyEditor extends CustomEditor {
       width,
       rows: this.tui.terminal.rows,
       focused: this.focused,
-      theme,
+      theme: themeKey(theme),
       editorTheme: Reflect.get(this, "theme"),
       paddingX: Reflect.get(this, "paddingX"),
       scrollOffset: Reflect.get(this, "scrollOffset"),

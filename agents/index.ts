@@ -1,6 +1,5 @@
-import { readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   getAgentDir, truncateHead,
   type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext,
@@ -13,7 +12,8 @@ import { usePromptPipeline, type PersonaPromptInput, type PromptPipeline } from 
 import { contributeSettings } from "../settings.ts";
 import { isRecord } from "../util.ts";
 import { PERSONA_STATE, isPersonaState, lastCustomEntryData, type PersonaState } from "../session.ts";
-import { childPersonas, mainPersonas, parsePersona, type Persona } from "./personas.ts";
+import { sanitizeTerminal, singleLine } from "../tui/text.ts";
+import { childPersonas, loadPersonas, mainPersonas, type Persona } from "./personas.ts";
 import { autoResumeEnabled } from "../qol/auto-resume.ts";
 import { blockedToolReason } from "./policy.ts";
 import { Subagents, type ChildResult } from "./subagents.ts";
@@ -41,69 +41,12 @@ export const agentsConfigSchema: ConfigSection<AgentsConfig> = {
   parse(value) {
     const stored = value ?? {};
     if (!isRecord(stored)) throw new Error("agents config must be an object");
-    return { directory: optionalString(stored.directory, "directory"), persona: optionalString(stored.persona, "persona") };
+    const persona = stored.persona !== undefined ? stored.persona : stored.default;
+    return { directory: optionalString(stored.directory, "directory"), persona: optionalString(persona, "persona") };
   },
   serialize: (value) => ({ directory: value.directory, persona: value.persona }),
 };
 defineConfigSection("agents", agentsConfigSchema);
-
-interface CachedPersonaFile {
-  stamp: string;
-  persona?: Persona;
-  error?: string;
-}
-
-interface PersonaCatalog {
-  directory: string;
-  files: Map<string, CachedPersonaFile>;
-  personas: Persona[];
-  errors: string[];
-}
-
-let catalog: PersonaCatalog | undefined;
-
-async function loadPersonasCached(directory: string): Promise<{ personas: Persona[]; errors: string[] }> {
-  const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  });
-  const files = new Map<string, CachedPersonaFile>();
-  const previous = catalog?.directory === directory ? catalog.files : undefined;
-  let changed = !catalog || catalog.directory !== directory || (previous?.size ?? 0) !== entries.filter((file) => /\.md$/i.test(file.name) && (file.isFile() || file.isSymbolicLink())).length;
-  await Promise.all(entries.filter((file) => /\.md$/i.test(file.name) && (file.isFile() || file.isSymbolicLink())).map(async (file) => {
-    const path = join(directory, file.name);
-    let stamp: string;
-    try {
-      const info = await stat(path);
-      stamp = `${info.mtimeMs}:${info.size}:${info.ino}`;
-    } catch (error) {
-      stamp = `error:${error instanceof Error ? error.message : String(error)}`;
-    }
-    const cached = previous?.get(file.name);
-    if (cached && cached.stamp === stamp) {
-      files.set(file.name, cached);
-      return;
-    }
-    changed = true;
-    try {
-      const source = await readFile(path, "utf8");
-      files.set(file.name, { stamp, persona: parsePersona(basename(file.name, file.name.slice(-3)), source) });
-    } catch (error) {
-      files.set(file.name, { stamp, error: `${file.name}: ${error instanceof Error ? error.message : String(error)}` });
-    }
-  }));
-  if (!changed && catalog) return { personas: catalog.personas, errors: catalog.errors };
-  const personas: Persona[] = [];
-  const errors: string[] = [];
-  for (const file of files.values()) {
-    if (file.persona) personas.push(file.persona);
-    if (file.error) errors.push(file.error);
-  }
-  personas.sort((a, b) => a.name.localeCompare(b.name));
-  errors.sort();
-  catalog = { directory, files, personas, errors };
-  return { personas, errors };
-}
 
 export default function agents(pi: ExtensionAPI): void {
   installAgents(pi, usePromptPipeline(pi));
@@ -113,11 +56,17 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   let context: ExtensionContext;
   let unavailableNotified = "";
   let personas: Persona[] = [];
-  let availableSource: Persona[] | undefined;
   let availablePersonas: Persona[] = [];
   let state: PersonaState = {};
   let config: AgentsConfig = {};
+  let baselineTools: string[] | undefined;
+  let ownedTools: string[] | undefined;
   const subagents = new Subagents(pi, () => context, autoResumeEnabled);
+
+  function notifyError(ctx: ExtensionContext, error: unknown): void {
+    const message = singleLine(String(error));
+    if (message) ctx.ui.notify(message, "error");
+  }
 
   function directory() {
     const value = config.directory;
@@ -132,39 +81,52 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   function applyState(next: PersonaState, ctx: ExtensionContext, persist = false): void {
     const name = next.name;
     const persona = name ? findMain(name) : undefined;
-    const tools = persona?.tools ?? undefined;
     const unavailable = !!name && !persona;
-    const previousTools = next.previousTools ?? (unavailable || tools !== undefined ? pi.getActiveTools() : undefined);
-    const nextTools = unavailable ? [] : tools ?? previousTools;
-    // A persona without a tool list is a filter that does not narrow anything, so the host set is authoritative.
-    if (nextTools !== undefined) pipeline.setActiveTools(nextTools);
-    state = !name ? {} : unavailable || tools !== undefined ? { name, previousTools } : { name };
-    if (unavailable && unavailableNotified !== name) ctx.ui.notify(`main persona is unavailable: ${name}`, "error");
+    const restricted = unavailable || (persona !== undefined && persona.tools !== null);
+    if (restricted) {
+      const target = unavailable ? [] : [...persona!.tools!];
+      if (ownedTools === undefined) baselineTools = pi.getActiveTools();
+      ownedTools = target;
+      pipeline.setActiveTools(target);
+    } else if (ownedTools !== undefined) {
+      const restore = baselineTools;
+      ownedTools = undefined;
+      baselineTools = undefined;
+      if (restore !== undefined) pipeline.setActiveTools(restore);
+    }
+    state = name ? { name } : {};
+    if (unavailable && unavailableNotified !== name) notifyError(ctx, `main persona is unavailable: ${name}`);
     unavailableNotified = unavailable ? name : "";
-    ctx.ui.setStatus(PERSONA_STATE, name);
+    ctx.ui.setStatus(PERSONA_STATE, name ? singleLine(name) : undefined);
     if (persist) pi.appendEntry(PERSONA_STATE, state);
   }
 
   function applyName(name: string | undefined, ctx: ExtensionContext): void {
     if (name && !findMain(name)) throw new Error(`unknown main persona: ${name}`);
-    // Only a persona that declares tools needs a restore baseline; clearing it restores that baseline.
-    applyState({ ...(name ? { name } : {}), ...(state.previousTools !== undefined ? { previousTools: state.previousTools } : {}) }, ctx, true);
+    applyState(name ? { name } : {}, ctx, true);
+  }
+
+  async function refreshCatalog(ctx: ExtensionContext): Promise<void> {
+    try {
+      const loaded = await loadPersonas(directory());
+      personas = loaded.personas;
+      availablePersonas = childPersonas(personas);
+      for (const error of loaded.errors) notifyError(ctx, error);
+    } catch (error) {
+      personas = [];
+      availablePersonas = [];
+      notifyError(ctx, error);
+    }
   }
 
   async function discover(ctx: ExtensionContext): Promise<void> {
-    const loaded = await loadPersonasCached(directory());
-    personas = loaded.personas;
-    if (availableSource !== personas) {
-      availableSource = personas;
-      availablePersonas = childPersonas(personas);
-    }
+    await refreshCatalog(ctx);
     applyState(state, ctx);
-    loaded.errors.forEach((error) => ctx.ui.notify(error, "error"));
   }
 
   function currentPersona(): Persona | undefined {
     const persona = state.name ? findMain(state.name) : undefined;
-    if (state.name && !persona) throw new Error(`main persona is unavailable: ${state.name}`);
+    if (state.name && !persona) throw new Error(`main persona is unavailable: ${singleLine(state.name)}`);
     return persona;
   }
 
@@ -175,17 +137,38 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
     if (choice !== undefined) applyName(choice || undefined, ctx);
   }
 
-  function restoreStored(ctx: ExtensionContext): void {
+  async function restore(ctx: ExtensionContext): Promise<void> {
+    try {
+      config = await readSection("agents");
+    } catch (error) {
+      config = {};
+      notifyError(ctx, error);
+    }
+    await refreshCatalog(ctx);
     const stored = lastCustomEntryData(ctx.sessionManager.getBranch(), PERSONA_STATE);
-    applyState((isPersonaState(stored) ? stored : undefined) ?? { name: config.persona }, ctx);
-    subagents.restore();
+    let next: PersonaState = {};
+    if (isPersonaState(stored)) next = stored.name ? { name: stored.name } : {};
+    else if (config.persona) next = { name: config.persona };
+    try {
+      applyState(next, ctx);
+    } catch (error) {
+      notifyError(ctx, error);
+    }
+    try {
+      subagents.restore();
+    } catch (error) {
+      notifyError(ctx, error);
+    }
   }
 
   pi.registerCommand("persona", {
     description: "select a main-agent persona",
     getArgumentCompletions: (prefix) => {
       const choices = ["none", ...mainPersonas(personas).map((persona) => persona.name)].filter((name) => name.startsWith(prefix));
-      return choices.map((name) => ({ value: name, label: name, description: personas.find((persona) => persona.name === name)?.description }));
+      return choices.map((name) => {
+        const persona = name === "none" ? undefined : mainPersonas(personas).find((candidate) => candidate.name === name);
+        return { value: name, label: name, description: persona?.description ? singleLine(persona.description) : undefined };
+      });
     },
     async handler(args, ctx) {
       try {
@@ -193,7 +176,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
           await discover(ctx);
           applyName(args.trim() === "none" ? undefined : args.trim(), ctx);
         } else await choose(ctx);
-      } catch (error) { ctx.ui.notify(String(error), "error"); }
+      } catch (error) { notifyError(ctx, error); }
     },
   });
 
@@ -209,7 +192,8 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
       async open(ctx) {
         await discover(ctx);
         const choice = await pickPersona(ctx, mainPersonas(personas), config.persona, "default persona");
-        if (choice !== undefined) config = await updateSection("agents", { persona: choice || undefined });
+        if (choice === undefined) return;
+        config = await updateSection("agents", { persona: choice || undefined });
       },
     },
     {
@@ -261,13 +245,16 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
       };
     },
     renderCall(args, theme) {
-      const ids = args.tasks.map((task) => task.id).join(", ") || "…";
+      const ids = singleLine(args.tasks.map((task) => task.id).join(", ")) || "…";
       return new Text(theme.fg("toolTitle", "delegate ") + ids, 0, 0);
     },
     renderResult(result, options, theme) {
-      if (options.expanded) return new Text(result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"), 0, 0);
+      if (options.expanded) {
+        const text = sanitizeTerminal(result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"));
+        return new Text(text, 0, 0);
+      }
       const details = (result.details as Record<string, unknown> | undefined)?.results as ChildResult[] | undefined;
-      const text = (details ?? []).map((child) => `${child.id} · ${child.persona} · ${theme.fg(child.status === "error" ? "error" : "muted", child.status)}`).join("\n");
+      const text = (details ?? []).map((child) => `${singleLine(child.id)} · ${singleLine(child.persona)} · ${theme.fg(child.status === "error" ? "error" : "muted", singleLine(child.status))}`).join("\n");
       return new Text(text, 0, 0);
     },
   });
@@ -275,28 +262,24 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   pi.on("session_start", async (_event, ctx) => {
     context = ctx;
     pipeline.reset();
-    try {
-      config = await readSection("agents");
-      await discover(ctx);
-      restoreStored(ctx);
-    } catch (error) {
-      ctx.ui.notify(String(error), "error");
-    }
+    await restore(ctx);
   });
 
   pipeline.setPersona((): PersonaPromptInput => ({ persona: currentPersona(), available: availablePersonas }));
   pi.on("before_agent_start", (_event, ctx) => { context = ctx; });
 
   pi.on("tool_call", (event) => {
-    const persona = findMain(state.name);
-    const reason = state.name && !persona ? `main persona is unavailable: ${state.name}` : persona ? blockedToolReason(persona, event.toolName, event.input) : undefined;
-    return reason ? { block: true, reason } : undefined;
+    const persona = state.name ? findMain(state.name) : undefined;
+    const reason = state.name && !persona
+      ? `main persona is unavailable: ${singleLine(state.name)}`
+      : persona ? blockedToolReason(persona, event.toolName, event.input) : undefined;
+    return reason ? { block: true, reason: singleLine(reason) } : undefined;
   });
 
-  pi.on("session_tree", (_event, ctx) => {
+  pi.on("session_tree", async (_event, ctx) => {
     context = ctx;
     pipeline.reset();
-    restoreStored(ctx);
+    await restore(ctx);
   });
   pi.on("session_shutdown", () => subagents.close());
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,8 @@ import { after, test } from "node:test";
 import { isolateAgentDir } from "../tests/isolate.ts";
 import { DEFAULT_PRESENCE } from "./config.ts";
 import { buildActivity, DiscordPresence } from "./presence.ts";
-import { listProcesses, type ProcessInfo } from "./processes.ts";
+import { listProcesses, publish, type ProcessInfo } from "./processes.ts";
+import { gitBranch } from "./runtime.ts";
 
 const tempDirs: string[] = [];
 after(async () => {
@@ -292,7 +293,7 @@ test("a connected IPC socket answers PING with an echoing PONG", async () => {
 	});
 });
 
-test("premature closes keep increasing reconnect backoff", { timeout: 15000 }, async () => {
+test("premature closes keep increasing reconnect backoff even after protocol traffic", { timeout: 15000 }, async () => {
 	await withPipeDir(async (dir) => {
 		const times: number[] = [];
 		const server = await startIpc(dir, 0, (socket) => {
@@ -300,7 +301,11 @@ test("premature closes keep increasing reconnect backoff", { timeout: 15000 }, a
 				if (op !== 0) return;
 				times.push(Date.now());
 				socket.write(encodeFrame(1, { cmd: "DISPATCH", evt: "READY", data: {} }));
-				setImmediate(() => socket.destroy());
+				setTimeout(() => {
+					if (socket.destroyed) return;
+					socket.write(encodeFrame(1, { cmd: "SET_ACTIVITY", nonce: "ack" }));
+					setTimeout(() => socket.destroy(), 10);
+				}, 10);
 			});
 		});
 		const { presence } = presenceHarness();
@@ -311,6 +316,46 @@ test("premature closes keep increasing reconnect backoff", { timeout: 15000 }, a
 			assert.ok(gap >= 1800, `first retry came too early: ${gap}ms`);
 			await delay(3000);
 			assert.equal(times.length, 2, `premature closes reset backoff; extra reconnects: ${times.slice(2).length}`);
+		} finally {
+			presence.stop();
+			await server.close();
+		}
+	});
+});
+
+test("frames coalesced after READY are dispatched and an ERROR response surfaces", async () => {
+	await withPipeDir(async (dir) => {
+		let connections = 0;
+		const server = await startIpc(dir, 0, (socket) => {
+			connections++;
+			handleFrames(socket, (op, data) => {
+				if (op === 0) {
+					if (connections === 1) {
+						socket.write(Buffer.concat([
+							encodeFrame(1, { cmd: "DISPATCH", evt: "READY", data: {} }),
+							encodeFrame(2, {}),
+						]));
+					} else {
+						socket.write(encodeFrame(1, { cmd: "DISPATCH", evt: "READY", data: {} }));
+					}
+				} else if (op === 1 && typeof data.nonce === "string") {
+					socket.write(encodeFrame(1, {
+						cmd: "SET_ACTIVITY",
+						evt: "ERROR",
+						nonce: data.nonce,
+						data: { code: 4000, message: "invalid activity" },
+					}));
+				}
+			});
+		});
+		const { presence, waitFor } = presenceHarness();
+		try {
+			presence.start("123456789012345678");
+			await waitUntil(() => connections >= 2, 5000);
+			await waitFor("connected", 3000);
+			presence.setActivity(buildActivity({ ...DEFAULT_PRESENCE, details: "hello", state: "world" }, {}, 0));
+			await waitFor("error", 2000);
+			assert.equal(presence.error, "invalid activity");
 		} finally {
 			presence.stop();
 			await server.close();
@@ -357,6 +402,78 @@ test("listProcesses removes stale snapshots and keeps live ones", async () => {
 	} finally {
 		await restore();
 	}
+});
+
+test("listProcesses uses process identity instead of heartbeat age and reaps old temp files", async () => {
+	const { root, restore } = await isolateAgentDir("flex-processes-identity-");
+	try {
+		const dir = join(root, "golden-ratio", "flex", "processes");
+		await mkdir(dir, { recursive: true });
+		const file = join(dir, `${process.pid}.json`);
+		publish(processInfo(process.pid));
+		const written = JSON.parse(await readFile(file, "utf8")) as ProcessInfo;
+		assert.ok(written.identity);
+		written.updatedAt = 1;
+		await writeFile(file, JSON.stringify(written));
+		assert.equal(listProcesses(Date.now()).some((entry) => entry.pid === process.pid), true,
+			"an exact live process identity must not expire by heartbeat age");
+
+		const parts = required(written.identity).split(":");
+		if (parts.at(-1) !== "-") {
+			const bogusIdentity = [...parts.slice(0, -1), String(Number(parts.at(-1)) + 1)].join(":");
+			await writeFile(file, JSON.stringify({ ...written, identity: bogusIdentity, updatedAt: Date.now() }));
+			assert.equal(listProcesses(Date.now()).some((entry) => entry.pid === process.pid), false,
+				"a reused PID with a different process start time is dead");
+			await assert.rejects(stat(file), { code: "ENOENT" });
+		}
+
+		const legacyDead = join(dir, "2000000001.json");
+		await writeFile(legacyDead, JSON.stringify(processInfo(2_000_000_001, { updatedAt: 1 })));
+		assert.equal(listProcesses(Date.now()).some((entry) => entry.pid === 2_000_000_001), false);
+		await assert.rejects(stat(legacyDead), { code: "ENOENT" });
+
+		const oldTemp = join(dir, "123.json.1.old.tmp");
+		const freshTemp = join(dir, "123.json.1.fresh.tmp");
+		await writeFile(oldTemp, "old");
+		await writeFile(freshTemp, "fresh");
+		const oldTime = new Date(Date.now() - 120_000);
+		await utimes(oldTemp, oldTime, oldTime);
+		listProcesses(Date.now());
+		await assert.rejects(stat(oldTemp), { code: "ENOENT" });
+		await stat(freshTemp);
+	} finally {
+		await restore();
+	}
+});
+
+test("gitBranch revalidates repository discovery and worktree pointers", async () => {
+	const base = await mkdtemp(join(tmpdir(), "flex-runtime-"));
+	tempDirs.push(base);
+	const writeHead = async (directory: string, branch: string): Promise<void> => {
+		await mkdir(directory, { recursive: true });
+		await writeFile(join(directory, "HEAD"), `ref: refs/heads/${branch}\n`);
+	};
+	const first = join(base, "first", "sub");
+	await mkdir(first, { recursive: true });
+	assert.equal(gitBranch(first), "");
+	await writeHead(join(base, "first", ".git"), "later");
+	assert.equal(gitBranch(first), "later");
+
+	const second = join(base, "second", "sub");
+	await mkdir(second, { recursive: true });
+	await writeHead(join(base, "second", ".git"), "parent");
+	assert.equal(gitBranch(second), "parent");
+	await writeHead(join(second, ".git"), "nested");
+	assert.equal(gitBranch(second), "nested");
+
+	const external = join(base, "gitdir");
+	await writeHead(external, "worktree");
+	const worktree = join(base, "worktree");
+	await mkdir(worktree, { recursive: true });
+	await writeFile(join(worktree, ".git"), `gitdir: ${external}\n`);
+	assert.equal(gitBranch(worktree), "worktree");
+	await rm(join(worktree, ".git"));
+	assert.equal(gitBranch(worktree), "");
 });
 
 test("listProcesses never unlinks a fresh snapshot that replaced a stale read", { timeout: 15000 }, async () => {

@@ -281,6 +281,46 @@ test("terminal canvas restores reported defaults and is idempotent across theme 
   assert.equal(writes.at(-1), "\x1b]110\x07\x1b]111\x07");
 });
 
+test("overlapping thin cursor installs and terminal canvases share one baseline", () => {
+  const writes: string[] = [];
+  const settings: boolean[] = [];
+  let hardware = false;
+  const tui = {
+    terminal: { write: (value: string) => writes.push(value) },
+    getShowHardwareCursor: () => hardware,
+    setShowHardwareCursor(value: boolean) { hardware = value; settings.push(value); },
+  } as unknown as TUI;
+  const first = installThinCursor(tui);
+  const second = installThinCursor(tui);
+  assert.deepEqual(writes, ["\x1b[6 q"]);
+  assert.equal(settings.length, 1);
+  first();
+  assert.equal(hardware, true);
+  assert.deepEqual(writes, ["\x1b[6 q"]);
+  second();
+  assert.equal(hardware, false);
+  assert.deepEqual(writes, ["\x1b[6 q", "\x1b[0 q"]);
+
+  const terminalWrites: string[] = [];
+  const terminal = { write: (value: string) => terminalWrites.push(value) } as unknown as TUI["terminal"];
+  const original = { foreground: { r: 17, g: 34, b: 51 }, background: { r: 68, g: 85, b: 102 } };
+  const lower = new TerminalCanvas(terminal, original);
+  const upper = new TerminalCanvas(terminal, { foreground: { r: 1, g: 2, b: 3 }, background: { r: 4, g: 5, b: 6 } });
+  lower.apply(dark);
+  upper.apply(light);
+  upper.restore();
+  assert.equal(terminalWrites.at(-1), "\x1b]10;#d4cedb\x07\x1b]11;#201e25\x07");
+  lower.restore();
+  assert.equal(terminalWrites.at(-1), "\x1b]10;#112233\x07\x1b]11;#445566\x07");
+
+  const lateWrites: string[] = [];
+  const late = new TerminalCanvas({ write: (value: string) => lateWrites.push(value) } as unknown as TUI["terminal"], {});
+  late.apply(dark);
+  late.restore();
+  late.setOriginal(original);
+  assert.equal(lateWrites.at(-1), "\x1b]10;#112233\x07\x1b]11;#445566\x07");
+});
+
 test("real theme controller: native theme selection, reload, footer caching and shutdown", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_000_000 });
   const { root, restore } = await isolateAgentDir("piutify-test-");

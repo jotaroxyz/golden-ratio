@@ -1,40 +1,52 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { mapConcurrent, projectKey, projectLabel, READ_CONCURRENCY, type SessionFile, type SessionRevision } from "./sessions.ts";
 import {
 	ASSISTANT_ROLE, TOOL_RESULT_ROLE, USER_ROLE, addCount, addTotals, addUsage, emptyCount, emptyTotals,
-	entryKind, entryTimestamp, entryUsage, isSummaryEntry, messageOf, sessionHeader, timestampValue, usageCost, usageTotal,
+	entryKind, entryTimestamp, entryUsage, isSummaryEntry, messageOf, sessionHeader, timestampValue,
 	type SessionHeader, type UsageCount, type UsageTotals,
 } from "../session.ts";
 import { dateKey } from "../format.ts";
 import { isRecord } from "../util.ts";
-import { isSessionSummary, type SessionSummary, type SessionToolUsage } from "./session-stats.ts";
+import { hasSessionActivity, isSessionSummary, type SessionSummary, type SessionToolUsage } from "./session-stats.ts";
 
 export type ModelUsage = UsageCount;
 export type HourBucket = UsageCount;
+export type UsageEvent = { time: number; model: string; totals: UsageTotals };
 
-export type FileRecord = SessionRevision & ({ empty: 1; session?: never } | {
-	empty?: never;
-	project?: string;
-	projectLabel?: string;
-	days: Record<string, UsageTotals>;
-	dayHours?: Record<string, Record<number, HourBucket>>;
-	dayModels?: Record<string, Record<string, ModelUsage>>;
-	models?: Record<string, ModelUsage>;
-	hours?: number[];
-	session: SessionSummary;
-});
+export type FileRecord = SessionRevision & (
+	| { empty: 1; session?: never; events?: never; days?: never }
+	| {
+		empty?: never;
+		project?: string;
+		projectLabel?: string;
+		events?: UsageEvent[];
+		activityTimes?: number[];
+		/** Legacy already-localized buckets accepted from direct callers; caches store raw events. */
+		days?: Record<string, UsageTotals>;
+		dayHours?: Record<string, Record<number, HourBucket>>;
+		dayModels?: Record<string, Record<string, ModelUsage>>;
+		models?: Record<string, ModelUsage>;
+		hours?: number[];
+		session: SessionSummary;
+	}
+);
 
 const COUNT_KEYS = ["total", "cost", "messages"] as const;
 const TOTAL_KEYS = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "total", "cost", "messages"] as const;
+export const FUTURE_TOLERANCE_MS = 5 * 60_000;
+const ANCHOR_WINDOW = 64 * 1024;
 
-const isUsageCountRecord = (value: unknown): value is UsageCount => {
-	if (!isRecord(value)) return false;
-	for (const key of COUNT_KEYS) if (typeof value[key] !== "number") return false;
-	return true;
-};
 const isUsageTotalsRecord = (value: unknown): value is UsageTotals => {
 	if (!isRecord(value)) return false;
 	for (const key of TOTAL_KEYS) if (typeof value[key] !== "number") return false;
+	return true;
+};
+const isUsageCountRecord = (value: unknown): value is UsageCount => {
+	if (!isRecord(value)) return false;
+	for (const key of COUNT_KEYS) if (typeof value[key] !== "number") return false;
 	return true;
 };
 const isModelMap = (value: unknown): value is Record<string, ModelUsage> => {
@@ -42,31 +54,61 @@ const isModelMap = (value: unknown): value is Record<string, ModelUsage> => {
 	for (const key in value) if (Object.hasOwn(value, key) && !isUsageCountRecord(value[key])) return false;
 	return true;
 };
-const isDayMap = (value: unknown): value is Record<string, Record<string, ModelUsage>> => {
-	if (!isRecord(value)) return false;
-	for (const key in value) if (Object.hasOwn(value, key) && !isModelMap(value[key])) return false;
-	return true;
-};
 const isTotalsMap = (value: unknown): value is Record<string, UsageTotals> => {
 	if (!isRecord(value)) return false;
 	for (const key in value) if (Object.hasOwn(value, key) && !isUsageTotalsRecord(value[key])) return false;
 	return true;
 };
+const isDayModelMap = (value: unknown): value is Record<string, Record<string, ModelUsage>> => {
+	if (!isRecord(value)) return false;
+	for (const key in value) if (Object.hasOwn(value, key) && !isModelMap(value[key])) return false;
+	return true;
+};
+const isDayHourMap = (value: unknown): value is Record<string, Record<number, HourBucket>> => {
+	if (!isRecord(value)) return false;
+	for (const key in value) {
+		if (!Object.hasOwn(value, key)) continue;
+		const bucket = value[key];
+		if (!isRecord(bucket)) return false;
+		for (const hour in bucket) if (Object.hasOwn(bucket, hour) && !isUsageCountRecord(bucket[hour])) return false;
+	}
+	return true;
+};
+const isUsageEvent = (value: unknown): value is UsageEvent =>
+	isRecord(value)
+	&& typeof value.time === "number"
+	&& Number.isFinite(value.time)
+	&& typeof value.model === "string"
+	&& isUsageTotalsRecord(value.totals);
 
 const pick = <T extends object, K extends keyof T>(value: T, keys: readonly K[]): Pick<T, K> =>
 	Object.fromEntries(keys.map((key) => [key, value[key]])) as Pick<T, K>;
 
+const revisionFields = (file: SessionRevision): SessionRevision => ({
+	size: file.size,
+	mtimeMs: file.mtimeMs,
+	...(file.ctimeMs !== undefined ? { ctimeMs: file.ctimeMs } : {}),
+	...(file.dev !== undefined ? { dev: file.dev } : {}),
+	...(file.ino !== undefined ? { ino: file.ino } : {}),
+});
+
 export const isFileRecord = (value: unknown): value is FileRecord => {
 	if (!isRecord(value) || typeof value.size !== "number" || typeof value.mtimeMs !== "number") return false;
+	for (const key of ["ctimeMs", "dev", "ino"] as const) {
+		if (value[key] !== undefined && typeof value[key] !== "number") return false;
+	}
 	if (value.empty === 1) return true;
 	if (value.empty !== undefined) return false;
 	if (value.project !== undefined && typeof value.project !== "string") return false;
 	if (value.projectLabel !== undefined && typeof value.projectLabel !== "string") return false;
-	if (!isTotalsMap(value.days)) return false;
-	if (value.dayModels !== undefined && !isDayMap(value.dayModels)) return false;
-	if (value.dayHours !== undefined && !isDayMap(value.dayHours)) return false;
+	if (value.activityTimes !== undefined && (!Array.isArray(value.activityTimes) || !value.activityTimes.every((time) => typeof time === "number" && Number.isFinite(time)))) return false;
+	if (value.events !== undefined && (!Array.isArray(value.events) || !value.events.every(isUsageEvent))) return false;
+	if (value.days !== undefined && !isTotalsMap(value.days)) return false;
+	if (value.dayModels !== undefined && !isDayModelMap(value.dayModels)) return false;
+	if (value.dayHours !== undefined && !isDayHourMap(value.dayHours)) return false;
 	if (value.models !== undefined && !isModelMap(value.models)) return false;
-	if (value.hours !== undefined && !(Array.isArray(value.hours) && value.hours.every((hour: unknown) => typeof hour === "number"))) return false;
+	if (value.hours !== undefined && (!Array.isArray(value.hours) || !value.hours.every((hour: unknown) => typeof hour === "number"))) return false;
+	if (value.events === undefined && value.days === undefined) return false;
 	return isSessionSummary(value.session);
 };
 
@@ -100,16 +142,59 @@ export const addModelMap = (target: Record<string, ModelUsage>, source: Record<s
 	}
 };
 
+export type LocalizedUsage = {
+	days: Record<string, UsageTotals>;
+	dayHours: Record<string, Record<number, HourBucket>>;
+	dayModels: Record<string, Record<string, ModelUsage>>;
+	models: Record<string, ModelUsage>;
+};
+
+/** Local calendar day for a timestamp, rejecting dates after the reader's local today. */
+export const validLocalDate = (time: number, now = Date.now()): string | undefined => {
+	if (!Number.isFinite(time)) return undefined;
+	const key = dateKey(new Date(time));
+	return key <= dateKey(new Date(now)) ? key : undefined;
+};
+
+/** Future timestamps are accepted through the end of the current local day, then rejected. */
+const endOfLocalDay = (now = Date.now()): number => {
+	const date = new Date(now);
+	return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+};
+
+/** Localize raw usage timestamps into the reader's local calendar at read time. */
+export const localizeUsageEvents = (events: readonly UsageEvent[], now = Date.now()): LocalizedUsage => {
+	const days: Record<string, UsageTotals> = {};
+	const dayHours: Record<string, Record<number, HourBucket>> = {};
+	const dayModels: Record<string, Record<string, ModelUsage>> = {};
+	const models: Record<string, ModelUsage> = {};
+	for (const event of events) {
+		const key = validLocalDate(event.time, now);
+		if (!key) continue;
+		const date = new Date(event.time);
+		addTotals((days[key] ??= emptyTotals()), event.totals);
+		if (event.totals.total > 0 || event.totals.cost > 0 || event.totals.messages > 0) {
+			const count: UsageCount = { total: event.totals.total, cost: event.totals.cost, messages: event.totals.messages };
+			addCount((dayHours[key] ??= {})[date.getHours()] ??= emptyCount(), count);
+			addCount((dayModels[key] ??= {})[event.model] ??= emptyCount(), count);
+			addCount((models[event.model] ??= emptyCount()), count);
+		}
+	}
+	return { days, dayHours, dayModels, models };
+};
+
+type ForkOrigin = { signatures: ReadonlySet<string>; ids: ReadonlySet<string> };
+
 type ParseState = {
 	headerPhase: boolean;
 	header?: SessionHeader;
 	cwd: string;
 	since: number;
+	forkOrigin?: ForkOrigin;
+	maxTime: number;
 	currentRun: number;
-	days: Record<string, UsageTotals>;
-	dayHours: Record<string, Record<number, HourBucket>>;
-	dayModels: Record<string, Record<string, ModelUsage>>;
-	models: Record<string, ModelUsage>;
+	events: UsageEvent[];
+	activityTimes: number[];
 	tools: Record<string, SessionToolUsage>;
 	stops: Record<string, number>;
 	userMessages: number;
@@ -122,17 +207,31 @@ type ParseState = {
 	endedAt: number;
 };
 
-export type SessionParseCursor = { size: number; offset: number; state: ParseState };
+type CursorAnchor = {
+	headLen: number;
+	headHash: string;
+	tailStart: number;
+	tailHash: string;
+};
 
-const createParseState = (): ParseState => ({
+export type SessionParseCursor = {
+	size: number;
+	offset: number;
+	state: ParseState;
+	anchor?: CursorAnchor;
+	dev?: number;
+	ino?: number;
+};
+
+const createParseState = (maxTime: number, forkOrigin?: ForkOrigin): ParseState => ({
 	headerPhase: true,
 	cwd: "",
 	since: Number.NEGATIVE_INFINITY,
+	...(forkOrigin ? { forkOrigin } : {}),
+	maxTime,
 	currentRun: 0,
-	days: {},
-	dayHours: {},
-	dayModels: {},
-	models: {},
+	events: [],
+	activityTimes: [],
 	tools: {},
 	stops: {},
 	userMessages: 0,
@@ -147,102 +246,24 @@ const createParseState = (): ParseState => ({
 
 type Transaction = {
 	state: ParseState;
-	day: (key: string) => UsageTotals;
-	dayHours: (key: string) => Record<number, HourBucket>;
-	dayModels: (key: string) => Record<string, ModelUsage>;
-	model: (model: string) => ModelUsage;
 	tool: (name: string) => SessionToolUsage;
 };
 
-const createTransaction = (base: ParseState): Transaction => {
+const createTransaction = (base: ParseState, maxTime = base.maxTime): Transaction => {
+	const tools: Record<string, SessionToolUsage> = {};
+	for (const [name, usage] of Object.entries(base.tools)) tools[name] = { ...usage };
 	const state: ParseState = {
 		...base,
-		days: { ...base.days },
-		dayHours: { ...base.dayHours },
-		dayModels: { ...base.dayModels },
-		models: { ...base.models },
-		tools: { ...base.tools },
+		maxTime,
+		events: [...base.events],
+		activityTimes: [...base.activityTimes],
+		tools,
 		stops: { ...base.stops },
 	};
-	const ownedDays = new Set<string>();
-	const ownedDayHours = new Set<string>();
-	const ownedDayModels = new Set<string>();
-	const ownedModels = new Set<string>();
-	const ownedTools = new Set<string>();
 	return {
 		state,
-		day(key) {
-			let bucket = state.days[key];
-			if (!bucket) {
-				bucket = emptyTotals();
-				state.days[key] = bucket;
-				ownedDays.add(key);
-				return bucket;
-			}
-			if (!ownedDays.has(key)) {
-				bucket = { ...bucket };
-				state.days[key] = bucket;
-				ownedDays.add(key);
-			}
-			return bucket;
-		},
-		dayHours(key) {
-			const current = state.dayHours[key];
-			if (!ownedDayHours.has(key)) {
-				const next: Record<number, HourBucket> = {};
-				if (current) for (const [hour, bucket] of Object.entries(current)) next[Number(hour)] = { ...bucket };
-				state.dayHours[key] = next;
-				ownedDayHours.add(key);
-				return next;
-			}
-			if (current) return current;
-			const next: Record<number, HourBucket> = {};
-			state.dayHours[key] = next;
-			return next;
-		},
-		dayModels(key) {
-			const current = state.dayModels[key];
-			if (!ownedDayModels.has(key)) {
-				const next: Record<string, ModelUsage> = {};
-				if (current) for (const [model, bucket] of Object.entries(current)) next[model] = { ...bucket };
-				state.dayModels[key] = next;
-				ownedDayModels.add(key);
-				return next;
-			}
-			if (current) return current;
-			const next: Record<string, ModelUsage> = {};
-			state.dayModels[key] = next;
-			return next;
-		},
-		model(name) {
-			let bucket = state.models[name];
-			if (!bucket) {
-				bucket = emptyCount();
-				state.models[name] = bucket;
-				ownedModels.add(name);
-				return bucket;
-			}
-			if (!ownedModels.has(name)) {
-				bucket = { ...bucket };
-				state.models[name] = bucket;
-				ownedModels.add(name);
-			}
-			return bucket;
-		},
 		tool(name) {
-			let tool = state.tools[name];
-			if (!tool) {
-				tool = { calls: 0, errors: 0, durationMs: 0 };
-				state.tools[name] = tool;
-				ownedTools.add(name);
-				return tool;
-			}
-			if (!ownedTools.has(name)) {
-				tool = { ...tool };
-				state.tools[name] = tool;
-				ownedTools.add(name);
-			}
-			return tool;
+			return (state.tools[name] ??= { calls: 0, errors: 0, durationMs: 0 });
 		},
 	};
 };
@@ -250,10 +271,9 @@ const createTransaction = (base: ParseState): Transaction => {
 const applyHeader = (state: ParseState, header: SessionHeader): void => {
 	state.header = header;
 	state.cwd = header.cwd ?? "";
-	const forkedAt = header.parentSession ? timestampValue(header.timestamp) : Number.NaN;
-	state.since = Number.isFinite(forkedAt) ? forkedAt : Number.NEGATIVE_INFINITY;
 	const headerTime = timestampValue(header.timestamp);
-	const validHeader = Number.isFinite(headerTime) && headerTime >= state.since ? headerTime : undefined;
+	const validHeader = Number.isFinite(headerTime) && headerTime < state.maxTime ? headerTime : undefined;
+	state.since = header.parentSession && validHeader !== undefined ? validHeader : Number.NEGATIVE_INFINITY;
 	if (validHeader !== undefined) {
 		state.startedAt = validHeader;
 		state.endedAt = validHeader;
@@ -266,7 +286,15 @@ const applyEntryLine = (tx: Transaction, rawLine: string, since: number): void =
 	const entry = parseJson(rawLine);
 	if (!isRecord(entry) || entryKind(entry) === "session") return;
 	const time = entryTimestamp(entry);
-	if (!Number.isFinite(time) || time < since) return;
+	if (!Number.isFinite(time) || time >= tx.state.maxTime) return;
+	const forkOrigin = tx.state.forkOrigin;
+	if (forkOrigin) {
+		if (forkOrigin.signatures.has(JSON.stringify(entry))) return;
+		const id = typeof entry.id === "string" && entry.id ? entry.id : undefined;
+		if ((id === undefined || forkOrigin.ids.has(id)) && time < since) return;
+	} else if (time < since) {
+		return;
+	}
 	const state = tx.state;
 	state.startedAt = Math.min(state.startedAt, time);
 	state.endedAt = Math.max(state.endedAt, time);
@@ -276,6 +304,7 @@ const applyEntryLine = (tx: Transaction, rawLine: string, since: number): void =
 		state.userMessages++;
 		state.currentRun = 0;
 	} else if (message?.role === ASSISTANT_ROLE) {
+		state.activityTimes.push(time);
 		state.currentRun++;
 		state.longestRun = Math.max(state.longestRun, state.currentRun);
 		state.assistantMs += validDuration(message.durationMs) ?? 0;
@@ -303,22 +332,28 @@ const applyEntryLine = (tx: Transaction, rawLine: string, since: number): void =
 	}
 	const found = entryUsage(entry);
 	if (!found) return;
-	const date = new Date(time);
-	const key = dateKey(date);
-	addUsage(tx.day(key), found.usage, found.turn);
-	const count: UsageCount = { total: usageTotal(found.usage), cost: usageCost(found.usage), messages: found.turn ? 1 : 0 };
-	addCount(tx.dayHours(key)[date.getHours()] ??= emptyCount(), count);
-	addCount(tx.dayModels(key)[found.model] ??= emptyCount(), count);
-	addCount(tx.model(found.model), count);
+	const totals = emptyTotals();
+	addUsage(totals, found.usage, found.turn);
+	state.events.push({ time, model: found.model, totals });
+};
+
+type HeaderCandidate = { kind: "skip" } | { kind: "header"; header: SessionHeader } | { kind: "other" };
+
+const headerCandidate = (rawLine: string): HeaderCandidate => {
+	const trimmed = rawLine.replace(/^\uFEFF/, "").trim();
+	if (!trimmed) return { kind: "skip" };
+	const value = parseJson(trimmed);
+	if (value === undefined) return { kind: "skip" };
+	const header = sessionHeader(value);
+	return header ? { kind: "header", header } : { kind: "other" };
 };
 
 const processCompleteLine = (tx: Transaction, rawLine: string): void => {
 	if (tx.state.headerPhase) {
-		const trimmed = rawLine.replace(/^\uFEFF/, "").trim();
-		if (!trimmed) return;
-		const header = sessionHeader(parseJson(trimmed));
-		if (header) {
-			applyHeader(tx.state, header);
+		const candidate = headerCandidate(rawLine);
+		if (candidate.kind === "skip") return;
+		if (candidate.kind === "header") {
+			applyHeader(tx.state, candidate.header);
 			return;
 		}
 		tx.state.headerPhase = false;
@@ -326,49 +361,177 @@ const processCompleteLine = (tx: Transaction, rawLine: string): void => {
 	applyEntryLine(tx, rawLine, tx.state.since);
 };
 
-const parsedFromState = (state: ParseState) => ({
-	id: state.header?.id ?? "",
-	project: projectKey(state.cwd),
-	projectLabel: projectLabel(state.cwd),
-	...(Number.isFinite(state.startedAt) ? { startedAt: state.startedAt } : {}),
-	...(Number.isFinite(state.endedAt) ? { endedAt: state.endedAt } : {}),
-	days: state.days,
-	dayHours: state.dayHours,
-	dayModels: state.dayModels,
-	models: state.models,
-	tools: state.tools,
-	stops: state.stops,
-	userMessages: state.userMessages,
-	assistantMs: state.assistantMs,
-	longestRun: state.longestRun,
-	peakContext: state.peakContext,
-	compactions: state.compactions,
-	assistantOutput: state.assistantOutput,
-});
+const parsedFromState = (state: ParseState) => {
+	const localized = localizeUsageEvents(state.events);
+	const activityDays = new Set(Object.keys(localized.days));
+	for (const time of state.activityTimes) {
+		const key = validLocalDate(time);
+		if (!key) continue;
+		activityDays.add(key);
+		(localized.days[key] ??= emptyTotals());
+	}
+	const project = state.cwd ? projectKey(state.cwd) : "";
+	const label = state.cwd ? projectLabel(state.cwd) : "";
+	return {
+		id: state.header?.id ?? "",
+		project,
+		projectLabel: label,
+		...(Number.isFinite(state.startedAt) ? { startedAt: state.startedAt } : {}),
+		...(Number.isFinite(state.endedAt) ? { endedAt: state.endedAt } : {}),
+		days: localized.days,
+		dayHours: localized.dayHours,
+		dayModels: localized.dayModels,
+		models: localized.models,
+		events: state.events,
+		activityTimes: state.activityTimes,
+		activeDays: activityDays.size,
+		tools: state.tools,
+		stops: state.stops,
+		userMessages: state.userMessages,
+		assistantMs: state.assistantMs,
+		longestRun: state.longestRun,
+		peakContext: state.peakContext,
+		compactions: state.compactions,
+		assistantOutput: state.assistantOutput,
+	};
+};
 
 export type ParsedSession = ReturnType<typeof parsedFromState>;
 
 const parsedWithTail = (state: ParseState, rawLine: string): ParsedSession => {
 	const tx = createTransaction(state);
-	if (state.headerPhase) {
-		const trimmed = rawLine.replace(/^\uFEFF/, "").trim();
-		if (trimmed) {
-			const header = sessionHeader(parseJson(trimmed));
-			if (header) {
-				applyHeader(tx.state, header);
-				return parsedFromState(tx.state);
-			}
-			tx.state.headerPhase = false;
-			applyEntryLine(tx, rawLine, tx.state.since);
-		}
-		return parsedFromState(tx.state);
-	}
-	applyEntryLine(tx, rawLine, tx.state.since);
+	processCompleteLine(tx, rawLine);
 	return parsedFromState(tx.state);
 };
 
+const recordForkEntry = (entry: unknown, signatures: Set<string>, ids: Set<string>): void => {
+	if (!isRecord(entry) || entryKind(entry) === "session") return;
+	signatures.add(JSON.stringify(entry));
+	if (typeof entry.id === "string" && entry.id) ids.add(entry.id);
+};
+
+const forkOriginOf = (signatures: Set<string>, ids: Set<string>): ForkOrigin | undefined =>
+	signatures.size > 0 ? { signatures, ids } : undefined;
+
+const resolveParentPath = (parentSession: string | undefined, childPath?: string): string | undefined => {
+	if (!parentSession) return undefined;
+	const base = childPath ? dirname(resolve(childPath)) : process.cwd();
+	const parent = isAbsolute(parentSession) ? resolve(parentSession) : resolve(base, parentSession);
+	if (childPath && resolve(childPath) === parent) return undefined;
+	return parent;
+};
+
+const readForkOriginSync = (parentPath: string): ForkOrigin | undefined => {
+	try {
+		const signatures = new Set<string>();
+		const ids = new Set<string>();
+		for (const line of readFileSync(parentPath, "utf8").split("\n")) {
+			const trimmed = line.replace(/^\uFEFF/, "").trim();
+			if (!trimmed) continue;
+			recordForkEntry(parseJson(trimmed), signatures, ids);
+		}
+		return forkOriginOf(signatures, ids);
+	} catch {
+		return undefined;
+	}
+};
+
+const readForkOriginAsync = async (parentPath: string): Promise<ForkOrigin | undefined> => {
+	try {
+		const handle = await open(parentPath, "r");
+		try {
+			const signatures = new Set<string>();
+			const ids = new Set<string>();
+			const chunkBuffer = Buffer.allocUnsafe(64 * 1024);
+			let pending: Buffer[] = [];
+			let position = 0;
+			const consume = (raw: string) => {
+				const trimmed = raw.replace(/^\uFEFF/, "").trim();
+				if (trimmed) recordForkEntry(parseJson(trimmed), signatures, ids);
+			};
+			while (true) {
+				const { bytesRead } = await handle.read(chunkBuffer, 0, chunkBuffer.length, position);
+				if (bytesRead <= 0) break;
+				position += bytesRead;
+				const chunk = chunkBuffer.subarray(0, bytesRead);
+				let start = 0;
+				while (start < bytesRead) {
+					const newline = chunk.indexOf(0x0a, start);
+					if (newline < 0) break;
+					const piece = Buffer.from(chunk.subarray(start, newline));
+					if (pending.length > 0) {
+						pending.push(piece);
+						consume(Buffer.concat(pending).toString("utf8"));
+						pending = [];
+					} else {
+						consume(piece.toString("utf8"));
+					}
+					start = newline + 1;
+				}
+				if (start < bytesRead) pending.push(Buffer.from(chunk.subarray(start)));
+			}
+			if (pending.length > 0) consume(Buffer.concat(pending).toString("utf8"));
+			return forkOriginOf(signatures, ids);
+		} finally {
+			await handle.close().catch(() => {});
+		}
+	} catch {
+		return undefined;
+	}
+};
+
+const findHeaderInBuffer = (buf: Buffer): SessionHeader | undefined => {
+	let start = 0;
+	while (start < buf.length) {
+		const newline = buf.indexOf(0x0a, start);
+		const end = newline < 0 ? buf.length : newline;
+		const candidate = headerCandidate(buf.toString("utf8", start, end));
+		if (candidate.kind === "header") return candidate.header;
+		if (candidate.kind === "other") return undefined;
+		if (newline < 0) break;
+		start = newline + 1;
+	}
+	return undefined;
+};
+
+const readHeaderFromHandle = async (handle: Awaited<ReturnType<typeof open>>): Promise<SessionHeader | undefined> => {
+	const chunkBuffer = Buffer.allocUnsafe(64 * 1024);
+	let pending: Buffer[] = [];
+	let position = 0;
+	const consume = (raw: string): { done: boolean; header?: SessionHeader } => {
+		const candidate = headerCandidate(raw);
+		if (candidate.kind === "skip") return { done: false };
+		if (candidate.kind === "header") return { done: true, header: candidate.header };
+		return { done: true };
+	};
+	while (true) {
+		const { bytesRead } = await handle.read(chunkBuffer, 0, chunkBuffer.length, position);
+		if (bytesRead <= 0) break;
+		position += bytesRead;
+		const chunk = chunkBuffer.subarray(0, bytesRead);
+		let start = 0;
+		while (start < bytesRead) {
+			const newline = chunk.indexOf(0x0a, start);
+			if (newline < 0) break;
+			const piece = Buffer.from(chunk.subarray(start, newline));
+			const raw = pending.length > 0 ? Buffer.concat([...pending, piece]).toString("utf8") : piece.toString("utf8");
+			pending = [];
+			const result = consume(raw);
+			if (result.done) return result.header;
+			start = newline + 1;
+		}
+		if (start < bytesRead) pending.push(Buffer.from(chunk.subarray(start)));
+	}
+	if (pending.length > 0) return consume(Buffer.concat(pending).toString("utf8")).header;
+	return undefined;
+};
+
 export function parseSessionBuffer(buf: Buffer): ParsedSession {
-	const tx = createTransaction(createParseState());
+	const maxTime = endOfLocalDay();
+	const header = findHeaderInBuffer(buf);
+	const parentPath = resolveParentPath(header?.parentSession);
+	const forkOrigin = parentPath ? readForkOriginSync(parentPath) : undefined;
+	const tx = createTransaction(createParseState(maxTime, forkOrigin), maxTime);
 	let start = 0;
 	while (start < buf.length) {
 		const newline = buf.indexOf(0x0a, start);
@@ -380,48 +543,114 @@ export function parseSessionBuffer(buf: Buffer): ParsedSession {
 	return parsedFromState(tx.state);
 }
 
-export async function parseSessionFile(file: SessionFile, cursor?: SessionParseCursor): Promise<{ parsed?: ParsedSession; cursor?: SessionParseCursor }> {
-	let base = createParseState();
-	let startOffset = 0;
-	if (cursor !== undefined && file.size > cursor.size && cursor.offset <= file.size) {
-		base = cursor.state;
-		startOffset = cursor.offset;
+const digest = (buf: Buffer): string => createHash("sha256").update(buf).digest("hex");
+
+const readRange = async (handle: Awaited<ReturnType<typeof open>>, start: number, length: number): Promise<Buffer | undefined> => {
+	if (length <= 0) return Buffer.alloc(0);
+	const buffer = Buffer.allocUnsafe(length);
+	let offset = 0;
+	while (offset < length) {
+		const { bytesRead } = await handle.read(buffer, offset, length - offset, start + offset);
+		if (bytesRead <= 0) return undefined;
+		offset += bytesRead;
 	}
+	return buffer;
+};
+
+const buildAnchor = async (handle: Awaited<ReturnType<typeof open>>, offset: number): Promise<CursorAnchor | undefined> => {
+	if (offset <= 0) return undefined;
+	const headLen = Math.min(offset, ANCHOR_WINDOW);
+	const head = await readRange(handle, 0, headLen);
+	if (!head) return undefined;
+	const tailStart = Math.max(0, offset - ANCHOR_WINDOW);
+	const tail = await readRange(handle, tailStart, offset - tailStart);
+	if (!tail) return undefined;
+	return { headLen, headHash: digest(head), tailStart, tailHash: digest(tail) };
+};
+
+const cursorMatches = async (
+	handle: Awaited<ReturnType<typeof open>>,
+	cursor: SessionParseCursor,
+	info: { dev: number; ino: number },
+): Promise<boolean> => {
+	if (cursor.offset <= 0 || !cursor.anchor) return false;
+	if (cursor.dev !== undefined && cursor.ino !== undefined && (cursor.dev !== info.dev || cursor.ino !== info.ino)) return false;
+	const head = await readRange(handle, 0, cursor.anchor.headLen);
+	if (!head || digest(head) !== cursor.anchor.headHash) return false;
+	const tail = await readRange(handle, cursor.anchor.tailStart, cursor.offset - cursor.anchor.tailStart);
+	if (!tail || digest(tail) !== cursor.anchor.tailHash) return false;
+	return true;
+};
+
+export async function parseSessionFile(file: SessionFile, cursor?: SessionParseCursor): Promise<{ parsed?: ParsedSession; cursor?: SessionParseCursor }> {
 	try {
+		const maxTime = endOfLocalDay();
 		const handle = await open(file.path, "r");
 		try {
-			const tx = createTransaction(base);
-			let pending: Buffer[] = [];
-			let position = startOffset;
-			let lastComplete = startOffset;
-			const chunkBuffer = Buffer.allocUnsafe(64 * 1024);
-			while (true) {
-				const { bytesRead } = await handle.read(chunkBuffer, 0, chunkBuffer.length, position);
-				if (bytesRead <= 0) break;
-				const chunkStart = position;
-				position += bytesRead;
-				const chunk = chunkBuffer.subarray(0, bytesRead);
-				let start = 0;
-				while (start < bytesRead) {
-					const newline = chunk.indexOf(0x0a, start);
-					if (newline < 0) break;
-					const piece = chunk.subarray(start, newline);
-					if (pending.length > 0) {
-						pending.push(piece);
-						const line = Buffer.concat(pending);
-						pending = [];
-						processCompleteLine(tx, line.toString("utf8"));
-					} else {
-						processCompleteLine(tx, piece.toString("utf8"));
-					}
-					start = newline + 1;
-					lastComplete = chunkStart + start;
-				}
-				if (start < bytesRead) pending.push(Buffer.from(chunk.subarray(start)));
+			const info = await handle.stat();
+			const header = await readHeaderFromHandle(handle);
+			const parentPath = resolveParentPath(header?.parentSession, file.path);
+			const reusable = cursor !== undefined
+				&& info.size >= cursor.offset
+				&& await cursorMatches(handle, cursor, info) ? cursor : undefined;
+			let startOffset = reusable ? reusable.offset : 0;
+			const knownForkOrigin = reusable?.state.forkOrigin;
+			const forkOrigin = knownForkOrigin ?? (parentPath ? await readForkOriginAsync(parentPath) : undefined);
+			let base = createParseState(maxTime, forkOrigin);
+			if (reusable) {
+				base = { ...reusable.state, forkOrigin: forkOrigin ?? reusable.state.forkOrigin, maxTime };
 			}
-			const tail = pending.length > 0 ? Buffer.concat(pending).toString("utf8") : "";
-			const parsed = tail.length > 0 ? parsedWithTail(tx.state, tail) : parsedFromState(tx.state);
-			return { parsed, cursor: { size: position, offset: lastComplete, state: tx.state } };
+			const run = async (from: number, initial: ParseState) => {
+				const tx = createTransaction(initial, maxTime);
+				let pending: Buffer[] = [];
+				let position = from;
+				let lastComplete = from;
+				const chunkBuffer = Buffer.allocUnsafe(64 * 1024);
+				while (true) {
+					const { bytesRead } = await handle.read(chunkBuffer, 0, chunkBuffer.length, position);
+					if (bytesRead <= 0) break;
+					const chunkStart = position;
+					position += bytesRead;
+					const chunk = chunkBuffer.subarray(0, bytesRead);
+					let start = 0;
+					while (start < bytesRead) {
+						const newline = chunk.indexOf(0x0a, start);
+						if (newline < 0) break;
+						const piece = chunk.subarray(start, newline);
+						if (pending.length > 0) {
+							pending.push(Buffer.from(piece));
+							processCompleteLine(tx, Buffer.concat(pending).toString("utf8"));
+							pending = [];
+						} else {
+							processCompleteLine(tx, piece.toString("utf8"));
+						}
+						start = newline + 1;
+						lastComplete = chunkStart + start;
+					}
+					if (start < bytesRead) pending.push(Buffer.from(chunk.subarray(start)));
+				}
+				const tail = pending.length > 0 ? Buffer.concat(pending).toString("utf8") : "";
+				const parsed = tail.length > 0 ? parsedWithTail(tx.state, tail) : parsedFromState(tx.state);
+				return { tx, parsed, position, lastComplete };
+			};
+			let result = await run(startOffset, base);
+			if (startOffset > 0) {
+				const after = await handle.stat();
+				if (after.size < startOffset) {
+					startOffset = 0;
+					result = await run(0, createParseState(maxTime, forkOrigin));
+				}
+			}
+			const anchor = await buildAnchor(handle, result.lastComplete);
+			const cursorResult: SessionParseCursor = {
+				size: result.position,
+				offset: result.lastComplete,
+				state: result.tx.state,
+				...(anchor ? { anchor } : {}),
+				...(Number.isFinite(info.dev) ? { dev: info.dev } : {}),
+				...(Number.isFinite(info.ino) ? { ino: info.ino } : {}),
+			};
+			return { parsed: result.parsed, cursor: cursorResult };
 		} finally {
 			await handle.close().catch(() => {});
 		}
@@ -435,52 +664,29 @@ export const parseFilesLocal = (files: readonly SessionFile[]) =>
 
 const summaryOf = (file: SessionFile, parsed: ParsedSession, startedAt: number, totals: UsageTotals): SessionSummary => ({
 	id: parsed.id || file.path,
+	key: file.path,
 	project: parsed.project || "unknown",
 	label: parsed.projectLabel || parsed.project || "unknown",
 	startedAt,
 	endedAt: parsed.endedAt ?? startedAt,
 	totals,
-	activeDays: Object.keys(parsed.days).length,
+	activeDays: parsed.activeDays,
 	...pick(parsed, ["models", "tools", "userMessages", "assistantMs", "longestRun", "peakContext", "compactions", "assistantOutput", "stops"]),
 });
 
-export const toFileRecord = (file: SessionFile, parsed: ParsedSession, cutoff30d: string): FileRecord => {
+export const toFileRecord = (file: SessionFile, parsed: ParsedSession, _cutoff30d?: string): FileRecord => {
 	const totals = emptyTotals();
-	for (const bucket of Object.values(parsed.days)) addTotals(totals, bucket);
-	const hasToolCalls = Object.values(parsed.tools).some((tool) => tool.calls > 0);
-	if (totals.total <= 0 && totals.cost <= 0 && !parsed.assistantOutput && !hasToolCalls) {
-		return { size: file.size, mtimeMs: file.mtimeMs, empty: 1 };
+	for (const event of parsed.events) addTotals(totals, event.totals);
+	if (!hasSessionActivity(totals, parsed.tools, parsed.assistantOutput)) {
+		return { ...revisionFields(file), empty: 1 };
 	}
 	const startedAt = parsed.startedAt ?? file.mtimeMs;
 	const session = summaryOf(file, parsed, startedAt, totals);
-	const state = {
-		dayModels: {} as Record<string, Record<string, ModelUsage>>,
-		olderModels: {} as Record<string, ModelUsage>,
-		dayHours: {} as Record<string, Record<number, HourBucket>>,
-		olderHours: new Array<number>(24).fill(0),
-	};
-
-	for (const [day, byModel] of Object.entries(parsed.dayModels)) {
-		if (day >= cutoff30d) state.dayModels[day] = byModel;
-		else addModelMap(state.olderModels, byModel);
-	}
-	for (const [day, hours] of Object.entries(parsed.dayHours)) {
-		if (day >= cutoff30d) state.dayHours[day] = hours;
-		else {
-			for (const [hour, bucket] of Object.entries(hours)) {
-				if (bucket.total > 0) state.olderHours[Number(hour)] = (state.olderHours[Number(hour)] ?? 0) + bucket.total;
-			}
-		}
-	}
 	return {
-		size: file.size,
-		mtimeMs: file.mtimeMs,
+		...revisionFields(file),
 		...(parsed.project ? { project: parsed.project, projectLabel: parsed.projectLabel } : {}),
-		days: parsed.days,
-		...(Object.keys(state.dayHours).length ? { dayHours: state.dayHours } : {}),
-		...(Object.keys(state.dayModels).length ? { dayModels: state.dayModels } : {}),
-		...(Object.keys(state.olderModels).length ? { models: state.olderModels } : {}),
-		...(state.olderHours.some((total) => total > 0) ? { hours: state.olderHours } : {}),
+		events: parsed.events,
+		activityTimes: parsed.activityTimes,
 		session,
 	};
 };

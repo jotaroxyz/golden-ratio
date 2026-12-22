@@ -224,3 +224,45 @@ test("jobs retain live descendants after the leader exits and kill the whole gro
   });
   assert.deepEqual(registry.list(), []);
 });
+
+
+test("live descendants prune a recycled non-leader member without dropping the job", { skip: !linux }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "jobs-recycled-member-"));
+  const childFile = join(dir, "child.pid");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const child = spawn("bash", ["-c", `sleep 300 & echo $! > '${childFile}'; exec sleep 301`], {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+  const leader = child.pid;
+  assert.ok(leader);
+  t.after(() => {
+    try { process.kill(-leader, "SIGKILL"); } catch { /* already gone */ }
+  });
+  await waitFor(() => existsSync(childFile) && readFileSync(childFile, "utf8").trim().length > 0);
+  const descendant = Number(readFileSync(childFile, "utf8").trim());
+  const leaderStat = readProcessStat(leader);
+  const descendantStat = readProcessStat(descendant);
+  assert.ok(leaderStat);
+  assert.ok(descendantStat);
+  const registry = createBackgroundJobs();
+  registry.add({
+    pgid: leader,
+    command: "sleep",
+    members: [
+      { pid: leader, startTime: leaderStat.startTime, command: "sleep 301" },
+      { pid: descendant, startTime: `${descendantStat.startTime}-stale`, command: "sleep 300" },
+    ],
+  });
+  const listed = registry.list();
+  assert.equal(listed.length, 1);
+  assert.ok(listed[0]!.members.some((member) => member.pid === leader && member.startTime === leaderStat.startTime));
+  assert.ok(listed[0]!.members.some((member) => member.pid === descendant && member.startTime === descendantStat.startTime));
+  assert.equal(registry.kill(descendant), 2);
+  await waitFor(() => {
+    const stats = [leader, descendant].map((pid) => readProcessStat(pid));
+    return stats.every((stat) => stat === undefined || stat.state === "Z");
+  });
+  assert.deepEqual(registry.list(), []);
+});

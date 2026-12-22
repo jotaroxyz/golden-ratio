@@ -5,7 +5,7 @@ import {getSupportedThinkingLevels} from "@earendil-works/pi-ai/models";
 import {colorToHex, truncateToWidth, visibleWidth, type RgbColor, type Terminal, type TerminalColors, type TUI} from "@earendil-works/pi-tui";
 import {dockHost, dockSlots} from "../host.ts";
 import {contributeSettings, toggleSetting} from "../settings.ts";
-import {entryUsage, METRICS_ENTRY, usageCost} from "../session.ts";
+import {entryUsage, METRICS_ENTRY, sessionTranscriptEntries, usageCost, type SessionHeader} from "../session.ts";
 import type { SessionFactEvents, SessionFacts, SessionGuard } from "../session-facts.ts";
 import {PiutifyConfigStore, parseConversationWidth, type PiutifyConfig} from "./config.ts";
 import {installConversationColumn} from "./conversation.ts";
@@ -115,31 +115,122 @@ export class PiutifyActions {
 }
 
 // theme files color panels; osc 10/11 color the terminal canvas between them.
-export class TerminalCanvas {
-  private applied?: string;
+interface TerminalOwner {
+  layers: TerminalCanvas[];
+  original: TerminalColors;
+  written: { foreground?: string; background?: string };
+  overrides: { foreground: Set<string>; background: Set<string> };
+}
 
-  constructor(private readonly terminal: Terminal, private original: TerminalColors) {}
+const terminalOwners = new WeakMap<Terminal, TerminalOwner>();
+
+const mergeOriginal = (original: TerminalColors, next: TerminalColors): TerminalColors => ({
+  ...original,
+  ...(next.foreground !== undefined ? { foreground: next.foreground } : {}),
+  ...(next.background !== undefined ? { background: next.background } : {}),
+  ...(next.palette !== undefined ? { palette: next.palette } : {}),
+});
+
+const terminalBaseline = (channel: "foreground" | "background", color: RgbColor | undefined): string | undefined =>
+  color === undefined ? undefined : osc(channel === "foreground" ? 10 : 11, rgb(color));
+
+const themeOverride = (theme: Theme | undefined): { foreground: string; background: string } | undefined => {
+  if (!theme) return undefined;
+  try {
+    if (theme.name !== "piutify-dark" && theme.name !== "piutify-light") return undefined;
+    return {
+      foreground: osc(10, colorToHex(theme.colors.text)),
+      background: osc(11, colorToHex(theme.colors.toolSuccessBg)),
+    };
+  } catch {
+    return undefined;
+  }
+};
+
+export class TerminalCanvas {
+  private original: TerminalColors;
+  private theme?: Theme;
+  private owner?: TerminalOwner;
+
+  constructor(private readonly terminal: Terminal, original: TerminalColors) {
+    this.original = original;
+  }
 
   setOriginal(colors: TerminalColors): void {
     this.original = colors;
+    const owner = this.owner ?? terminalOwners.get(this.terminal);
+    if (!owner) return;
+    const accepted: TerminalColors = {};
+    for (const channel of ["foreground", "background"] as const) {
+      const color = colors[channel];
+      if (color === undefined) continue;
+      // A query issued while piutify's OSC override was active can report piutify's own colors as the baseline.
+      if (owner.overrides[channel].has(terminalBaseline(channel, color)!)) continue;
+      accepted[channel] = color;
+    }
+    const idle = owner.layers.length === 0;
+    if (accepted.foreground !== undefined && (idle || owner.original.foreground === undefined)) {
+      owner.original = mergeOriginal(owner.original, { foreground: accepted.foreground });
+    }
+    if (accepted.background !== undefined && (idle || owner.original.background === undefined)) {
+      owner.original = mergeOriginal(owner.original, { background: accepted.background });
+    }
+    if (colors.palette !== undefined && (idle || owner.original.palette === undefined)) {
+      owner.original = mergeOriginal(owner.original, { palette: colors.palette });
+    }
+    this.sync(owner);
   }
 
   apply(theme: Theme): void {
-    if (theme.name !== "piutify-dark" && theme.name !== "piutify-light") return this.restore();
-    const sequence = osc(10, colorToHex(theme.colors.text)) + osc(11, colorToHex(theme.colors.toolSuccessBg));
-    if (sequence === this.applied) return;
-    try {
-      this.terminal.write(sequence);
-      this.applied = sequence;
-    } catch {}
+    this.theme = theme;
+    let owner = terminalOwners.get(this.terminal);
+    if (!owner) {
+      owner = { layers: [], original: { ...this.original }, written: {}, overrides: { foreground: new Set(), background: new Set() } };
+      terminalOwners.set(this.terminal, owner);
+    }
+    this.owner = owner;
+    if (!owner.layers.includes(this)) owner.layers.push(this);
+    this.sync(owner);
   }
 
   restore(): void {
-    if (!this.applied) return;
-    const sequence = (this.original.foreground ? osc(10, rgb(this.original.foreground)) : osc(110))
-      + (this.original.background ? osc(11, rgb(this.original.background)) : osc(111));
-    this.applied = undefined;
-    bestEffort(() => this.terminal.write(sequence)); // the terminal may already be closed.
+    const owner = this.owner ?? terminalOwners.get(this.terminal);
+    if (!owner) return;
+    const index = owner.layers.indexOf(this);
+    if (index >= 0) owner.layers.splice(index, 1);
+    this.sync(owner);
+  }
+
+  private sync(owner: TerminalOwner): void {
+    const top = owner.layers.at(-1);
+    const override = themeOverride(top?.theme);
+    if (override) {
+      owner.overrides.foreground.add(override.foreground);
+      owner.overrides.background.add(override.background);
+    }
+    const desired = (
+      channel: "foreground" | "background",
+      overrideSequence: string | undefined,
+      baseline: string | undefined,
+      reset: string,
+    ): string | undefined => {
+      if (overrideSequence !== undefined) return overrideSequence;
+      if (owner.written[channel] === undefined) return undefined;
+      return baseline ?? reset;
+    };
+    const foreground = desired("foreground", override?.foreground, terminalBaseline("foreground", owner.original.foreground), osc(110));
+    const background = desired("background", override?.background, terminalBaseline("background", owner.original.background), osc(111));
+    const parts: string[] = [];
+    if (foreground !== undefined && foreground !== owner.written.foreground) parts.push(foreground);
+    if (background !== undefined && background !== owner.written.background) parts.push(background);
+    if (parts.length === 0) return;
+    try {
+      this.terminal.write(parts.join(""));
+    } catch {
+      return;
+    }
+    if (foreground !== undefined && foreground !== owner.written.foreground) owner.written.foreground = foreground;
+    if (background !== undefined && background !== owner.written.background) owner.written.background = background;
   }
 }
 
@@ -186,11 +277,12 @@ const footerView = (active: boolean, sidebarVisible: boolean, idle: boolean, lef
 export class SessionService {
   private readonly config = new PiutifyConfigStore((error) => this.reportError(error));
   private readonly projects = new SidebarProjects();
-  private configLoaded = false;
   private readonly actions: PiutifyActions;
   private readonly editorFactory: EditorFactory = (tui, theme, keys) => new PiutifyEditor(tui, theme, keys, () => this.getRenderTheme());
   private activeTui?: TUI;
+  private cleaning?: Promise<void>;
   private canvasInstance?: TerminalCanvas;
+  private terminalReady = false;
   private restoreTerminal?: () => void;
   private currentContext?: ExtensionContext;
   private renderTheme!: Theme;
@@ -288,41 +380,69 @@ export class SessionService {
       })().catch(this.reportError)),
       facts.on("session_shutdown", () => this.cleanup()),
     );
+    const offCompact = attempt(() => pi.on("session_compact", (_event, ctx?: ExtensionContext) => {
+      if (!this.currentContext || (ctx !== undefined && ctx !== this.currentContext) || !facts.snapshot().tracking) return;
+      this.resetAccounting();
+      this.guard(refresh);
+    }), () => {});
+    this.offs.push(offCompact);
     registerToolReceipts(pi, () => this.config.cached().toolPreviews);
     this.registerSettings();
   }
 
-  private installTerminal(theme: Theme): void {
-    if (!this.activeTui) return;
-    this.canvasInstance = new TerminalCanvas(this.activeTui.terminal, {});
-    const restoreCursor = installThinCursor(this.activeTui);
-    const terminalCanvas = this.canvasInstance;
-    this.restoreTerminal = () => {
-      restoreCursor();
-      terminalCanvas.restore();
-    };
-    process.once("exit", this.restoreTerminal);
-    terminalCanvas.apply(theme);
-  }
-
-  private async queryTerminalColors(theme: Theme): Promise<void> {
+  private installTerminal(_theme: Theme): void {
     const tui = this.activeTui;
     if (!tui) return;
-    const colors = await tui.queryTerminalColors({timeoutMs: 100});
-    if (this.activeTui !== tui || !this.canvasInstance) return;
-    this.canvasInstance.setOriginal(colors);
-    this.canvasInstance.apply(theme);
+    const terminalCanvas = new TerminalCanvas(tui.terminal, {});
+    let restoreCursor: (() => void) | undefined;
+    try {
+      restoreCursor = installThinCursor(tui);
+      const restore = () => {
+        restoreCursor?.();
+        terminalCanvas.restore();
+      };
+      process.once("exit", restore);
+      this.restoreTerminal = restore;
+      this.canvasInstance = terminalCanvas;
+      this.terminalReady = false;
+    } catch (error) {
+      bestEffort(() => restoreCursor?.());
+      bestEffort(() => terminalCanvas.restore());
+      throw error;
+    }
+  }
+
+  private async queryTerminalColors(_theme: Theme): Promise<void> {
+    const tui = this.activeTui;
+    const terminalCanvas = this.canvasInstance;
+    if (!tui || !terminalCanvas) return;
+    const epoch = this.sessionEpoch;
+    const applyColors = (colors: TerminalColors): void => {
+      terminalCanvas.setOriginal(colors);
+      if (epoch !== this.sessionEpoch || this.activeTui !== tui || this.canvasInstance !== terminalCanvas) return;
+      this.terminalReady = true;
+      terminalCanvas.apply(this.getRenderTheme());
+    };
+    const query = tui.queryTerminalColors({
+      timeoutMs: 100,
+      onLateReply: (colors) => applyColors(colors),
+    });
+    const colors = await query;
+    applyColors(colors);
   }
 
   private cleanupTerminal(): void {
-    this.invalidateTerminal(); // teardown must still restore the terminal.
     const restore = this.restoreTerminal;
+    const tui = this.activeTui;
     this.restoreTerminal = undefined;
+    this.canvasInstance = undefined;
+    this.terminalReady = false;
+    this.activeTui = undefined;
+    bestEffort(() => tui?.invalidate()); // teardown must still restore the terminal.
     if (restore) {
       process.off("exit", restore);
       bestEffort(restore); // terminal restoration is best effort during teardown.
     }
-    this.canvasInstance = this.activeTui = undefined;
   }
 
   private createFooter(tui: TUI, theme: Theme, footerData: FooterData) {
@@ -343,14 +463,20 @@ export class SessionService {
         frame++;
         attempt(() => tui.requestRender(), undefined); // a stopped renderer cannot crash animation.
       },
-      invalidate: () => this.canvasInstance?.apply(theme),
+      invalidate: () => {
+        if (this.terminalReady) this.canvasInstance?.apply(this.getRenderTheme());
+        this.sidebar?.invalidate();
+      },
       render: (width: number): string[] => rescue(() => {
         const current = this.footerView();
         if (!current.active) return [];
         // pi reapplies its saved cursor setting after session_start during /reload.
         if (this.restoreTerminal && !tui.getShowHardwareCursor()) tui.setShowHardwareCursor(true);
-        return current.sidebarVisible ? []
-          : footerLine(current.left, current.right, width).map((line) => current.idle ? theme.fg("dim", line) : footerShimmer(line, theme, frame));
+        if (current.sidebarVisible) {
+          this.refreshSidebarView();
+          return [];
+        }
+        return footerLine(current.left, current.right, width).map((line) => current.idle ? theme.fg("dim", line) : footerShimmer(line, theme, frame));
       }, () => []),
     };
   }
@@ -358,22 +484,28 @@ export class SessionService {
   readonly getRenderTheme = (): Theme => this.currentContext ? (this.renderTheme = this.currentContext.ui.theme) : this.renderTheme;
 
   async start(ctx: ExtensionContext): Promise<void> {
+    if (this.cleaning) await this.cleaning;
     if (this.currentContext || this.trackerOffs.length || this.footerState.footer || this.disposers.length) await this.cleanup();
-    this.sessionEpoch++;
+    const epoch = ++this.sessionEpoch;
     Object.assign(this, { reportedError: "", currentContext: ctx, renderTheme: attempt(() => ctx.ui.theme, this.renderTheme) });
     this.resetViewCaches();
+    const install = (dispose: () => void): void => {
+      this.disposers.push(dispose);
+    };
     try {
-      if (!this.configLoaded) {
-        await this.config.load();
-        this.configLoaded = true;
-      }
+      this.config.get();
+      if (epoch !== this.sessionEpoch) return;
       this.projects.reopen();
-      await this.projects.enter(ctx).catch(this.reportError);
+      await this.projects.enter(ctx).catch((error) => {
+        if (epoch === this.sessionEpoch) this.reportError(error);
+      });
+      if (epoch !== this.sessionEpoch) return;
       if (ctx.mode !== "tui") return;
-      this.trackerOffs = [this.facts.on("agent_settled", (event) => event.checkpoint ? this.persistMetrics() : undefined),
-        this.facts.on("session_shutdown", (event) => event.finalized ? this.persistMetrics() : undefined)];
-      this.disposers.push(installCollapsedToolImages(() => this.config.cached().toolPreviews), installThinkingPanels(() => this.getRenderTheme()),
-        installUserPrompts(() => this.getRenderTheme(), () => this.currentContext?.sessionManager.getBranch() ?? []));
+      this.trackerOffs.push(this.facts.on("agent_settled", (event) => event.checkpoint ? this.persistMetrics() : undefined));
+      this.trackerOffs.push(this.facts.on("session_shutdown", (event) => event.finalized ? this.persistMetrics() : undefined));
+      install(installCollapsedToolImages(() => this.config.cached().toolPreviews));
+      install(installThinkingPanels(() => this.getRenderTheme()));
+      install(installUserPrompts(() => this.getRenderTheme(), () => this.currentContext?.sessionManager.getBranch() ?? []));
       ctx.ui.setHeader((tui) => {
         this.activeTui = tui;
         return { render: () => [], invalidate() {} };
@@ -391,18 +523,20 @@ export class SessionService {
         // Resolve slots before the compact dock replaces the fullscreen root with the sidebar wrapper.
         const slots = dockSlots(tui);
         if (!slots?.document || !slots.pending) throw new Error("piutify: unsupported native conversation layout");
-        this.disposers.push(installCompactDock(tui, { component: sidebarComponent, enabled: () => this.sidebarVisible() }));
+        install(installCompactDock(tui, { component: sidebarComponent, enabled: () => this.sidebarVisible() }));
         for (const component of [slots.document, slots.pending]) {
-          this.disposers.push(installConversationColumn(component,
+          install(installConversationColumn(component,
             () => this.config.cached().centerConversation ? this.config.cached().conversationWidth : undefined));
         }
       }
       this.syncSidebar();
       this.startAnimation();
       await this.queryTerminalColors(ctx.ui.theme);
+      if (epoch !== this.sessionEpoch) return;
       ctx.ui.setWorkingVisible(false);
       ctx.ui.setHiddenThinkingLabel("Thought");
     } catch (error) {
+      if (epoch !== this.sessionEpoch) return;
       await this.cleanup();
       bestEffort(() => ctx.ui.notify(`piutify: ${String(error)}`, "error")); // the host context may already be gone.
     }
@@ -467,14 +601,23 @@ export class SessionService {
     return this.actions.showProjects(ctx, this.actionOptions);
   }
 
-  async cleanup(): Promise<void> {
+  cleanup(): Promise<void> {
+    if (this.cleaning) return this.cleaning;
+    const task = this.performCleanup().finally(() => {
+      if (this.cleaning === task) this.cleaning = undefined;
+    });
+    this.cleaning = task;
+    return task;
+  }
+
+  private async performCleanup(): Promise<void> {
     const pendingPoll = this.pollTask;
     this.pollTask = undefined;
     this.sessionEpoch++;
     Object.assign(this.project, { rows: [], signature: "", revision: -1, polling: false });
     for (const timer of [this.timer.cadence, this.timer.animation]) clearInterval(timer);
     Object.assign(this.timer, { cadence: undefined, animation: undefined, ticks: 0 });
-    bestEfforts(this.trackerOffs.splice(0)); // teardown must still release every other resource.
+    bestEfforts(this.trackerOffs.splice(0).reverse()); // teardown must still release every other resource.
     this.unfocusSidebar();
     bestEffort(() => this.sidebar?.update(undefined)); // cleanup must still release the component.
     this.sidebar = undefined;
@@ -482,7 +625,7 @@ export class SessionService {
     this.currentContext = undefined;
     bestEffort(() => this.footerState.footer?.dispose()); // teardown must still release every other resource.
     this.footerState.footer = this.footerState.data = undefined;
-    bestEfforts(this.disposers.splice(0)); // keep restoring the remaining seams.
+    bestEfforts(this.disposers.splice(0).reverse()); // keep restoring the remaining seams.
     bestEffort(() => this.cleanupTerminal()); // teardown must still release every other resource.
     this.previousEditor = undefined;
     this.resetViewCaches();
@@ -491,7 +634,7 @@ export class SessionService {
   }
 
   async dispose(): Promise<void> {
-    this.offs.splice(0).reverse().forEach((off) => off());
+    bestEfforts(this.offs.splice(0).reverse());
     await this.cleanup();
   }
 
@@ -624,6 +767,12 @@ export class SessionService {
     return usage;
   }
 
+  private transcriptEntries(ctx: ExtensionContext): readonly unknown[] {
+    const manager = ctx.sessionManager as typeof ctx.sessionManager & { getHeader?: () => SessionHeader | null };
+    const header = typeof manager.getHeader === "function" ? manager.getHeader() : undefined;
+    return sessionTranscriptEntries(manager.getEntries(), header);
+  }
+
   private transcriptCost(ctx: ExtensionContext): number {
     const manager = ctx.sessionManager;
     const sessionId = manager.getSessionId();
@@ -631,14 +780,15 @@ export class SessionService {
       this.resetCost();
       this.cost.sessionId = sessionId;
     }
+    const entries = this.transcriptEntries(ctx);
     const extended = manager as Partial<ExtensionContext["sessionManager"]> & { getEntryCount?: () => number };
-    const count = typeof extended.getEntryCount === "function" ? extended.getEntryCount() : undefined;
-    if (typeof extended.getLeafEntry !== "function" || typeof extended.getEntry !== "function" || count === undefined) {
-      return this.rebuildCost(ctx.sessionManager.getEntries(), undefined);
+    if (typeof extended.getLeafEntry !== "function" || typeof extended.getEntry !== "function") {
+      return this.rebuildCost(entries, undefined);
     }
+    const count = entries.length;
     const leaf = extended.getLeafEntry();
     if (this.cost.initialized && count === this.cost.count && leaf === this.cost.leaf) return this.cost.total;
-    if (!this.cost.initialized || count < this.cost.count) return this.rebuildCost(ctx.sessionManager.getEntries(), leaf);
+    if (!this.cost.initialized || count < this.cost.count) return this.rebuildCost(entries, leaf);
     const fresh: object[] = [];
     let cursor = leaf;
     while (cursor && !this.cost.seen.has(cursor)) {
@@ -646,7 +796,7 @@ export class SessionService {
       if (!cursor.parentId) break;
       cursor = extended.getEntry(cursor.parentId);
     }
-    if (fresh.length !== count - this.cost.count) return this.rebuildCost(ctx.sessionManager.getEntries(), leaf);
+    if (fresh.length !== count - this.cost.count) return this.rebuildCost(entries, leaf);
     for (const entry of fresh) {
       this.cost.seen.add(entry);
       const found = entryUsage(entry);

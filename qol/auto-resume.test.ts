@@ -73,15 +73,30 @@ test("successful runs, user aborts, and disabled config never resume", async () 
   assert.equal(f.sent.length, 0, "disabled auto-resume leaves the failure settled");
 });
 
-test("compaction failures count as run failures", () => {
+test("only failed responses or response-less compaction failures resume", () => {
   const f = fixture();
+  f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+  f.emit("session_compact_failed", { type: "session_compact_failed", willRetry: false, aborted: false });
+  f.emit("agent_settled", { type: "agent_settled", aborted: false });
+  assert.equal(f.sent.length, 0, "post-response threshold compaction failure is housekeeping");
+
   f.emit("session_compact_failed", { type: "session_compact_failed", willRetry: true, aborted: false });
   f.emit("agent_settled", { type: "agent_settled", aborted: false });
   assert.equal(f.sent.length, 0, "a retrying compaction is not settled yet");
 
   f.emit("session_compact_failed", { type: "session_compact_failed", willRetry: false, aborted: false });
   f.emit("agent_settled", { type: "agent_settled", aborted: false });
-  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent.length, 1, "a response-less settled compaction failure resumes");
+
+  f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "error" } });
+  f.emit("session_compact_failed", { type: "session_compact_failed", willRetry: false, aborted: false });
+  f.emit("agent_settled", { type: "agent_settled", aborted: false });
+  assert.equal(f.sent.length, 2, "a failed response still resumes when recovery compaction fails");
+
+  f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "error" } });
+  f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+  f.emit("agent_settled", { type: "agent_settled", aborted: false });
+  assert.equal(f.sent.length, 2, "a later successful response clears the run failure");
 });
 
 test("failed responses and synthetic resume messages stay out of model context", () => {

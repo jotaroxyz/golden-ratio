@@ -2,7 +2,7 @@ import {createHash, randomUUID} from "node:crypto";
 import {open, readdir, rm, stat} from "node:fs/promises";
 import {dirname, join, win32} from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {isAlive} from "../fs.ts";
+import {isAlive, processIdentity, processState} from "../fs.ts";
 import {sessionBufferHeader} from "../session.ts";
 import {mapConcurrent as mapLimited} from "../flex/sessions.ts";
 import {dataDir, hostSessionsDir, projectKey, subagentSessionsDir} from "../paths.ts";
@@ -35,6 +35,7 @@ interface SessionRecord extends ProjectMetadata {
   name: string;
   pid: number;
   owner: string;
+  identity?: string;
   running?: string;
   result?: SessionResult;
 }
@@ -42,12 +43,14 @@ interface SessionRecord extends ProjectMetadata {
 interface HistoricFile { file: string; updatedAt: number }
 
 interface AckCheck { id: string; completion: string; viewed: boolean }
-interface SidebarSnapshot { rows: SidebarProject[]; nextExpiry: number; ackChecks: AckCheck[]; running: number[] }
+interface RunningCheck { pid: number; identity?: string; updatedAt: number }
+interface SidebarSnapshot { rows: SidebarProject[]; nextExpiry: number; ackChecks: AckCheck[]; running: RunningCheck[] }
 
 const RESULT_TTL = 30_000;
 const STALE_RECORD_MS = 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_PROJECT_METADATA = 64;
+const MAX_FUTURE_SKEW_MS = 50;
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
 const recordName = (id: string): string => `${hash(id)}.json`;
 const ackName = (id: string, completion: string): string => `${hash(`${id}\0${completion}`)}.json`;
@@ -55,6 +58,9 @@ const text = (value: unknown): value is string => typeof value === "string" && v
 const timestamp = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const directoryPath = (value: unknown): value is string => text(value) && (value.startsWith("/") || win32.isAbsolute(value));
 const positivePid = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 0x7fffffff;
+const clampTimestamp = (value: number, now: number): number => Math.min(value, now);
+const isFuture = (value: number, now: number): boolean => value > now + MAX_FUTURE_SKEW_MS;
+const sortTimestamp = (value: number, now: number): number => isFuture(value, now) ? 0 : value;
 const isProjectMetadata = (value: unknown): value is ProjectMetadata & Record<string, unknown> =>
   isRecord(value) && directoryPath(value.cwd) && timestamp(value.updatedAt) && (value.file === undefined || text(value.file));
 const entries = (path: string) => readdir(path, { withFileTypes: true }).catch(() => []);
@@ -68,6 +74,7 @@ function isSessionRecord(value: unknown): value is SessionRecord {
   const result = value.result;
   return text(value.id) && typeof value.name === "string" && text(value.owner) && positivePid(value.pid)
     && value.id.startsWith(`${value.pid}:`) && value.id.length > `${value.pid}:`.length
+    && (value.identity === undefined || text(value.identity))
     && (value.running === undefined || text(value.running))
     && (result === undefined || (isRecord(result)
       && (result.state === "done" || result.state === "failed") && text(result.completion) && timestamp(result.updatedAt)));
@@ -106,6 +113,15 @@ function ownedRecord(path: string, owner: string, local: SessionRecord | undefin
 
 const cloneRows = (rows: SidebarProject[]): SidebarProject[] =>
   rows.map((project) => ({ ...project, sessions: project.sessions.map((session) => ({ ...session })) }));
+
+function processAlive(pid: number, identity: string | undefined, updatedAt: number, now: number): boolean {
+  if (identity === undefined) return isAlive(pid);
+  const state = processState(pid, identity);
+  if (state === "alive") return true;
+  if (state === "dead") return false;
+  // A foreign namespace cannot be probed locally; keep the record while its heartbeat lease is fresh.
+  return now - clampTimestamp(updatedAt, now) <= STALE_RECORD_MS;
+}
 
 const sidebarSession = (record: SessionRecord, state: SidebarState, updatedAt: number, completion?: string): SidebarSession => ({
   id: record.id,
@@ -227,6 +243,7 @@ export class SidebarProjects {
         name,
         pid: process.pid,
         owner: this.owner,
+        identity: processIdentity(),
         updatedAt: Math.max(metadata.updatedAt, (previous?.updatedAt ?? 0) + 1),
         running: previous?.owner === this.owner ? previous.running : undefined,
         result: previous?.result,
@@ -285,7 +302,8 @@ export class SidebarProjects {
       if (await this.prune(now)) this.invalidated = true;
       if (await this.readRecords()) this.invalidated = true;
       const cache = this.cached;
-      if (cache && !this.invalidated && now < cache.nextExpiry && !cache.running.some((pid) => !isAlive(pid))) {
+      if (cache && !this.invalidated && now < cache.nextExpiry
+        && !cache.running.some((running) => !processAlive(running.pid, running.identity, running.updatedAt, now))) {
         if (!await this.ackStateChanged(cache.ackChecks)) return cloneRows(cache.rows);
         this.invalidated = true;
       }
@@ -347,20 +365,22 @@ export class SidebarProjects {
     };
     for (const [id, metadata] of this.projects) add(metadata, id);
     const processed = await mapLimited([...records.values()], 16, async (record) => {
-      let current: SessionRecord | undefined = record;
-      if (current.running && !isAlive(current.pid)) current = await this.recover(current);
-      if (!current.running && now - current.updatedAt > STALE_RECORD_MS && !this.sessions.has(current.id)) {
+      let current: SessionRecord | undefined = await this.normalizeFutureRecord(record, now, this.sessions.get(record.id) === record);
+      if (current.running && !processAlive(current.pid, current.identity, current.updatedAt, now)) {
+        current = await this.recover(current, now);
+      }
+      if (!current.running && now - clampTimestamp(current.updatedAt, now) > STALE_RECORD_MS && !this.sessions.has(current.id)) {
         current = await this.expireStale(current, now);
       }
       if (!current) return undefined;
-      if (!current.running && current.result && now - current.result.updatedAt < RESULT_TTL) {
+      if (!current.running && current.result && now - clampTimestamp(current.result.updatedAt, now) < RESULT_TTL) {
         const viewed = await this.isViewed(current.id, current.result.completion);
         return { current, result: current.result, viewed };
       }
       return { current, result: undefined, viewed: false };
     });
     const ackChecks: AckCheck[] = [];
-    const running: number[] = [];
+    const running: RunningCheck[] = [];
     let nextExpiry = Number.POSITIVE_INFINITY;
     for (const item of processed) {
       if (!item) continue;
@@ -368,18 +388,24 @@ export class SidebarProjects {
       const target = add({ cwd: current.cwd, file: current.file, updatedAt: current.updatedAt });
       if (current.running) {
         target.sessions.push(sidebarSession(current, "running", current.updatedAt));
-        running.push(current.pid);
+        running.push({ pid: current.pid, identity: current.identity, updatedAt: current.updatedAt });
       } else if (result) {
-        nextExpiry = Math.min(nextExpiry, result.updatedAt + RESULT_TTL);
+        nextExpiry = Math.min(nextExpiry, result.updatedAt + RESULT_TTL, now + RESULT_TTL);
         ackChecks.push({ id: current.id, completion: result.completion, viewed });
         if (!viewed) target.sessions.push(sidebarSession(current, result.state, result.updatedAt, result.completion));
       }
-      if (!current.running && !this.sessions.has(current.id)) nextExpiry = Math.min(nextExpiry, current.updatedAt + STALE_RECORD_MS);
+      if (!current.running && !this.sessions.has(current.id)) {
+        nextExpiry = Math.min(nextExpiry, current.updatedAt + STALE_RECORD_MS, now + STALE_RECORD_MS);
+      }
     }
     const ordered = [...projects.entries()]
-      .sort(([leftId, left], [rightId, right]) => right.updatedAt - left.updatedAt || leftId.localeCompare(rightId))
+      .sort(([leftId, left], [rightId, right]) =>
+        sortTimestamp(right.updatedAt, now) - sortTimestamp(left.updatedAt, now) || leftId.localeCompare(rightId))
       .map(([, project]) => project);
-    for (const item of ordered) item.sessions.sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id));
+    for (const item of ordered) {
+      item.sessions.sort((left, right) =>
+        sortTimestamp(right.updatedAt, now) - sortTimestamp(left.updatedAt, now) || left.id.localeCompare(right.id));
+    }
     const rows = ordered.filter((item, index) => index < 6 || item.sessions.length > 0);
     const key = JSON.stringify(rows);
     if (key !== this.lastSnapshotKey) {
@@ -461,39 +487,71 @@ export class SidebarProjects {
     return removed;
   }
 
-  private async recover(record: SessionRecord): Promise<SessionRecord> {
-    if (!record.running || isAlive(record.pid)) return record;
-    const fail = (latest: SessionRecord, running: string): SessionRecord => ({
+  private async normalizeFutureRecord(record: SessionRecord, now: number, tolerateSkew: boolean): Promise<SessionRecord> {
+    const futureAt = (value: number): boolean => tolerateSkew ? isFuture(value, now) : value > now;
+    const future = (candidate: SessionRecord): boolean =>
+      futureAt(candidate.updatedAt) || (candidate.result !== undefined && futureAt(candidate.result.updatedAt));
+    if (!future(record)) return record;
+    const normalize = (candidate: SessionRecord): SessionRecord => ({
+      ...candidate,
+      updatedAt: futureAt(candidate.updatedAt) ? now : candidate.updatedAt,
+      ...(candidate.result && futureAt(candidate.result.updatedAt)
+        ? { result: { ...candidate.result, updatedAt: now } }
+        : {}),
+    });
+    try {
+      return await withFileLock(this.lockPath(record.id), async () => {
+        const latest = await readJsonFile(this.path(record.id), isSessionRecord).catch(() => undefined) ?? record;
+        if (!future(latest)) {
+          await this.records.remember(recordName(latest.id), latest);
+          return latest;
+        }
+        const normalized = normalize(latest);
+        await writeJsonFile(this.path(normalized.id), normalized);
+        await this.records.remember(recordName(normalized.id), normalized);
+        return normalized;
+      });
+    } catch {
+      return normalize(record);
+    }
+  }
+
+  private async recover(record: SessionRecord, now: number): Promise<SessionRecord> {
+    if (!record.running || processAlive(record.pid, record.identity, record.updatedAt, now)) return record;
+    const fail = (latest: SessionRecord, running: string, detectedAt: number): SessionRecord => ({
       ...latest,
       running: undefined,
-      result: { state: "failed", completion: `failed:${running}`, updatedAt: Date.now() },
+      updatedAt: detectedAt,
+      result: { state: "failed", completion: `failed:${running}`, updatedAt: detectedAt },
     });
     try {
       return await withFileLock(this.lockPath(record.id), async () => {
         // recheck under the shared lock: it may have persisted a completion before exiting.
         const latest = await readJsonFile(this.path(record.id), isSessionRecord).catch(() => record) ?? record;
-        if (!latest.running || isAlive(latest.pid)) {
+        if (!latest.running || processAlive(latest.pid, latest.identity, latest.updatedAt, now)) {
           await this.records.remember(recordName(latest.id), latest);
           return latest;
         }
-        const failed = fail(latest, latest.running);
+        const failed = fail(latest, latest.running, now);
         await writeJsonFile(this.path(failed.id), failed).catch(() => {});
         await this.records.remember(recordName(failed.id), failed);
         return failed;
       });
     } catch {
-      const failed = fail(record, record.running);
+      const failed = fail(record, record.running, now);
       await this.records.remember(recordName(failed.id), failed);
       return failed;
     }
   }
 
   private async expireStale(record: SessionRecord, now: number): Promise<SessionRecord | undefined> {
-    if (record.running || now - record.updatedAt <= STALE_RECORD_MS || this.sessions.has(record.id)) return record;
+    const stale = (candidate: SessionRecord): boolean =>
+      !candidate.running && now - clampTimestamp(candidate.updatedAt, now) > STALE_RECORD_MS && !this.sessions.has(candidate.id);
+    if (!stale(record)) return record;
     try {
       return await withFileLock(this.lockPath(record.id), async () => {
         const latest = await readJsonFile(this.path(record.id), isSessionRecord).catch(() => undefined) ?? record;
-        if (latest.running || now - latest.updatedAt <= STALE_RECORD_MS || this.sessions.has(latest.id)) {
+        if (!stale(latest)) {
           if (latest !== record) await this.records.remember(recordName(latest.id), latest);
           return latest;
         }
@@ -507,14 +565,23 @@ export class SidebarProjects {
   }
 
   private async bootstrapHistory(): Promise<void> {
+    const now = Date.now();
     const metadata = await mapLimited((await entries(join(this.root, "projects"))).filter((entry) => entry.isFile() && entry.name.endsWith(".json")), 16, (entry) =>
       readCachedJsonFile(join(this.root, "projects", entry.name), isProjectMetadata));
-    for (const value of metadata) if (value) this.rememberMetadata(value);
+    for (const value of metadata) {
+      if (!value) continue;
+      if (value.updatedAt > now) {
+        const normalized = { ...value, updatedAt: now };
+        await this.saveMetadata(normalized).catch(() => {});
+        this.projects.set(projectKey(normalized.cwd), normalized);
+        this.invalidated = true;
+      } else this.rememberMetadata(value);
+    }
     this.trimMetadata();
     const knownByDirectory = new Map<string, ProjectMetadata>();
     for (const value of this.projects.values()) {
       if (!value.file) continue;
-      const directory = dirname(value.file);
+      const directory = projectKey(dirname(value.file));
       const known = knownByDirectory.get(directory);
       if (!known || value.updatedAt > known.updatedAt) knownByDirectory.set(directory, value);
     }
@@ -522,11 +589,11 @@ export class SidebarProjects {
       [projectKey(join(this.historyRoot, entry.name)), join(this.historyRoot, entry.name)] as const));
     for (const directory of this.directories) directories.set(projectKey(directory), directory);
     const discovered = [...directories].filter(([id]) => id !== this.childrenRoot && !id.startsWith(`${this.childrenRoot}/`));
-    const discoveredHistory = await mapLimited(discovered, 8, async ([, directory]) => {
-      const known = knownByDirectory.get(directory);
+    const discoveredHistory = await mapLimited(discovered, 8, async ([id, directory]) => {
+      const known = knownByDirectory.get(id);
       if (known?.file) {
         const info = await stat(known.file).catch(() => undefined);
-        if (info?.isFile()) return info.mtimeMs > known.updatedAt ? { ...known, updatedAt: info.mtimeMs } : undefined;
+        if (info?.isFile()) return info.mtimeMs > clampTimestamp(known.updatedAt, Date.now()) ? { ...known, updatedAt: info.mtimeMs } : undefined;
       }
       return historical(directory);
     });
@@ -539,7 +606,8 @@ export class SidebarProjects {
     const path = join(this.root, "projects", `${hash(projectKey(metadata.cwd))}.json`);
     await withFileLock(`${path}.lock`, async () => {
       const existing = await readJsonFile(path, isProjectMetadata).catch(() => undefined);
-      if (existing && existing.updatedAt >= metadata.updatedAt) {
+      const existingUpdated = existing && existing.updatedAt <= Date.now() ? existing.updatedAt : -Infinity;
+      if (existing && existingUpdated >= metadata.updatedAt) {
         this.rememberMetadata(existing);
         return;
       }
@@ -561,8 +629,9 @@ export class SidebarProjects {
 
   private trimMetadata(): void {
     if (this.projects.size <= MAX_PROJECT_METADATA) return;
+    const now = Date.now();
     const ordered = [...this.projects.entries()]
-      .sort(([leftId, left], [rightId, right]) => right.updatedAt - left.updatedAt || leftId.localeCompare(rightId));
+      .sort(([leftId, left], [rightId, right]) => sortTimestamp(right.updatedAt, now) - sortTimestamp(left.updatedAt, now) || leftId.localeCompare(rightId));
     for (const [removed] of ordered.slice(MAX_PROJECT_METADATA)) this.projects.delete(removed);
   }
 

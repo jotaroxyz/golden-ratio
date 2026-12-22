@@ -5,7 +5,7 @@ import { rangeMeta } from "./metrics.js";
 
 /** @typedef {{ row: HTMLTableRowElement; name: HTMLElement; fill: HTMLElement; cells: { cell: HTMLTableCellElement; column: BreakdownColumn; text?: string; title?: string }[]; nameText?: string; fillTransform?: string }} ModelEntry */
 /** @typedef {{ row: HTMLTableRowElement; cells: HTMLTableCellElement[]; texts: string[] }} WindowEntry */
-/** @typedef {{ dd: HTMLElement; value: HTMLElement; meter?: HTMLElement; fill?: HTMLElement; tone?: string; valueText?: string; meterShown?: boolean; fillWidth?: string; fillTone?: string }} SessionPair */
+/** @typedef {{ key: string; dd: HTMLElement; value: HTMLElement; meter?: HTMLElement; fill?: HTMLElement; tone?: string; valueText?: string; meterShown?: boolean; fillWidth?: string; fillTone?: string }} SessionPair */
 
 /** @param {{ env: FlexEnv; store: Store; ui: Ui }} ctx */
 export function createModels(ctx) {
@@ -145,8 +145,6 @@ export function createModels(ctx) {
 		const [source, count] = [store.panel?.meta?.source || "latest", store.panel?.meta?.processes ?? 1];
 		for (const radio of sourceRadios) radio.checked = source === radio.value;
 		$("proc-count").textContent = `${count} pi ${count === 1 ? "process" : "processes"}`;
-		const reconnectable = store.panel?.meta?.isLocal !== false && store.panel?.presence?.status !== "off";
-		$("reconnect").style.visibility = reconnectable ? "" : "hidden";
 	};
 
 	let sessionBuilt = false;
@@ -175,7 +173,7 @@ export function createModels(ctx) {
 			for (const [key] of pairs) {
 				const [pair, dd] = [el("div", "pair"), el("dd")];
 				/** @type {SessionPair} */
-				const entry = { dd, value: el("span"), tone: "", fillTone: "" };
+				const entry = { key, dd, value: el("span"), tone: "", fillTone: "" };
 				if (key === "context") {
 					const [meter, fill] = [el("span", "ctx-meter"), el("span", "ctx-fill")];
 					meter.append(fill);
@@ -259,5 +257,16 @@ export function createModels(ctx) {
 		}
 	};
 
-	return { renderModels, renderSource, renderSession };
+	const tickSession = () => {
+		const meta = store.panel?.meta;
+		if (!meta) return;
+		const entry = sessionPairs.find((pair) => pair.key === "elapsed");
+		if (!entry) return;
+		const valueText = meta.startedAt ? duration(meta.startedAt) : "—";
+		if (entry.valueText === valueText) return;
+		entry.value.textContent = valueText;
+		entry.valueText = valueText;
+	};
+
+	return { renderModels, renderSource, renderSession, tickSession };
 }

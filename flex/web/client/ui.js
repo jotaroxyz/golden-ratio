@@ -105,6 +105,11 @@ export function createUi(env, store) {
 	/** @param {HTMLElement} box @param {readonly { label: string; val: string; sub: string; tone?: string }[]} items */
 	const recCards = (box, items) => {
 		let entries = recCardCache.get(box);
+		if (entries && entries.some((entry) => entry.card.parentElement !== box)) {
+			entries = undefined;
+			recCardCache.delete(box);
+			box.replaceChildren();
+		}
 		if (!entries) {
 			entries = [];
 			recCardCache.set(box, entries);
@@ -177,10 +182,13 @@ export function createUi(env, store) {
 	/** @param {Element} container */
 	const ensureInk = (container) => {
 		let ink = inkCache.get(container);
-		if (!ink) {
-			ink = el("span", "slide-ink");
-			ink.setAttribute("aria-hidden", "true");
-			container.append(ink);
+		if (!ink || ink.parentElement !== container) {
+			const child = /** @type {HTMLElement | null} */ (container.querySelector(":scope > .slide-ink"));
+			ink = child || el("span", "slide-ink");
+			if (!ink.parentElement) {
+				ink.setAttribute("aria-hidden", "true");
+				container.append(ink);
+			}
 			inkCache.set(container, ink);
 		}
 		return ink;
@@ -259,8 +267,9 @@ export function createUi(env, store) {
 		syncInks(entries, animate);
 	};
 
-	/** Adds the class that enables transitions without forcing a synchronous layout. @param {HTMLElement} target @param {string} cls */
+	/** Commits pending style changes, then enables the class in a new style state. @param {HTMLElement} target @param {string} cls */
 	const flush = (target, cls) => {
+		void target.offsetWidth;
 		target.classList.add(cls);
 	};
 
@@ -288,10 +297,32 @@ export function createUi(env, store) {
 		}
 	};
 
+	const pagesBox = $("pages");
+	const pageTransitionFallbackMs = (() => {
+		const raw = env.getComputedStyle(doc.documentElement).getPropertyValue("--t-page").trim();
+		const match = /^(\d*\.?\d+)(ms|s)$/.exec(raw);
+		if (!match) return 420;
+		const value = Number(match[1]);
+		return Number.isFinite(value) && value > 0 ? (match[2] === "s" ? value * 1000 : value) + 50 : 420;
+	})();
+	let pageSettling = false;
+	let pageSettleTimer = /** @type {ReturnType<typeof setTimeout> | undefined} */ (undefined);
+	const settlePageVisibility = () => {
+		pageSettling = false;
+		if (pageSettleTimer !== undefined) {
+			env.clearTimeout(pageSettleTimer);
+			pageSettleTimer = undefined;
+		}
+		for (const [idx, view] of pageViews.entries()) view.style.contentVisibility = idx === store.currentPage ? "visible" : "hidden";
+	};
+	pagesBox.addEventListener("transitionend", (event) => {
+		if (pageSettling && event.target === pagesBox) settlePageVisibility();
+	});
+
 	/** @param {number} index @param {boolean} animate */
 	const applyPage = (index, animate) => {
+		const previousPage = store.currentPage;
 		store.currentPage = Math.max(0, Math.min(Math.max(0, pages.length - 1), Number(index) || 0));
-		const pagesBox = $("pages");
 		if (animate) pagesBox.classList.add("ready");
 		pagesBox.dataset.page = String(store.currentPage);
 		pagesBox.style.transform = `translateX(-${store.currentPage * 100}%)`;
@@ -301,7 +332,15 @@ export function createUi(env, store) {
 			const active = idx === store.currentPage;
 			view.inert = !active;
 			view.setAttribute("aria-hidden", String(!active));
-			view.style.contentVisibility = active ? "visible" : "hidden";
+		}
+		const sliding = animate && !reducedMotion.matches && (previousPage !== store.currentPage || pageSettling);
+		if (sliding) {
+			if (pageSettleTimer !== undefined) env.clearTimeout(pageSettleTimer);
+			pageSettling = true;
+			for (const view of pageViews) view.style.contentVisibility = "visible";
+			pageSettleTimer = env.setTimeout(settlePageVisibility, pageTransitionFallbackMs);
+		} else {
+			settlePageVisibility();
 		}
 		for (const tab of pageTabs) tab.setAttribute("aria-selected", String(Number(tab.dataset.pageTab) === store.currentPage));
 		if (store.initialLoaded) onPageActivate(store.currentPage);
@@ -309,6 +348,24 @@ export function createUi(env, store) {
 		syncPageInks(false);
 		const hash = animate ? pages[store.currentPage]?.hash : "";
 		if (hash && env.location.hash !== hash) env.history.replaceState(null, "", `${env.location.pathname}${env.location.search}${hash}`);
+	};
+
+	/** @param {import("./client.js").PanelState | null} panel */
+	const renderChrome = (panel) => {
+		const presence = panel?.presence;
+		const status = presence?.status || "off";
+		const pill = $("presence-pill");
+		const pillClass = `pill ${status}`;
+		if (pill.className !== pillClass) pill.className = pillClass;
+		const title = presence?.error || "";
+		if (pill.title !== title) pill.title = title;
+		const statusText = `presence ${status}`;
+		if ($("presence-text").textContent !== statusText) $("presence-text").textContent = statusText;
+		const error = presence?.error || "";
+		if ($("presence-error").textContent !== error) $("presence-error").textContent = error;
+		const reconnectable = panel?.meta?.isLocal !== false && status !== "off";
+		const visibility = reconnectable ? "" : "hidden";
+		if ($("reconnect").style.visibility !== visibility) $("reconnect").style.visibility = visibility;
 	};
 	/** @param {DashboardPage[]} list @param {(index: number) => void} [onActivate] */
 	const configurePages = (list, onActivate) => {
@@ -402,6 +459,6 @@ export function createUi(env, store) {
 	return {
 		$, el, node, fields, fieldOf, editables, targets, radios, sourceRadios, chartTypeRadios, breakdownRadios, sessionBreakdownRadios, reducedMotion, breakdownColumns,
 		meterCell, emptyRow, headerRow, recCards, periodCard, paintPeriod, segmentLegend, syncInk, syncSegInk, syncAllInks, applyPage, configurePages,
-		setBar, edit, substitute, updateHero, flush, onRadios, onSeg,
+		setBar, edit, substitute, updateHero, flush, onRadios, onSeg, renderChrome,
 	};
 }

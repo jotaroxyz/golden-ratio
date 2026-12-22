@@ -4,6 +4,16 @@ import { clock } from "./format.js";
 
 /** @type {Record<number, string>} */
 const ACTIVITY_VERB = { 0: "playing", 2: "listening to", 3: "watching", 5: "competing in" };
+const CLIENT_ID = /^\d{15,25}$/;
+
+/** @param {unknown} value @returns {number | null} */
+const optionalNumber = (value) => {
+	if (typeof value !== "string" && typeof value !== "number") return null;
+	const text = String(value).trim();
+	if (!text) return null;
+	const parsed = Number(text);
+	return Number.isFinite(parsed) ? parsed : null;
+};
 
 /** @param {PageContext} ctx @returns {DashboardPage} */
 export function createPresencePage(ctx) {
@@ -16,7 +26,8 @@ export function createPresencePage(ctx) {
 		details: /** @type {string | undefined} */ (undefined), state: /** @type {string | undefined} */ (undefined),
 		verb: /** @type {string | undefined} */ (undefined), time: /** @type {string | undefined} */ (undefined),
 		assets: /** @type {string | undefined} */ (undefined), buttons: /** @type {string | undefined} */ (undefined),
-		empty: /** @type {string | undefined} */ (undefined), callout: /** @type {boolean | undefined} */ (undefined),
+		empty: /** @type {string | undefined} */ (undefined), callout: /** @type {string | undefined} */ (undefined),
+		clientInvalid: /** @type {boolean | undefined} */ (undefined),
 	};
 	let chipsSignature = "";
 
@@ -24,7 +35,8 @@ export function createPresencePage(ctx) {
 	const readForm = () => {
 		const entries = scalarFields.map(({ element, key }) => [key, element.type === "checkbox" ? /** @type {HTMLInputElement} */ (element).checked : element.value]);
 		const form = /** @type {Record<string, unknown>} */ (Object.fromEntries(entries));
-		form.updateIntervalSec = Number(form.updateIntervalSec) || 20;
+		if (typeof form.clientId === "string") form.clientId = form.clientId.trim();
+		form.updateIntervalSec = optionalNumber(form.updateIntervalSec);
 		form.activityType = Number(ui.radios.find((radio) => radio.checked)?.value) || 0;
 		form.buttons = [{ label: $("btn1Label").value, url: $("btn1Url").value }, { label: $("btn2Label").value, url: $("btn2Url").value }]
 			.filter((button) => button.label.trim() && button.url.trim());
@@ -61,13 +73,6 @@ export function createPresencePage(ctx) {
 	};
 
 	const showElapsed = /** @type {HTMLInputElement | undefined} */ (scalarFields.find((entry) => entry.key === "showElapsed")?.element);
-	const renderPresence = () => {
-		const presence = store.panel?.presence;
-		const status = presence?.status || "off";
-		Object.assign($("presence-pill"), { className: `pill ${status}`, title: presence?.error || "" });
-		$("presence-text").textContent = `presence ${status}`;
-		$("presence-error").textContent = presence?.error || "";
-	};
 
 	/** @param {HTMLElement} node */
 	const flash = (node) => {
@@ -127,11 +132,20 @@ export function createPresencePage(ctx) {
 			$("preview-empty").style.display = empty;
 			preview.empty = empty;
 		}
-		const showCallout = presence.enabled && !presence.clientId.trim();
-		if (preview.callout !== showCallout) {
-			const callout = showCallout ? [el("p", "callout", "presence stays off until you add a Discord application id.")] : [];
-			$("client-callout").replaceChildren(...callout);
-			preview.callout = showCallout;
+		const enabled = Boolean(presence.enabled);
+		const clientId = String(presence.clientId ?? "").trim();
+		const validClientId = CLIENT_ID.test(clientId);
+		const clientInvalid = clientId ? !validClientId : enabled;
+		if (preview.clientInvalid !== clientInvalid) {
+			$("clientId").setAttribute("aria-invalid", String(clientInvalid));
+			preview.clientInvalid = clientInvalid;
+		}
+		const callout = enabled && !validClientId
+			? (clientId ? "Discord application id must be 15–25 digits; presence stays off." : "presence stays off until you add a Discord application id.")
+			: "";
+		if (preview.callout !== callout) {
+			$("client-callout").replaceChildren(...(callout ? [el("p", "callout", callout)] : []));
+			preview.callout = callout;
 		}
 
 		if (source === "state") {
@@ -178,7 +192,9 @@ export function createPresencePage(ctx) {
 	};
 
 	/** @returns {WidgetForm} */
-	const readWidget = () => ({ enabled: $("widget-enabled").checked, port: Number($("widget-port").value) || 8787, key: $("widget-key").value.trim() });
+	const readWidget = () => /** @type {WidgetForm} */ (/** @type {unknown} */ ({
+		enabled: $("widget-enabled").checked, port: optionalNumber($("widget-port").value), key: $("widget-key").value.trim(),
+	}));
 
 	/** @param {Partial<WidgetForm> | undefined} widget */
 	const writeWidgetForm = (widget) => {
@@ -221,7 +237,7 @@ export function createPresencePage(ctx) {
 		hash: "#presence",
 		viewId: "page-presence",
 		render() {
-			for (const renderFn of [renderPresence, renderWidget, renderChips, () => renderPreview("state")]) renderFn();
+			for (const renderFn of [renderWidget, renderChips, () => renderPreview("state")]) renderFn();
 		},
 		bind() {
 			for (const entry of ui.editables) {

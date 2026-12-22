@@ -1,3 +1,5 @@
+import { readFileSync, statSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import type { Persona } from "./agents/personas.ts";
 import { isRecord } from "./util.ts";
@@ -54,9 +56,9 @@ export const addTotals = (target: UsageTotals, source: UsageTotals): void => {
 };
 
 export const isUsageCount = (value: unknown): value is UsageCount =>
-  isRecord(value) && COUNT_KEYS.every((key) => typeof value[key] === "number");
+  isRecord(value) && COUNT_KEYS.every((key) => finiteAmount(value[key]) !== undefined);
 export const isUsageTotals = (value: unknown): value is UsageTotals =>
-  isRecord(value) && TOTAL_KEYS.every((key) => typeof value[key] === "number");
+  isRecord(value) && TOTAL_KEYS.every((key) => finiteAmount(value[key]) !== undefined);
 export const usageTotal = (usage: UsageValues): number =>
   finiteAmount(usage.totalTokens) ?? amount(usage.input) + amount(usage.output) + amount(usage.cacheRead) + amount(usage.cacheWrite);
 export const usageCost = (usage: UsageValues): number => amount(isRecord(usage.cost) ? usage.cost.total : undefined);
@@ -134,7 +136,7 @@ export function firstSessionHeader(entries: Iterable<unknown>): SessionHeader | 
   return undefined;
 }
 
-/** A forked session copies its parent's history; entries before the parent link timestamp belong to the parent. */
+/** Header timestamp of a forked session, retained for display/legacy metadata; use sessionTranscriptEntries for provenance. */
 export const sessionForkTime = (header: SessionHeader | undefined): number | undefined => {
   const time = header?.parentSession ? timestampValue(header.timestamp) : Number.NaN;
   return Number.isFinite(time) ? time : undefined;
@@ -159,6 +161,80 @@ export function sessionBufferHeader(buf: Buffer): { header?: SessionHeader; entr
   return { entriesStart: 0 };
 }
 
+type ForkOrigin = { ids: ReadonlySet<string>; signatures: ReadonlySet<string> };
+const forkOrigins = new Map<string, { signature: string; origin: ForkOrigin | undefined }>();
+
+const forkFileSignature = (path: string): string | undefined => {
+  try {
+    const info = statSync(path, { bigint: true });
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch {
+    return undefined;
+  }
+};
+
+const entrySignature = (entry: unknown): string | undefined => {
+  try {
+    return JSON.stringify(entry);
+  } catch {
+    return undefined;
+  }
+};
+
+const forkOriginAt = (header: SessionHeader): ForkOrigin | undefined => {
+  if (!header.parentSession) return undefined;
+  const parentPath = isAbsolute(header.parentSession) ? resolve(header.parentSession) : resolve(process.cwd(), header.parentSession);
+  const signature = forkFileSignature(parentPath);
+  if (signature === undefined) return undefined;
+  const cached = forkOrigins.get(parentPath);
+  if (cached?.signature === signature) return cached.origin;
+  let origin: ForkOrigin | undefined;
+  try {
+    const ids = new Set<string>();
+    const signatures = new Set<string>();
+    for (const rawLine of readFileSync(parentPath, "utf8").split(/\r?\n/)) {
+      const line = rawLine.replace(/^\uFEFF/, "").trim();
+      if (!line) continue;
+      let entry: unknown;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (sessionHeader(entry)) continue;
+      const parsedSignature = entrySignature(entry);
+      if (parsedSignature !== undefined) signatures.add(parsedSignature);
+      if (isRecord(entry) && typeof entry.id === "string" && entry.id) ids.add(entry.id);
+    }
+    if (ids.size > 0 || signatures.size > 0) origin = { ids, signatures };
+  } catch {
+    origin = undefined;
+  }
+  forkOrigins.set(parentPath, { signature, origin });
+  return origin;
+};
+
+const isCopiedForkEntry = (entry: unknown, header: SessionHeader, origin: ForkOrigin | undefined): boolean => {
+  if (sessionHeader(entry)) return true;
+  if (origin) {
+    if (isRecord(entry) && typeof entry.id === "string" && origin.ids.has(entry.id)) return true;
+    const signature = entrySignature(entry);
+    return signature !== undefined && origin.signatures.has(signature);
+  }
+  const since = sessionForkTime(header);
+  const time = entryTimestamp(entry);
+  return since !== undefined && Number.isFinite(time) && time < since;
+};
+
+/** Remove session headers and copied parent history when a session was forked from a parent transcript. */
+export function sessionTranscriptEntries(entries: Iterable<unknown>, header?: SessionHeader | null): unknown[] {
+  const list = Array.from(entries);
+  const forkHeader = header ?? firstSessionHeader(list);
+  if (!forkHeader?.parentSession) return list;
+  const origin = forkOriginAt(forkHeader);
+  return list.filter((entry) => !isCopiedForkEntry(entry, forkHeader, origin));
+}
+
 export function entryUsage(entry: unknown): UsageRecord | undefined {
   if (!isRecord(entry)) return undefined;
   const kind = entryKind(entry);
@@ -178,33 +254,11 @@ export function entryUsage(entry: unknown): UsageRecord | undefined {
   };
 }
 
-type TotalsCache = { length: number; last: unknown; totals: UsageTotals };
-const totalsCache = new WeakMap<object, TotalsCache>();
-
 export function transcriptTotals(entries: Iterable<unknown>): UsageTotals {
-  if (!isArray(entries)) {
-    const totals = emptyTotals();
-    for (const entry of entries) {
-      const found = entryUsage(entry);
-      if (found) addUsage(totals, found.usage, found.turn);
-    }
-    return totals;
-  }
-  const first = entries[0];
-  const last = entries[entries.length - 1];
-  const cached = typeof first === "object" && first !== null ? totalsCache.get(first) : undefined;
   const totals = emptyTotals();
-  let start = 0;
-  if (cached && cached.length <= entries.length && cached.last === entries[cached.length - 1]) {
-    Object.assign(totals, cached.totals);
-    start = cached.length;
-  }
-  for (let index = start; index < entries.length; index++) {
-    const found = entryUsage(entries[index]);
+  for (const entry of sessionTranscriptEntries(entries)) {
+    const found = entryUsage(entry);
     if (found) addUsage(totals, found.usage, found.turn);
-  }
-  if (typeof first === "object" && first !== null && entries.length > 0 && typeof last === "object" && last !== null) {
-    totalsCache.set(first, { length: entries.length, last, totals: { ...totals } });
   }
   return totals;
 }
@@ -223,15 +277,6 @@ export const isSessionMetrics = (value: unknown): value is SessionMetrics =>
   && Number.isSafeInteger(value.turns)
   && (value.turns as number) >= 0;
 
-type SessionMetricsCache = {
-  length: number;
-  last: unknown;
-  elapsed: number;
-  turns: number;
-  tools: Map<string, { end: number }>;
-};
-const sessionMetricsCache = new WeakMap<object, SessionMetricsCache>();
-
 const metricsDataOf = (entry: unknown): SessionMetrics | undefined => {
   if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== METRICS_ENTRY) return undefined;
   const data = entry.data;
@@ -239,33 +284,22 @@ const metricsDataOf = (entry: unknown): SessionMetrics | undefined => {
 };
 
 export function sessionMetrics(entries: readonly unknown[]): SessionMetrics {
-  const first = entries[0];
-  const last = entries[entries.length - 1];
-  const cached = typeof first === "object" && first !== null ? sessionMetricsCache.get(first) : undefined;
+  const scoped = sessionTranscriptEntries(entries);
   let elapsed = 0;
   let turns = 0;
   const tools = new Map<string, { end: number }>();
-  let start: number;
-  if (cached && cached.length <= entries.length && cached.last === entries[cached.length - 1]) {
-    elapsed = cached.elapsed;
-    turns = cached.turns;
-    for (const [id, window] of cached.tools) tools.set(id, { end: window.end });
-    start = cached.length;
-  } else {
-    let checkpoint = -1;
-    for (let index = entries.length - 1; index >= 0; index--) {
-      const data = metricsDataOf(entries[index]);
-      if (data) {
-        elapsed = data.elapsed;
-        turns = data.turns;
-        checkpoint = index;
-        break;
-      }
+  let checkpoint = -1;
+  for (let index = scoped.length - 1; index >= 0; index--) {
+    const data = metricsDataOf(scoped[index]);
+    if (data) {
+      elapsed = data.elapsed;
+      turns = data.turns;
+      checkpoint = index;
+      break;
     }
-    start = checkpoint + 1;
   }
-  for (let index = start; index < entries.length; index++) {
-    const entry = entries[index];
+  for (let index = checkpoint + 1; index < scoped.length; index++) {
+    const entry = scoped[index];
     const data = metricsDataOf(entry);
     if (data) {
       elapsed = data.elapsed;
@@ -292,9 +326,6 @@ export function sessionMetrics(entries: readonly unknown[]): SessionMetrics {
         window.end = timestamp;
       }
     }
-  }
-  if (typeof first === "object" && first !== null && entries.length > 0 && typeof last === "object" && last !== null) {
-    sessionMetricsCache.set(first, { length: entries.length, last, elapsed, turns, tools });
   }
   return { elapsed, turns };
 }
@@ -325,19 +356,44 @@ export type ChildIndex = Pick<ChildState, "id" | "parentId" | "persona" | "sessi
 
 const CHILD_STATUSES: ReadonlySet<unknown> = new Set<ChildStatus>(["idle", "running", "done", "paused", "interrupted", "error"]);
 
-type ChildRecord = Record<string, unknown>
-  & Record<"id" | "parentId" | "sessionFile", string>
-  & { persona: { name: string } };
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0;
+const isStringArray = (value: unknown): value is string[] =>
+  isArray(value) && value.every((item) => typeof item === "string");
 
-const isChildRecord = (value: unknown): value is ChildRecord =>
+const isPersonaValue = (value: unknown): value is Persona =>
   isRecord(value)
-  && typeof value.id === "string"
-  && typeof value.parentId === "string"
-  && typeof value.sessionFile === "string"
-  && isRecord(value.persona)
-  && typeof value.persona.name === "string";
+  && isNonEmptyString(value.name)
+  && typeof value.description === "string"
+  && (value.mode === "agent" || value.mode === "subagent" || value.mode === "all")
+  && typeof value.prompt === "string"
+  && (value.tools === null || isStringArray(value.tools))
+  && (value.bash === null || isStringArray(value.bash));
 
-export const isChildState = (value: unknown): value is ChildState => isChildRecord(value) && CHILD_STATUSES.has(value.status);
+type ChildIdentityRecord = ChildIndex & Partial<ChildState>;
+
+const isChildIdentityRecord = (value: unknown): value is ChildIdentityRecord =>
+  isRecord(value)
+  && isNonEmptyString(value.id)
+  && isNonEmptyString(value.parentId)
+  && isNonEmptyString(value.sessionFile)
+  && isPersonaValue(value.persona);
+
+const optionalString = (value: unknown): boolean => value === undefined || typeof value === "string";
+const optionalDuration = (value: unknown): boolean => value === undefined || finiteAmount(value) !== undefined;
+const optionalTimestamp = (value: unknown): boolean =>
+  value === undefined || (typeof value === "number" && Number.isFinite(value));
+
+export const isChildState = (value: unknown): value is ChildState =>
+  isChildIdentityRecord(value)
+  && CHILD_STATUSES.has(value.status)
+  && optionalString(value.error)
+  && optionalDuration(value.elapsedMs)
+  && optionalTimestamp(value.startedAt)
+  && optionalTimestamp(value.finishedAt)
+  && optionalTimestamp(value.lastToolAt);
 
 export const childIndexOf = (value: unknown): ChildIndex | undefined =>
-  isChildRecord(value) ? { id: value.id, parentId: value.parentId, persona: value.persona as unknown as Persona, sessionFile: value.sessionFile } : undefined;
+  isChildIdentityRecord(value)
+    ? { id: value.id, parentId: value.parentId, persona: value.persona, sessionFile: value.sessionFile }
+    : undefined;

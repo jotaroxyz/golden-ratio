@@ -32,7 +32,7 @@ To add a subsystem, export its descriptor from its entry module and add it to `S
 
 | command | action |
 | --- | --- |
-| `/gr`, `/golden-ratio` | settings menu. `/gr piutify` opens one group; `/gr piutify.sidebar off` acts directly. tab completes item ids and their arguments. |
+| `/gr`, `/golden-ratio` | settings menu. `/gr piutify` opens one group; `/gr piutify.sidebar off` acts directly. tab completes groups, ids, and arguments. |
 | `/persona` | select the main-agent persona; `/persona <name>` applies one, `none` clears it |
 | `/subagents` | view, resume, or interrupt subagents |
 | `/jobs` | list background jobs; `/jobs kill [pid]` terminates them |
@@ -43,30 +43,30 @@ To add a subsystem, export its descriptor from its entry module and add it to `S
 
 ## settings
 
-Ids used by `/gr`. Values live under the matching section in `~/.pi/agent/golden-ratio/config.json`.
+Ids used by `/gr`; config-backed entries write the listed key under their section in `~/.pi/agent/golden-ratio/config.json`. Some action ids have no config key.
 
 agents:
 
-- `agents.persona` — persona for the main agent
-- `agents.default` — persona applied at session start
-- `agents.directory` — agent-files directory, default `<agent dir>/agents`
+- `agents.persona` — choose the main-agent persona for this session only (no config key)
+- `agents.default` — default persona applied at session start (writes `agents.persona`)
+- `agents.directory` — agent-files directory (writes `agents.directory`, default `<agent dir>/agents`)
 
 piutify:
 
-- `piutify.sidebar` — sidebar on/off
-- `piutify.center` — center conversation
-- `piutify.width` — conversation width
-- `piutify.projects` — project picker
-- `piutify.prompt` — minimal prompt
-- `piutify.previews` — tool previews
+- `piutify.sidebar` — sidebar on/off (writes `piutify.sidebar`, default false)
+- `piutify.center` — center conversation (writes `piutify.centerConversation`, default false)
+- `piutify.width` — conversation width (writes `piutify.conversationWidth`, default 100)
+- `piutify.projects` — open the project picker (no config key)
+- `piutify.prompt` — minimal prompt (writes `piutify.minimalPrompt`, default true)
+- `piutify.previews` — tool previews (writes `piutify.toolPreviews`, default true)
 
 qol:
 
-- `qol.history` — persistent prompt history
-- `qol.shellEdits` — shell edit counts
-- `qol.bashqol` — shell argument aliases, 300s default timeout, ANSI stripping, progress cleanup, repeated-line folding, and PowerShell parity on Windows. Background jobs are preserved on timeout and tracked by `/jobs` on Linux only; on other platforms `/jobs` stays empty and timeouts kill the whole command instead of preserving background jobs
-- `qol.repeatGuard` — block an identical retry of the last failed tool call until new input or a successful tool result (off by default)
-- `qol.autoResume` — automatically resume a failed session and failed subagent runs, without a retry cap (off by default)
+- `qol.history` — persistent prompt history (writes `qol.history`, default true)
+- `qol.shellEdits` — shell edit counts (writes `qol.shellEdits`, default true)
+- `qol.bashqol` — shell argument aliases, 300s default timeout, ANSI stripping, progress cleanup, repeated-line folding, and PowerShell parity on Windows. Background jobs are preserved on timeout and tracked by `/jobs` on Linux only; on other platforms `/jobs` stays empty and timeouts kill the whole command instead of preserving background jobs (writes `qol.bashqol`, default true)
+- `qol.repeatGuard` — block an identical retry of the last failed tool call until new input or a successful tool result (writes `qol.repeatGuard`, default false)
+- `qol.autoResume` — automatically resume a failed session and failed subagent runs, without a retry cap (writes `qol.autoResume`, default false)
 
 flex:
 

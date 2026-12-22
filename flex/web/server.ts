@@ -63,7 +63,7 @@ export async function startPanel(deps: PanelDeps): Promise<Panel> {
 		},
 	};
 
-	const idle = idleShutdown(() => panel.close());
+	const idle = idleShutdown(() => { void panel.close(); });
 	const panel = await listenPanel({ page, publicPaths: ["/", "/index.html"], routes, touch: idle.touch, onClose: idle.stop });
 	idle.touch();
 	return panel;

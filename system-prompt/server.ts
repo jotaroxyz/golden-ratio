@@ -41,7 +41,7 @@ export async function startEditor(deps: {
     },
     "GET /api/history": async (_req, res, url) => json(res, 200, await deps.history(url.searchParams.get("id") ?? "")),
   };
-  const idle = idleShutdown(() => panel.close());
+  const idle = idleShutdown(() => { void panel.close().catch(() => undefined); });
   const panel = await listenPanel({ page, publicPaths: ["/"], routes, touch: idle.touch, onClose: () => {
     idle.stop();
     deps.onClose?.();

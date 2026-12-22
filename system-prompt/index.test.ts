@@ -12,9 +12,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { readConfig, updateConfig } from "../config.ts";
 import { isolated } from "../tests/isolate.ts";
-import systemPrompt from "./index.ts";
+import systemPrompt, { installSystemPrompt } from "./index.ts";
 import { loadConfig, loadRevision, saveConfig } from "./config.ts";
 import { capturePrompt } from "./host.ts";
+import { usePromptPipeline } from "../prompt.ts";
+import type { SessionGuard } from "../session-facts.ts";
 import { compose } from "./engine.js";
 import type { EditorState, PromptConfig, PromptDocument } from "./model.ts";
 import { startEditor } from "./server.ts";
@@ -69,12 +71,8 @@ test("authenticated workspace routes assemble both clients, validate saves, dete
       assert.equal((await request(`${origin}/api/config`, { method: "POST", body: "{}" })).status, 403);
       const authenticated = await request(`${origin}/api/state`, withAuth(editor.url));
       assert.equal(authenticated.status, 200);
-      const setCookie = authenticated.headers.get("set-cookie") ?? "";
-      assert.match(setCookie, /HttpOnly/i);
-      assert.match(setCookie, /SameSite=Strict/i);
-      const cookie = setCookie.split(";")[0]!;
-      assert.equal((await request(`${origin}/api/state`, { headers: { cookie } })).status, 200);
-      assert.equal((await request(`${origin}/api/history?id=absent`, { headers: { cookie } })).status, 404);
+      assert.equal(authenticated.headers.get("set-cookie"), null, "bearer auth must not persist session cookies");
+      assert.equal((await request(`${origin}/api/history?id=absent`, withAuth(editor.url))).status, 404);
       const page = await request(editor.url);
       assert.equal(page.status, 200);
       assert.equal(page.headers.get("cache-control"), "no-store");
@@ -431,6 +429,49 @@ test("real SDK previews live inputs before a run and keeps global composition ac
       assert.deepEqual(errors, []);
     } finally { for (const session of sessions) await shutdown(session); }
     for (const url of urls) await assert.rejects(request(url));
+  });
+});
+
+test("session_tree rebinds the open workbench to the refreshed guard identity", { timeout: 10000 }, async () => {
+  await isolated("system-prompt-", async () => {
+    const listeners = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+    let command: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
+    let published = "";
+    const pi = {
+      events: new EventEmitter(),
+      on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+        const list = listeners.get(event) ?? [];
+        list.push(handler);
+        listeners.set(event, list);
+        return () => void list.splice(list.indexOf(handler), 1);
+      },
+      registerCommand: (_name: string, definition: { handler: typeof command }) => { command = definition.handler; },
+      getActiveTools: () => ["read"],
+      sendMessage: (message: { content: string }) => { published = message.content; },
+    } as unknown as ExtensionAPI;
+    let generation = 1;
+    const guard: SessionGuard = {
+      identity: () => ({ key: "fixture", generation }),
+      isCurrent: (identity) => identity?.key === "fixture" && identity.generation === generation,
+    };
+    installSystemPrompt(pi, usePromptPipeline(pi), guard);
+    const ctx = {
+      mode: "rpc", hasUI: false, isIdle: () => true, getSystemPromptOptions: () => ({ cwd: process.cwd() }),
+      ui: { notify: () => {} },
+    } as unknown as ExtensionCommandContext;
+    try {
+      await command!("", ctx);
+      assert.ok(published.startsWith("http://"));
+      const token = editorToken(published);
+      const origin = new URL(published).origin;
+      const readState = () => request(`${origin}/api/state`, { headers: { Authorization: `Bearer ${token}` } });
+      assert.equal((await readState()).status, 200);
+      generation++;
+      for (const handler of listeners.get("session_tree") ?? []) await handler({}, ctx);
+      assert.equal((await readState()).status, 200);
+    } finally {
+      for (const handler of listeners.get("session_shutdown") ?? []) await handler({}, ctx);
+    }
   });
 });
 

@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  RuntimeScope,
   SessionFacts,
   createRuntime,
   createSessionRuntime,
+  sealRuntime,
   type PluginRuntime,
   type SessionBranchResetEvent,
   type SessionRuntime,
@@ -58,7 +60,7 @@ function makeContext(sessionManager: unknown, overrides: Record<string, unknown>
   } as unknown as ExtensionContext;
 }
 
-test("distinct managerless contexts get stable keys and advance identity generation", async () => {
+test("managerless contexts share one lifecycle key, keep the fallback stable, and clear prior session metadata", async () => {
   const { pi, emit } = fakePi();
   const facts = new SessionFacts(pi);
   const entries = [{ type: "message", timestamp: new Date(1200).toISOString(), message: { role: "assistant", timestamp: 1000 } }];
@@ -67,23 +69,31 @@ test("distinct managerless contexts get stable keys and advance identity generat
   await emit("session_start", {}, started);
   const initial = facts.identity();
   assert.match(initial.key, /^id:session-1$/);
+  assert.equal(facts.snapshot().sessionId, "session-1");
+  assert.equal(facts.snapshot().sessionName, "topic");
+  assert.equal(facts.snapshot().sessionFile, "/tmp/session.jsonl");
+  assert.equal(facts.snapshot().sessionDir, "/tmp");
 
   await emit("before_agent_start", { messageType: "user" }, makeContext(manager));
   assert.deepEqual(facts.identity(), initial, "a fresh wrapper for the same session manager keeps identity current");
 
-  facts.setContext(makeContext(undefined));
+  facts.setContext(makeContext(undefined, { cwd: "/tmp/new-project" }));
   const firstEmpty = facts.identity();
   assert.notEqual(firstEmpty.key, initial.key);
   assert.ok(firstEmpty.generation > initial.generation);
   assert.equal(facts.isCurrent(initial), false);
   assert.equal(facts.isCurrent(firstEmpty), true);
+  assert.equal(facts.snapshot().sessionId, "");
+  assert.equal(facts.snapshot().sessionName, "");
+  assert.equal(facts.snapshot().sessionFile, undefined);
+  assert.equal(facts.snapshot().sessionDir, "");
+  assert.equal(facts.snapshot().cwd, "/tmp/new-project");
 
   facts.setContext(makeContext(undefined));
   const secondEmpty = facts.identity();
-  assert.notEqual(secondEmpty.key, firstEmpty.key);
-  assert.ok(secondEmpty.generation > firstEmpty.generation);
-  assert.equal(facts.isCurrent(firstEmpty), false);
-  assert.equal(facts.isCurrent(secondEmpty), true);
+  assert.deepEqual(secondEmpty, firstEmpty, "fresh managerless wrappers must not churn identity");
+  assert.equal(facts.isCurrent(firstEmpty), true);
+  assert.equal(facts.snapshot().cwd, "/tmp/project");
   facts.dispose();
 });
 
@@ -91,7 +101,10 @@ test("session_tree advances identity, refreshes branch context and metrics, and 
   const { pi, emit } = fakePi();
   const runtime = createRuntime(pi);
   const branchA: unknown[] = [{ type: "message", timestamp: new Date(1200).toISOString(), message: { role: "assistant", timestamp: 1000 } }];
-  const branchB: unknown[] = [{ type: "custom", customType: METRICS_ENTRY, data: { elapsed: 500, turns: 3 } }];
+  const branchB: unknown[] = [
+    { type: "message", timestamp: new Date(11_000).toISOString(), message: { role: "assistant", timestamp: 10_000 } },
+  ];
+  const checkpoint = { type: "custom", customType: METRICS_ENTRY, data: { elapsed: 500, turns: 3 } };
   let entries = branchA;
   let branch = branchA;
   const manager = makeManager(() => entries, () => branch);
@@ -113,7 +126,7 @@ test("session_tree advances identity, refreshes branch context and metrics, and 
   runtime.facts.on("session_tree", (event) => { treeEvents.push(event); });
 
   branch = branchB;
-  entries = [...branchA, ...branchB];
+  entries = [...branchA, checkpoint];
   const next = makeContext(manager, { model: { id: "model-b", provider: "provider-b" }, thinkingLevel: "low" });
   const summaryEntry = { id: "summary-b", parentId: "a", timestamp: "2026-01-01T00:00:00.000Z", type: "branch_summary", summary: "summary" };
   await emit("session_tree", { newLeafId: "b", oldLeafId: "a", summaryEntry }, next);
@@ -171,6 +184,70 @@ test("emit isolates synchronous and asynchronous listener failures and aggregate
   });
   assert.deepEqual(calls, ["sync-throw", "sync-ok", "async-throw", "async-ok"]);
   facts.dispose();
+});
+
+test("session_tree leaves active run accounting and its settlement checkpoint intact", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const { pi, emit } = fakePi();
+  const runtime = createRuntime(pi);
+  const ctx = makeContext(makeManager(() => []));
+  await emit("session_start", {}, ctx);
+  await emit("agent_start", {}, ctx);
+  t.mock.timers.tick(50);
+  assert.equal(runtime.facts.snapshot().working, true);
+  assert.equal(runtime.facts.snapshot().elapsedMs, 50);
+  await emit("session_tree", { newLeafId: null, oldLeafId: null }, ctx);
+  assert.equal(runtime.facts.snapshot().working, true, "tree navigation must not cancel the active run window");
+  let checkpoint: boolean | undefined;
+  runtime.facts.on("agent_settled", (event) => { checkpoint = event.checkpoint; });
+  t.mock.timers.tick(25);
+  await emit("agent_settled", { aborted: false }, ctx);
+  assert.equal(checkpoint, true, "the next settlement still persists a checkpoint");
+  assert.equal(runtime.facts.snapshot().working, false);
+  assert.equal(runtime.facts.snapshot().elapsedMs, 75);
+  await emit("session_shutdown", {}, ctx);
+});
+
+test("RuntimeScope completes async disposers one at a time in reverse registration order", async () => {
+  const scope = new RuntimeScope();
+  const order: string[] = [];
+  let resourceOpen = true;
+  scope.onDispose(async () => {
+    order.push("owner:start");
+    await Promise.resolve();
+    resourceOpen = false;
+    order.push("owner:end");
+  });
+  scope.onDispose(async () => {
+    order.push("consumer:start");
+    await Promise.resolve();
+    assert.equal(resourceOpen, true, "the consumer finishes before the owner begins teardown");
+    order.push("consumer:end");
+  });
+  await scope.dispose();
+  assert.deepEqual(order, ["consumer:start", "consumer:end", "owner:start", "owner:end"]);
+});
+
+test("sealing a runtime places scope disposal after domain handlers even before session_start", async () => {
+  const { pi, emit, on } = fakePi();
+  const runtime = createRuntime(pi);
+  const order: string[] = [];
+  on("session_shutdown", () => { order.push("domain"); });
+  runtime.scope.onDispose(() => { order.push("scope"); });
+  sealRuntime(runtime);
+  await emit("session_shutdown", {});
+  assert.deepEqual(order, ["domain", "scope"]);
+});
+
+test("reasonless session_shutdown still disposes the runtime scope", async () => {
+  const { pi, emit } = fakePi();
+  const runtime = createRuntime(pi);
+  const ctx = makeContext(makeManager(() => []));
+  const order: string[] = [];
+  runtime.scope.onDispose(() => { order.push("scope"); });
+  await emit("session_start", {}, ctx);
+  await emit("session_shutdown", {}, ctx);
+  assert.deepEqual(order, ["scope"]);
 });
 
 for (const [name, build] of [

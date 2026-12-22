@@ -322,3 +322,100 @@ test("persona picker fits the overlay budget and keeps its footer on short termi
     assert.match(stripTerminalSequences(lines.at(-1) ?? ""), /cancel/);
   }
 });
+
+test("page down past the bottom re-enables follow instead of rendering blank rows", () => {
+  const { agents } = fixture(Array.from({ length: 80 }, (_, index) => `line ${index}`));
+  const tui = { terminal: { rows: 30 }, requestRender() {} } as unknown as TUI;
+  const window = new SubagentsWindow(agents, tui, theme, keysFor({}), () => {}, true);
+  try {
+    window.render(100);
+    window.handleInput("\x1b[5~");
+    window.render(100);
+    assert.equal(Reflect.get(window, "follow"), false);
+    window.handleInput("\x1b[6~");
+    window.render(100);
+    assert.equal(Reflect.get(window, "follow"), true, "scrolling down to the bottom should resume follow");
+    const total = Reflect.get(window, "scroll") as number;
+    assert.ok(total > 0);
+    assert.match(window.render(100).join("\n"), /line 79/);
+  } finally {
+    window.dispose();
+  }
+});
+
+test("short transcripts stay following when scrolled upward", () => {
+  const { agents } = fixture(["only line"]);
+  const tui = { terminal: { rows: 30 }, requestRender() {} } as unknown as TUI;
+  const window = new SubagentsWindow(agents, tui, theme, keysFor({}), () => {}, true);
+  try {
+    window.render(100);
+    window.handleInput("\x1b[5~");
+    window.render(100);
+    assert.equal(Reflect.get(window, "follow"), true);
+    assert.equal(Reflect.get(window, "scroll"), 0);
+    assert.match(window.render(100).join("\n"), /only line/);
+  } finally {
+    window.dispose();
+  }
+});
+
+test("trailing error lines cannot strand a scrolled transcript with a short page", () => {
+  const { agents, child } = fixture(Array.from({ length: 80 }, (_, index) => `line ${index}`));
+  const tui = { terminal: { rows: 30 }, requestRender() {} } as unknown as TUI;
+  const window = new SubagentsWindow(agents, tui, theme, keysFor({}), () => {}, true);
+  try {
+    window.render(100);
+    window.handleInput("\x1b[5~");
+    window.render(100);
+    child.error = "extension diagnostics";
+    window.handleInput("\x1b[6~");
+    const lines = window.render(100);
+    const pageSize = Reflect.get(window, "pageSize") as number;
+    const inner = 98;
+    const leftWidth = Reflect.get(window, "leftWidth") as number;
+    const textWidth = Math.max(1, Math.max(1, inner - leftWidth - 1) - 3);
+    const cache = Reflect.get(window, "transcripts").get("a");
+    const view = Reflect.get(window, "renderViewport").call(window, cache, child, textWidth, pageSize);
+    assert.equal(view.lines.length, pageSize, "the scrolled viewport must stay full");
+    assert.match(lines.join("\n"), /line 79/);
+  } finally {
+    window.dispose();
+  }
+});
+
+test("branch rewrites invalidate the transcript cache even at the same branch length", () => {
+  const child = makeChild("a", []);
+  const first = child.manager.appendMessage({ role: "user", content: "first branch", timestamp: 1 });
+  child.manager.appendMessage({ role: "user", content: "old second", timestamp: 1 });
+  const { agents, setChildren } = fixture([]);
+  setChildren([child]);
+  const tui = { terminal: { rows: 20 }, requestRender() {} } as unknown as TUI;
+  const window = new SubagentsWindow(agents, tui, theme, keysFor({}), () => {}, true);
+  try {
+    assert.match(window.render(100).join("\n"), /old second/);
+    child.manager.branch(first);
+    child.manager.appendMessage({ role: "user", content: "new second", timestamp: 1 });
+    child.revision++;
+    const lines = window.render(100).join("\n");
+    assert.match(lines, /first branch/);
+    assert.match(lines, /new second/);
+    assert.doesNotMatch(lines, /old second/);
+  } finally {
+    window.dispose();
+  }
+});
+
+test("scroll bounds reflect rendered line counts instead of capped estimates", () => {
+  const content = Array.from({ length: 120 }, (_, index) => `wrapped row ${index}`).join("\n");
+  const { agents } = fixture([content]);
+  const tui = { terminal: { rows: 30 }, requestRender() {} } as unknown as TUI;
+  const window = new SubagentsWindow(agents, tui, theme, keysFor({}), () => {}, true);
+  try {
+    window.render(100);
+    const scroll = Reflect.get(window, "scroll") as number;
+    assert.ok(scroll > 40, `expected rendered scroll maximum, got ${scroll}`);
+    assert.match(window.render(100).join("\n"), /wrapped row 119/);
+  } finally {
+    window.dispose();
+  }
+});

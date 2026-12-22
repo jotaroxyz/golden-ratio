@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_CONFIG, DEFAULT_WIDGET, generateWidgetKey, sanitizeConfig, sanitizeWidget } from "./config.ts";
+import { applyConfigPatch, DEFAULT_CONFIG, DEFAULT_WIDGET, generateWidgetKey, loadConfigSnapshot, sanitizeConfig, sanitizePresence, sanitizeWidget, saveConfig } from "./config.ts";
 import { buildPanelState } from "./panel-state.ts";
 import { buildWidgetPayload, startWidgetServer, widgetLocalUrl, WIDGET_PATH } from "./widget.ts";
 import { startPanel } from "./web/server.ts";
 import type { UsageTotals } from "../session.ts";
+import { isolated } from "../tests/isolate.ts";
 import type { VariableContext } from "./variables.ts";
 
 const totals = (overrides: Partial<UsageTotals> = {}): UsageTotals => ({
@@ -58,6 +59,47 @@ test("sanitizeWidget clamps port, strips key whitespace, and falls back to defau
 	assert.deepEqual(config.widget, { enabled: true, port: 9000, key: "abc" });
 	assert.equal(sanitizeConfig({}).widget.enabled, false);
 	assert.equal(DEFAULT_CONFIG.widget.enabled, false);
+});
+
+test("numeric config leaves reject coercible non-numeric JSON values", () => {
+	const current = sanitizeConfig({ presence: { activityType: 3, updateIntervalSec: 42 }, widget: { port: 9123 } });
+	const invalidValues: unknown[] = [null, "", "  ", false, true, [], [2], {}, "Infinity", Number.NaN, Number.POSITIVE_INFINITY];
+	for (const invalid of invalidValues) {
+		const patched = applyConfigPatch(current, {
+			presence: { activityType: invalid, updateIntervalSec: invalid },
+			widget: { port: invalid },
+		});
+		assert.equal(patched.presence.activityType, 3, `activityType for ${JSON.stringify(invalid)}`);
+		assert.equal(patched.presence.updateIntervalSec, 42, `interval for ${JSON.stringify(invalid)}`);
+		assert.equal(patched.widget.port, 9123, `port for ${JSON.stringify(invalid)}`);
+	}
+	assert.equal(applyConfigPatch(current, { presence: { activityType: "2", updateIntervalSec: " 60 " }, widget: { port: " 9001 " } }).presence.activityType, 2);
+	assert.equal(applyConfigPatch(current, { presence: { updateIntervalSec: " 60 " } }).presence.updateIntervalSec, 60);
+	assert.equal(applyConfigPatch(current, { widget: { port: " 9001 " } }).widget.port, 9001);
+	const direct = sanitizeConfig({ presence: { activityType: null, updateIntervalSec: null }, widget: { port: null } });
+	assert.equal(direct.presence.activityType, DEFAULT_CONFIG.presence.activityType);
+	assert.equal(direct.presence.updateIntervalSec, DEFAULT_CONFIG.presence.updateIntervalSec);
+	assert.equal(direct.widget.port, DEFAULT_CONFIG.widget.port);
+	assert.equal(sanitizePresence({ activityType: null, updateIntervalSec: null }, { ...DEFAULT_CONFIG.presence, activityType: 3, updateIntervalSec: 42 }).activityType, 3);
+});
+
+test("applyConfigPatch accepts a valid source and preserves the current source on invalid input", () => {
+	const current = sanitizeConfig({ source: "longest" });
+	assert.equal(applyConfigPatch(current, { source: "latest" }).source, "latest");
+	assert.equal(applyConfigPatch(current, { source: "bogus" }).source, "longest");
+	assert.equal(applyConfigPatch(current, { presence: { details: "x" } }).source, "longest");
+});
+
+test("saveConfig enforces the enabled-widget key invariant", async () => {
+	await isolated("flex-config-save-", async () => {
+		await saveConfig({
+			...DEFAULT_CONFIG,
+			widget: { ...DEFAULT_CONFIG.widget, enabled: true, port: 9000, key: "   " },
+		});
+		const saved = loadConfigSnapshot().config;
+		assert.equal(saved.widget.enabled, true);
+		assert.match(saved.widget.key, /^[0-9a-f]{64}$/);
+	});
 });
 
 test("generateWidgetKey returns distinct 64-char hex secrets", () => {
@@ -156,6 +198,58 @@ test("panel state carries the widget endpoint and panel widget route rotates wit
 	assert.equal(dto.widget.running, true);
 	assert.equal(dto.widget.snapshotAt, 1234);
 	assert.equal(dto.widget.url, widgetLocalUrl(9001, "abc123"));
+
+	const selected = {
+		pid: 999_999,
+		sessionId: "remote",
+		sessionName: "remote",
+		model: "m",
+		provider: "p",
+		project: "proj",
+		cwd: "/tmp/proj",
+		branch: "main",
+		thinking: "high",
+		contextPercent: null,
+		sessionTokens: 1,
+		sessionCost: 0,
+		lastActivity: 1,
+		startedAt: 1,
+		updatedAt: 1,
+		presence: "off" as const,
+		presenceError: "",
+		widget: { running: true, snapshotAt: 2345 },
+	};
+	const remote = buildPanelState({
+		config,
+		stats: context().stats,
+		processes: [selected],
+		selected,
+		local: false,
+		presenceState: "off",
+		widgetStatus: { running: false },
+		startOfSession: 0,
+		configPath: "config.json",
+		cachePath: "usage.json",
+		sessionDirs: [],
+	});
+	assert.equal(remote.widget.running, true, "non-selected panel reports the selected owner's widget runtime");
+	assert.equal(remote.widget.snapshotAt, 2345);
+	const effective = buildPanelState({
+		config,
+		stats: context().stats,
+		processes: [selected],
+		selected,
+		local: false,
+		presenceState: "off",
+		effectiveWidget: { running: false, error: "remote failure", snapshotAt: 3456 },
+		startOfSession: 0,
+		configPath: "config.json",
+		cachePath: "usage.json",
+		sessionDirs: [],
+	});
+	assert.equal(effective.widget.running, false);
+	assert.equal(effective.widget.error, "remote failure");
+	assert.equal(effective.widget.snapshotAt, 3456);
 
 	const bare = buildPanelState({
 		config: DEFAULT_CONFIG,

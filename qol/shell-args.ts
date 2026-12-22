@@ -29,6 +29,13 @@ function firstPresent(input: Record<string, unknown>, keys: readonly string[]): 
   for (const key of keys) if (input[key] !== undefined && input[key] !== null) return input[key];
 }
 
+/** Read a shell command from canonical or alias-form arguments; canonical names win. */
+export function shellCommandArgument(args: unknown): string | undefined {
+  if (!isRecord(args)) return undefined;
+  const command = firstPresent(args, ["command", ...COMMAND_ALIASES]);
+  return typeof command === "string" ? command : undefined;
+}
+
 /**
  * Fold common argument aliases into the shell tool schema shape and fill the default timeout.
  * Runs before schema validation, so everything it returns is what validation and execute see.

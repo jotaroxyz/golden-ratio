@@ -2,8 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import {
-  configPath, defineConfigSection, readConfig, readSection, readSectionSnapshotSync, withConfigTransaction, type ConfigSection,
+  configPath, defineConfigSection, readConfig, readSectionSnapshotSync, withConfigTransaction, type ConfigSection,
 } from "../config.ts";
+import { atomicWriteFile } from "../fs.ts";
 import { systemPromptHistoryPath } from "../paths.ts";
 import { readTextFile, writeJsonFile } from "../storage.ts";
 import { HttpError } from "../web.ts";
@@ -15,6 +16,10 @@ export class ConfigError extends HttpError {}
 
 export type StoredRevision = { id: string; at: string; name: string; config: PromptConfig };
 export type SystemPromptSection = { config: PromptConfig };
+
+const HISTORY_KEY = "system-prompt-history";
+const HISTORY_LIMIT = 20;
+const HISTORY_BUDGET = 4 * 1024 * 1024;
 
 const fail = (message: string): never => { throw new ConfigError(400, message); };
 const rethrow = (error: unknown): never => { throw error; };
@@ -41,6 +46,17 @@ const historyOf = (section: unknown): StoredRevision[] =>
     }
   });
 
+const trimHistory = (history: StoredRevision[]): StoredRevision[] => {
+  const retained: StoredRevision[] = [];
+  let bytes = 0;
+  for (const entry of history.slice(0, HISTORY_LIMIT)) {
+    bytes += Buffer.byteLength(JSON.stringify(entry));
+    if (retained.length > 0 && bytes > HISTORY_BUDGET) break;
+    retained.push(entry);
+  }
+  return retained;
+};
+
 const documentOf = (config: PromptConfig, history: StoredRevision[], revision = revisionOf(config)): PromptDocument => ({ config, revision,
   history: history.map(({ id, at, name }) => ({ id, at, name })) });
 
@@ -53,55 +69,79 @@ export const systemPromptConfigSchema: ConfigSection<SystemPromptSection> = {
 };
 defineConfigSection("system-prompt", systemPromptConfigSchema);
 
-const historySignature = (path: string): Promise<string | undefined> => stat(path, { bigint: true }).then(
-  (info) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`, (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? undefined : Promise.reject(error));
-
-let historyCache: { path: string; signature: string; history: StoredRevision[] } | undefined;
-
-/** Revision snapshots live in their own file so active config reads never parse or hash them. */
-async function readStoredHistory(): Promise<StoredRevision[] | undefined> {
-  const path = systemPromptHistoryPath();
-  const signature = await historySignature(path);
-  if (historyCache?.path === path && historyCache.signature === signature) return historyCache.history;
-  if (signature === undefined) return void (historyCache = undefined);
-  const text = await readTextFile(path);
-  if (text === undefined) return void (historyCache = undefined);
-  let history: StoredRevision[];
-  try {
-    history = historyOf(JSON.parse(text) as unknown);
-  } catch {
-    history = [];
-  }
-  if (await historySignature(path) === signature) historyCache = { path, signature, history };
-  return history;
-}
-
-const HISTORY_LIMIT = 20;
-const HISTORY_BUDGET = 4 * 1024 * 1024;
-const trimHistory = (history: StoredRevision[]): StoredRevision[] => {
-  const retained: StoredRevision[] = [];
-  let bytes = 0;
-  for (const entry of history.slice(0, HISTORY_LIMIT)) {
-    bytes += Buffer.byteLength(JSON.stringify(entry));
-    if (retained.length > 0 && bytes > HISTORY_BUDGET) break;
-    retained.push(entry);
-  }
-  return retained;
+const storedDocumentHistory = (document: Record<string, unknown>): StoredRevision[] | undefined => {
+  if (!Object.hasOwn(document, HISTORY_KEY)) return undefined;
+  const value = document[HISTORY_KEY];
+  if (!isRecord(value) || !Array.isArray(value.history)) throw new ConfigError(500, "stored prompt history is corrupt");
+  return trimHistory(historyOf(value));
 };
 
-async function writeStoredHistory(history: StoredRevision[]): Promise<void> {
-  const path = systemPromptHistoryPath();
-  await writeJsonFile(path, { history });
-  const signature = await historySignature(path);
-  historyCache = signature === undefined ? undefined : { path, signature, history };
+type LegacyHistory = { kind: "missing" } | { kind: "valid"; history: StoredRevision[] } | { kind: "corrupt"; text: string };
+
+async function readLegacyHistory(): Promise<LegacyHistory> {
+  const text = await readTextFile(systemPromptHistoryPath());
+  if (text === undefined) return { kind: "missing" };
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!isRecord(parsed) || !Array.isArray(parsed.history)) return { kind: "corrupt", text };
+    return { kind: "valid", history: trimHistory(historyOf(parsed)) };
+  } catch {
+    return { kind: "corrupt", text };
+  }
 }
 
-/** Read revision history, falling back to the legacy embedded section on first migration. */
-const loadHistory = async (): Promise<StoredRevision[]> => (await readStoredHistory()) ?? trimHistory(historyOf((await readConfig())["system-prompt"]));
-const withRevision = (config: PromptConfig) => ({ config, revision: revisionOf(config) });
-export const loadActiveConfig = async (): Promise<{ config: PromptConfig; revision: string }> => withRevision((await readSection("system-prompt")).config);
+async function preserveCorruptHistory(text: string): Promise<void> {
+  const backup = `${systemPromptHistoryPath()}.corrupt`;
+  if (await readTextFile(backup) === undefined) await atomicWriteFile(backup, text);
+}
 
-let activeSyncCache: { path: string; signature: string | undefined; stamp: string; config: PromptConfig; revision: string } | undefined;
+/** Resolve history from the atomic document first, then the legacy sidecar and embedded section. */
+async function resolveHistory(document: Record<string, unknown>): Promise<{ history: StoredRevision[]; embedded: boolean }> {
+  const stored = storedDocumentHistory(document);
+  if (stored !== undefined) return { history: stored, embedded: false };
+  const sidecar = await readLegacyHistory();
+  if (sidecar.kind === "corrupt") await preserveCorruptHistory(sidecar.text);
+  if (sidecar.kind === "valid") return { history: sidecar.history, embedded: false };
+  const section = document["system-prompt"];
+  const embedded = isRecord(section) && Object.hasOwn(section, "history");
+  return { history: embedded ? trimHistory(historyOf(section)) : [], embedded };
+}
+
+const withRevision = (config: PromptConfig, revision = revisionOf(config)) => ({ config, revision });
+
+let documentCache: {
+  path: string;
+  signature: string;
+  config: PromptConfig;
+  revision: string;
+  history: StoredRevision[];
+} | undefined;
+
+async function snapshotSignature(path: string): Promise<string> {
+  const fileSignature = async (target: string): Promise<string | undefined> => stat(target, { bigint: true }).then(
+    (info) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`,
+    (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? undefined : Promise.reject(error));
+  const [config, history] = await Promise.all([fileSignature(path), fileSignature(systemPromptHistoryPath())]);
+  return `${config ?? ""}|${history ?? ""}`;
+}
+
+async function loadDocument(): Promise<{ config: PromptConfig; revision: string; history: StoredRevision[] }> {
+  const path = configPath();
+  const signature = await snapshotSignature(path);
+  const cached = documentCache;
+  if (cached && cached.path === path && cached.signature === signature) return cached;
+  const document = await readConfig();
+  const config = systemPromptConfigSchema.parse(document["system-prompt"]).config;
+  const { history } = await resolveHistory(document);
+  const next = { path, signature, config, revision: revisionOf(config), history };
+  if (await snapshotSignature(path) === signature) documentCache = next;
+  return next;
+}
+
+export const loadActiveConfig = async (): Promise<{ config: PromptConfig; revision: string }> => {
+  const { config, revision } = await loadDocument();
+  return withRevision(structuredClone(config), revision);
+};
 
 const syncSignature = (path: string): string | undefined => {
   try {
@@ -112,6 +152,8 @@ const syncSignature = (path: string): string | undefined => {
     return undefined;
   }
 };
+
+let activeSyncCache: { path: string; signature: string | undefined; stamp: string; config: PromptConfig; revision: string } | undefined;
 
 export const loadActiveConfigSync = (): { config: PromptConfig; revision: string } => {
   const path = configPath();
@@ -126,54 +168,43 @@ export const loadActiveConfigSync = (): { config: PromptConfig; revision: string
   return { config, revision };
 };
 
-const migrateEmbeddedHistory = (): Promise<{ config: PromptConfig; history: StoredRevision[] }> => withConfigTransaction(async (document) => {
-  const section = document["system-prompt"];
-  const config = systemPromptConfigSchema.parse(section).config;
-  if (!isRecord(section) || !Object.hasOwn(section, "history")) return { config, history: (await readStoredHistory()) ?? historyOf(section) };
-  const history = trimHistory(historyOf(section));
-  await writeStoredHistory(history);
-  const rest: Record<string, unknown> = { ...section };
-  delete rest.history;
-  document["system-prompt"] = rest;
-  return { config, history };
-});
-
 export async function loadConfig(): Promise<PromptDocument> {
-  const section = (await readConfig())["system-prompt"];
-  const config = systemPromptConfigSchema.parse(section).config;
-  const stored = await readStoredHistory();
-  if (stored !== undefined) return documentOf(config, stored);
-  const history = trimHistory(historyOf(section));
-  if (!isRecord(section) || !Object.hasOwn(section, "history")) return documentOf(config, history);
-  // A read-only or contended config still opens from the embedded history.
-  return migrateEmbeddedHistory().then((migrated) => documentOf(migrated.config, migrated.history), () => documentOf(config, history));
+  const { config, revision, history } = await loadDocument();
+  return documentOf(structuredClone(config), history, revision);
 }
 
 export async function loadRevision(id: string): Promise<{ config: PromptConfig }> {
-  const entry = (await loadHistory()).find((item) => item.id === id);
+  const { history } = await loadDocument();
+  const entry = history.find((item) => item.id === id);
   if (!entry) throw new ConfigError(404, "revision no longer available");
-  return { config: entry.config };
+  return { config: structuredClone(entry.config) };
 }
 
 export async function saveConfig(value: unknown): Promise<PromptDocument> {
   if (!isRecord(value) || typeof value.revision !== "string") return fail("expected configuration and its saved revision");
   const config = parseConfig(value.config);
-  return await withConfigTransaction(async (document) => {
+  const saved = await withConfigTransaction(async (document) => {
     const previous = systemPromptConfigSchema.parse(document["system-prompt"]).config;
     const previousRevision = revisionOf(previous);
     const revision = revisionOf(config);
     if (value.revision !== previousRevision) throw new ConfigError(409, "configuration changed in another editor; reload saved settings or keep your draft before applying");
-    const storedHistory = await readStoredHistory();
-    let history = storedHistory ?? historyOf(document["system-prompt"]);
-    let historyChanged = storedHistory === undefined && history.length > 0;
+    const current = await resolveHistory(document);
+    let history = current.history;
     if (revision !== previousRevision) {
       const name = previous.profiles.find((profile) => profile.id === previous.active)!.name;
       const entry = { id: randomUUID(), at: new Date().toISOString(), name: previous.enabled ? name : `${name} · Pi default`, config: previous };
       history = trimHistory([entry, ...history]);
-      historyChanged = true;
     }
-    if (historyChanged) await writeStoredHistory(history);
+    const persistHistory = history.length > 0 || Object.hasOwn(document, HISTORY_KEY) || current.embedded;
+    if (persistHistory) document[HISTORY_KEY] = { history };
+    else delete document[HISTORY_KEY];
     document["system-prompt"] = systemPromptConfigSchema.serialize({ config });
-    return documentOf(config, history, revision);
+    return { document: documentOf(config, history, revision), history, persistHistory };
   });
+  documentCache = undefined;
+  if (saved.persistHistory) {
+    // The sidecar is a compatibility mirror only; the committed config document is authoritative.
+    await writeJsonFile(systemPromptHistoryPath(), { history: saved.history }).catch(() => undefined);
+  }
+  return saved.document;
 }

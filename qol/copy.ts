@@ -6,7 +6,7 @@ import {
   type SessionTreeNode,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { decodePrintableKey, Text } from "@earendil-works/pi-tui";
 import { patchCopyCommand } from "../host.ts";
 import { isMessageEntry } from "../session.ts";
 import { isRecord } from "../util.ts";
@@ -121,6 +121,26 @@ function keyLabel(keys: KeybindingsManager, binding: "tui.select.up" | "tui.sele
     .replace(/\bescape\b/g, "esc");
 }
 
+interface TreeListInternals {
+  filteredNodes: unknown[];
+  selectedIndex: number;
+  maxVisibleLines: number;
+  searchQuery: string;
+  foldedNodes: Set<string>;
+  applyFilter(): void;
+}
+
+function printableInput(data: string): string | undefined {
+  const decoded = decodePrintableKey(data);
+  if (decoded !== undefined) return decoded;
+  if (data.length === 0) return undefined;
+  for (const char of data) {
+    const code = char.charCodeAt(0);
+    if (code < 32 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) return undefined;
+  }
+  return data;
+}
+
 class CopyMessageSelector extends TreeSelectorComponent {
   constructor(
     tree: SessionTreeNode[],
@@ -139,9 +159,72 @@ class CopyMessageSelector extends TreeSelectorComponent {
     this.children[3] = new Text(theme.fg("muted", help), 1, 0);
   }
 
+  private list(): TreeListInternals {
+    return this.getTreeList() as unknown as TreeListInternals;
+  }
+
+  private handleCore(data: string): boolean {
+    const list = this.list();
+    if (this.keys.matches(data, "tui.select.up")) {
+      list.selectedIndex = list.selectedIndex === 0 ? list.filteredNodes.length - 1 : list.selectedIndex - 1;
+      return true;
+    }
+    if (this.keys.matches(data, "tui.select.down")) {
+      list.selectedIndex = list.selectedIndex === list.filteredNodes.length - 1 ? 0 : list.selectedIndex + 1;
+      return true;
+    }
+    if (this.keys.matches(data, "tui.editor.cursorLeft") || this.keys.matches(data, "tui.select.pageUp")) {
+      list.selectedIndex = Math.max(0, list.selectedIndex - list.maxVisibleLines);
+      return true;
+    }
+    if (this.keys.matches(data, "tui.editor.cursorRight") || this.keys.matches(data, "tui.select.pageDown")) {
+      list.selectedIndex = Math.min(list.filteredNodes.length - 1, list.selectedIndex + list.maxVisibleLines);
+      return true;
+    }
+    if (this.keys.matches(data, "tui.select.confirm")) {
+      const selected = this.getTreeList().getSelectedNode();
+      if (selected) this.getTreeList().onSelect?.(selected.entry.id);
+      return true;
+    }
+    if (this.keys.matches(data, "app.message.copy")) {
+      this.getTreeList().copySelected();
+      return true;
+    }
+    if (this.keys.matches(data, "tui.select.cancel")) {
+      if (list.searchQuery.length > 0) {
+        list.searchQuery = "";
+        list.foldedNodes.clear();
+        list.applyFilter();
+      } else {
+        this.getTreeList().onCancel?.();
+      }
+      return true;
+    }
+    if (this.keys.matches(data, "tui.editor.deleteCharBackward")) {
+      if (list.searchQuery.length > 0) {
+        list.searchQuery = list.searchQuery.slice(0, -1);
+        list.foldedNodes.clear();
+        list.applyFilter();
+      }
+      return true;
+    }
+    return false;
+  }
+
   override handleInput(data: string): void {
-    if (IGNORED_KEYS.some((key) => this.keys.matches(data, key))) return;
-    super.handleInput(data);
+    if (!IGNORED_KEYS.some((key) => this.keys.matches(data, key))) {
+      super.handleInput(data);
+      return;
+    }
+    if (this.handleCore(data)) return;
+    // These are tree-only actions in the host selector and are intentionally hidden here.
+    // On their collision keys, core controls win and printable input searches messages.
+    const printable = printableInput(data);
+    if (printable === undefined) return;
+    const list = this.list();
+    list.searchQuery += printable;
+    list.foldedNodes.clear();
+    list.applyFilter();
   }
 }
 

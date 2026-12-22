@@ -33,6 +33,7 @@ export interface PromptSource {
   kind: "pi" | "context" | "extension";
   text: string;
   paths: string[];
+  suppressedBy?: string;
 }
 
 export interface PromptSnapshot {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  createBashToolDefinition,
   createEditToolDefinition,
   createEventBus,
   createReadToolDefinition,
@@ -68,8 +69,8 @@ function resolver(enabled = () => true, labelFor?: ToolLabelProvider, receiptFor
   return registered;
 }
 
-function output(text = "", details: unknown = undefined): Result {
-  return { content: [{ type: "text", text }], details };
+function output(text = "", details: unknown = undefined): Result & { isError: boolean } {
+  return { content: [{ type: "text", text }], details, isError: false };
 }
 
 function plain(component: Component, width = 100): string[] {
@@ -853,4 +854,128 @@ test("theme invalidation refreshes cached summaries, expanded gutters, highlight
       assert.notEqual(after, before[index]);
     });
   } finally { initTheme("dark"); }
+});
+
+test("native built-in renderer slots compose independently with downstream overrides", () => {
+  const nativeRead = createReadToolDefinition(process.cwd());
+  let resultCalls = 0;
+  const resultOverride = {
+    ...nativeRead,
+    renderResult(_result: Result, _options: unknown, _theme: unknown, context: Context) {
+      resultCalls++;
+      const text = context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
+      text.setText("custom result");
+      return text;
+    },
+  } as unknown as ToolRenderers;
+  const read = host("read", { path: "a.ts" }, resultOverride);
+  read.updateResult(output("native text"));
+  for (const expanded of [false, true, false, true]) {
+    read.setExpanded(expanded);
+    const lines = plain(read, 120);
+    assert.equal(lines[1], " ✓ read a.ts");
+    if (!expanded) assert.deepEqual(lines, ["", " ✓ read a.ts"]);
+    else {
+      assert.ok(lines.some((line) => line.includes("custom result")));
+      assert.ok(!lines.some((line) => line.includes("native text")));
+    }
+  }
+  assert.equal(resultCalls, 2);
+
+  let callCalls = 0;
+  const callOverride = {
+    ...nativeRead,
+    renderCall(_args: unknown, _theme: unknown, context: Context) {
+      callCalls++;
+      const text = context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
+      text.setText("custom call");
+      return text;
+    },
+  } as unknown as ToolRenderers;
+  const inverse = host("read", { path: "a.ts" }, callOverride);
+  inverse.updateResult(output("file body"));
+  for (const expanded of [false, true, false, true]) {
+    inverse.setExpanded(expanded);
+    const lines = plain(inverse, 120);
+    assert.equal(lines[1], " ✓ read a.ts");
+    if (!expanded) assert.deepEqual(lines, ["", " ✓ read a.ts"]);
+    else {
+      assert.ok(lines.some((line) => line.includes("custom call")));
+      assert.ok(lines.some((line) => line.trimEnd().endsWith("file body")));
+    }
+  }
+  assert.equal(callCalls, 2);
+});
+
+test("shell aliases share one canonical view across headers, native slots, labels, and receipts", () => {
+  const alias = Object.freeze({ cmd: "echo hi > a.txt", timeout_seconds: "5" });
+  const expected = { command: "echo hi > a.txt", timeout: 5 };
+  const plainAlias = row("bash", alias).update(output("done"), { isPartial: false });
+  assert.deepEqual(plain(plainAlias.call), [" ✓ echo hi > a.txt"]);
+
+  const downstreamSeen: unknown[] = [];
+  const downstream: ToolRenderers = {
+    renderCall(input, _theme, context) {
+      downstreamSeen.push(input, context.args);
+      return new Text(`native $ ${(input as { command: string }).command}`, 0, 0);
+    },
+  };
+  const nativeView = row("bash", alias, downstream);
+  assert.deepEqual(plain(nativeView.update(output("done"), { isPartial: false }).call), [" ✓ echo hi > a.txt"]);
+  const expanded = nativeView.update(output("done"), { isPartial: false, expanded: true });
+  assert.ok(plain(expanded.call).some((line) => line.trimEnd() === "   │ native $ echo hi > a.txt"));
+  assert.equal(downstreamSeen.length, 2);
+  for (const input of downstreamSeen) {
+    assert.deepEqual(input, expected);
+    assert.notEqual(input, alias);
+  }
+
+  const receiptViews: unknown[] = [];
+  const receipts = resolver(() => true, undefined, (name, input) => {
+    assert.equal(name, "bash");
+    receiptViews.push(input);
+    return { kind: "edit", tool: "bash", path: "a.txt", added: 1, removed: 2 };
+  });
+  const receipt = row("bash", alias, { renderCall: () => new Text("native", 0, 0) }, receipts)
+    .update(output("done"), { argsComplete: true, isPartial: false });
+  assert.deepEqual(plain(receipt.call), [" ✓ edit a.txt ≈ +1 -2 · via bash"]);
+  assert.equal(receiptViews.length, 1);
+  assert.deepEqual(receiptViews[0], expected);
+
+  const labelViews: unknown[] = [];
+  const labels = resolver(() => true, (name, input) => {
+    assert.equal(name, "bash");
+    labelViews.push(input);
+    return { name: "bash", detail: "canonical" };
+  });
+  const labelled = row("bash", alias, undefined, labels)
+    .update(output("done"), { argsComplete: true, isPartial: false });
+  assert.deepEqual(plain(labelled.call), [" ✓ bash canonical"]);
+  assert.equal(labelViews.length, 1);
+  assert.deepEqual(labelViews[0], expected);
+
+  const canonical = Object.freeze({ command: "npm test", timeout: 5 });
+  let canonicalIdentity = false;
+  row("bash", canonical, undefined, resolver(() => true, (_name, input) => {
+    canonicalIdentity = input === canonical;
+    return undefined;
+  })).update(output("done"), { argsComplete: true, isPartial: false });
+  assert.equal(canonicalIdentity, true);
+
+  for (const [args, detail] of [
+    [{ script: "echo script" }, "echo script"],
+    [{ command: "canonical", cmd: "alias" }, "canonical"],
+    [{ cmd: "echo still", timeout_seconds: "never" }, "echo still"],
+  ] as const) {
+    assert.deepEqual(plain(row("powershell", args).update(output("done"), { isPartial: false }).call), [` ✓ ${detail}`]);
+  }
+
+  const bash = createBashToolDefinition(process.cwd());
+  const hostView = new ToolExecutionComponent("bash", "alias-host", alias, { outputPad: 1 },
+    resolver()("bash", () => bash as ToolRenderers), { requestRender() {} } as unknown as TUI, process.cwd());
+  hostView.setExpanded(true);
+  assert.ok(plain(hostView, 120).some((line) => line.includes("$ echo hi > a.txt")));
+  const disabledHost = new ToolExecutionComponent("bash", "alias-disabled", alias, { outputPad: 1 },
+    resolver(() => false)("bash", () => bash as ToolRenderers), { requestRender() {} } as unknown as TUI, process.cwd());
+  assert.ok(plain(disabledHost, 120).some((line) => line.includes("$ echo hi > a.txt")));
 });

@@ -5,9 +5,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {Container, type Component, Text, type TuiMouseEvent, truncateToWidth, wrapTextWithAnsi} from "@earendil-works/pi-tui";
 import {patchToolUpdateDisplay, setToolShowImages, toolDisplayState} from "../host.ts";
+import {normalizeShellArguments} from "../qol/shell-args.ts";
 import {collectShellReceipts, type ShellEditReceipt, type ShellReceiptProvider} from "../qol/shell-receipts.ts";
 import {collectToolLabels, type ToolLabel, type ToolLabelProvider} from "../tool-labels.ts";
 import {sanitizeTerminal, singleLine} from "../tui/text.ts";
+import {isRecord} from "../util.ts";
 import {attempt, bestEffort, columns, rescue} from "./support.ts";
 
 type RenderContext = Parameters<NonNullable<ToolDefinition["renderCall"]>>[2];
@@ -19,10 +21,11 @@ const sameKey = (left: readonly unknown[], right: readonly unknown[]): boolean =
   left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
 
 const builtinNames = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
-const nativeCallSources = new Map<string, string>();
-const nativeCallSource = (name: string): string => {
-  let source = nativeCallSources.get(name);
-  if (source === undefined) {
+type RendererSlot = "renderCall" | "renderResult";
+const nativeSources = new Map<string, Partial<Record<RendererSlot, string>>>();
+const nativeSource = (name: string, slot: RendererSlot): string => {
+  let sources = nativeSources.get(name);
+  if (!sources) {
     const definition = name === "read" ? createReadToolDefinition("")
       : name === "bash" ? createBashToolDefinition("")
         : name === "powershell" ? createPowerShellToolDefinition("")
@@ -31,17 +34,43 @@ const nativeCallSource = (name: string): string => {
               : name === "grep" ? createGrepToolDefinition("")
                 : name === "find" ? createFindToolDefinition("")
                   : name === "ls" ? createLsToolDefinition("") : undefined;
-    source = definition?.renderCall?.toString() ?? "";
-    nativeCallSources.set(name, source);
+    sources = {
+      renderCall: definition?.renderCall?.toString() ?? "",
+      renderResult: definition?.renderResult?.toString() ?? "",
+    };
+    nativeSources.set(name, sources);
   }
-  return source;
-};
-const usesNativeBuiltinRenderer = (name: string, downstream: ToolRenderers | undefined): boolean => {
-  if (!builtinNames.has(name) || typeof downstream?.renderCall !== "function") return false;
-  return nativeCallSource(name) === downstream.renderCall.toString();
+  return sources[slot] ?? "";
 };
 const isShell = (name: string): boolean => name === "bash" || name === "powershell";
+const usesNativeBuiltinRenderer = (name: string, slot: RendererSlot, downstream: ToolRenderers | undefined): boolean => {
+  if (!builtinNames.has(name) || isShell(name)) return false;
+  const renderer = downstream?.[slot];
+  return typeof renderer === "function" && nativeSource(name, slot) === renderer.toString();
+};
 const field = (value: unknown, key: string): unknown => value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+const sameFields = (left: Record<string, unknown>, right: Record<string, unknown>): boolean => {
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) => Object.hasOwn(right, key) && Object.is(left[key], right[key]));
+};
+// Shell aliases are normalized only at execution time; every display and receipt consumer needs the same canonical view.
+const shellArgumentView = (name: string, args: unknown): unknown => {
+  if (!isShell(name) || !isRecord(args)) return args;
+  let view: Record<string, unknown>;
+  try {
+    const normalized = normalizeShellArguments(args, name);
+    if (!isRecord(normalized)) return args;
+    view = { ...normalized };
+    if (!Object.keys(args).some((key) => /^time(?:out|ount)/i.test(key))) delete view.timeout;
+  } catch {
+    const command = field(args, "command") ?? field(args, "cmd") ?? field(args, "script");
+    if (command === undefined) return args;
+    view = { ...args, command };
+    delete view.cmd;
+    delete view.script;
+  }
+  return sameFields(view, args) ? args : view;
+};
 const statusGlyph = (theme: Theme, context: RenderContext): string =>
   context.isError ? theme.fg("error", "×") : context.isPartial ? theme.fg("dim", "·") : theme.fg("success", "✓");
 const colorCounts = (text: string, theme: Theme): string =>
@@ -76,7 +105,7 @@ const labelHeader = (label: ToolLabel, theme: Theme, context: RenderContext): st
 const subject = (name: string, args: unknown): string => {
   const path = field(args, "path") ?? field(args, "file_path");
   if (!builtinNames.has(name)) return singleLine(field(args, "command") ?? path ?? field(args, "query") ?? field(args, "pattern") ?? field(args, "action"));
-  if (isShell(name)) return singleLine(field(args, "command")) || "…";
+  if (isShell(name)) return singleLine(field(args, "command") ?? field(args, "cmd") ?? field(args, "script")) || "…";
   const query = singleLine(field(args, "pattern")) || "…";
   return name === "grep" || name === "find" ? query + (singleLine(path) ? ` in ${singleLine(path)}` : "") : singleLine(path) || (name === "ls" ? "." : "…");
 };
@@ -242,9 +271,10 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
       return {
         ...downstream,
         renderCall(args: unknown, theme, context: RenderContext) {
+          const view = shellArgumentView(name, args);
           const component = context.lastComponent instanceof NativeShellCall ? context.lastComponent : new NativeShellCall();
-          component.native = attempt(() => downstream?.renderCall?.(args, theme, { ...context, lastComponent: component.native }), undefined);
-          const [receipt, label] = resolve(args, context.argsComplete && !context.expanded);
+          component.native = attempt(() => downstream?.renderCall?.(view, theme, { ...context, args: view, lastComponent: component.native }), undefined);
+          const [receipt, label] = resolve(view, context.argsComplete && !context.expanded);
           component.clear();
           component.addChild(receipt
             ? new Text(receiptHeader(receipt, theme, context), 0, 0)
@@ -255,32 +285,35 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
       };
     }
     const builtin = builtinNames.has(name);
-    const native = usesNativeBuiltinRenderer(name, downstream) && !isShell(name);
+    const nativeCall = usesNativeBuiltinRenderer(name, "renderCall", downstream);
+    const nativeResult = usesNativeBuiltinRenderer(name, "renderResult", downstream);
     const editCount = (context: RenderContext): string | undefined =>
       context.state && typeof context.state === "object" ? editCounts.get(context.state) : undefined;
     return {
       renderShell: "self",
       renderCall(args: unknown, theme, context: RenderContext) {
-        const [receipt, label] = resolve(args, context.argsComplete);
+        const view = shellArgumentView(name, args);
+        const detail = subject(name, view);
+        const [receipt, label] = resolve(view, context.argsComplete);
         const header = (): string => {
           if (receipt) return receiptHeader(receipt, theme, context);
           const counts = editCount(context);
           const glyph = statusGlyph(theme, context);
-          const detail = subject(name, args);
           return label ? `${labelHeader(label, theme, context)}${counts ? ` ${colorCounts(counts, theme)}` : ""}`
             : isShell(name) ? `${glyph} ${theme.fg("accent", detail)}`
               : `${glyph} ${toolTitle(theme, singleLine(name) || "Tool")}${detail ? ` ${theme.fg("dim", detail)}` : ""}${counts ? ` ${colorCounts(counts, theme)}` : ""}`;
         };
         const version: PreviewVersion = () => [
-          args, context.toolCallId, context.state, context.cwd, context.executionStarted, context.argsComplete,
+          args, detail, context.toolCallId, context.state, context.cwd, context.executionStarted, context.argsComplete,
           context.isPartial, context.expanded, context.showImages, context.isError, context.durationMs, context.outputPad, theme,
           receipt?.kind, receipt?.tool, receipt?.path, receipt?.added, receipt?.removed, label?.name, label?.detail, editCount(context),
         ];
-        return rescue(() => preview(context, theme, () => [], header, !native && (!builtin || context.expanded)
-          ? (lastComponent: Component | undefined) => downstream?.renderCall?.(args, theme, { ...context, lastComponent })
+        return rescue(() => preview(context, theme, () => [], header, !nativeCall && (!builtin || context.expanded)
+          ? (lastComponent: Component | undefined) => downstream?.renderCall?.(view, theme, { ...context, args: view, lastComponent })
           : undefined, version), () => errorPreview(context, theme, name));
       },
       renderResult(result: Result, options, theme, context: RenderContext) {
+        const view = shellArgumentView(name, context.args);
         if (name === "edit" && context.state && typeof context.state === "object") {
           const diff: unknown = field(result.details, "diff");
           const counts = !context.isError && typeof diff === "string" ? (() => {
@@ -305,7 +338,7 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
           ? previous.drawState : {};
         const component = rescue(() => preview(context, theme, (width) => {
           const appearance = (): string[] => {
-            const args: unknown = context.args;
+            const args: unknown = view;
             const hasImage = Array.isArray(result.content) && result.content.some((block: unknown) => field(block, "type") === "image");
             const isCode = !context.isError && !hasImage && (name === "read" || name === "write");
             const diffText = !context.isError && name === "edit" && typeof field(result.details, "diff") === "string"
@@ -332,8 +365,8 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
           const key = [result.content, result.details, field(result, "isError"), context.args, context.isPartial, context.isError, options.isPartial, theme];
           const cached = drawState.body && sameKey(drawState.body.key, key) ? drawState.body : (drawState.body = { key, lines: appearance() });
           return cached.lines.flatMap((line) => wrapTextWithAnsi(line, width));
-        }, undefined, !native && (!builtin || options.expanded)
-          ? (lastComponent: Component | undefined) => downstream?.renderResult?.(result, options, theme, { ...context, lastComponent })
+        }, undefined, !nativeResult && (!builtin || options.expanded)
+          ? (lastComponent: Component | undefined) => downstream?.renderResult?.(result, options, theme, { ...context, args: view, lastComponent })
           : undefined, version), () => errorPreview(context, theme, name));
         component.drawState = drawState;
         return component;

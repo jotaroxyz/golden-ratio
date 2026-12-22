@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { contributeToolLabels, type ToolLabel } from "../tool-labels.ts";
 import { createRegistry } from "../registry.ts";
 import { summarizeShellEdit, type ShellEditSummary } from "./shell-edits.ts";
+import { shellCommandArgument } from "./shell-args.ts";
 import { singleLine } from "../tui/text.ts";
 
 export const SHELL_RECEIPTS = "golden-ratio:shell-receipts";
@@ -37,8 +38,8 @@ export function registerShellEditCounts(pi: ExtensionAPI, enabled: () => boolean
   const cache = new WeakMap<object, readonly [command: string, receipt: ShellEditReceipt | undefined]>();
   const resolve = (name: string, args: unknown): ShellEditReceipt | undefined => {
     if (!enabled() || (name !== "bash" && name !== "powershell") || !args || typeof args !== "object") return undefined;
-    const command: unknown = Reflect.get(args, "command");
-    if (typeof command !== "string") return undefined;
+    const command = shellCommandArgument(args);
+    if (command === undefined) return undefined;
     const previous = cache.get(args);
     if (previous?.[0] === command) return previous[1];
 

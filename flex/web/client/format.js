@@ -16,13 +16,20 @@ export const full = (value) => fullTokens(Math.round(num(value)));
 /** @param {unknown} value */
 export const grouped = (value) => full(value).replace(/,/g, "\u2009");
 
-/** @type {readonly (readonly [number, string])[]} */
-const COMPACT_SCALES = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]];
+/** @type {readonly (readonly [number, string, number])[]} */
+const COMPACT_SCALES = [[1e12, "T", 2], [1e9, "B", 2], [1e6, "M", 2], [1e3, "k", 1]];
 
 /** @param {number} value */
 export const compactTokens = (value) => {
 	const magnitude = Math.abs(value);
-	for (const [scale, suffix] of COMPACT_SCALES) if (magnitude >= scale) return `${Number((value / scale).toFixed(scale === 1e3 ? 1 : 2))}${suffix}`;
+	const first = COMPACT_SCALES.findIndex(([scale]) => magnitude >= scale);
+	for (let index = first; index >= 0; index--) {
+		const candidate = COMPACT_SCALES[index];
+		if (!candidate) continue;
+		const [scale, suffix, digits] = candidate;
+		const rounded = Number((value / scale).toFixed(digits));
+		if (Math.abs(rounded) < 1000) return `${rounded}${suffix}`;
+	}
 	return fullTokens(value);
 };
 /** @param {unknown} value */

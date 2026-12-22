@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, SourceInfo, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { PromptPipeline } from "../prompt.ts";
 import { createBackgroundJobs } from "../qol/bash-process.ts";
-import { createShellQolDefinitions, registerShellQolCleanup } from "../qol/bashqol.ts";
+import { registerShellQol } from "../qol/bashqol.ts";
 import { bashqolEnabled } from "../qol/config.ts";
 import { createPromptProfileAdapter } from "../system-prompt/profile.ts";
 import { WAKE } from "../session.ts";
@@ -68,8 +68,8 @@ export function isSubagentTool(name: string): boolean {
   return SUBAGENT_BLOCKED_TOOLS.some((tool) => tool === name);
 }
 
-export function personaPromptSection(persona: Persona, note?: string): string {
-  return [persona.prompt, capabilityPrompt(persona), note].filter(Boolean).join("\n\n");
+export function personaPromptSection(persona: Persona, note?: string, effectiveTools?: readonly string[]): string {
+  return [persona.prompt, capabilityPrompt(persona, effectiveTools), note].filter(Boolean).join("\n\n");
 }
 
 export function personaToolSelection(persona: Persona, subagent = false): string[] | undefined {
@@ -93,7 +93,7 @@ export function blockedToolReason(
 export interface SubagentComposition {
   /** Extension paths excluded from the child's inherited host extension set. */
   excludes(resolvedPath: string, sourceInfo?: Pick<SourceInfo, "path" | "baseDir">): boolean;
-  /** Shell overrides supplied as session tools, so they never collide with an extension tool. */
+  /** Retained for API compatibility; shell tweaks are registered as extension tools by install(). */
   shellTools(getSettings: ExtensionAPI["getSettings"]): ToolDefinition[];
   /** Install child-only hooks on the shared prompt pipeline. */
   install(pi: ExtensionAPI, pipeline: PromptPipeline): void;
@@ -106,12 +106,12 @@ export function subagentComposition(persona: Persona): SubagentComposition {
   return {
     excludes: (resolvedPath, sourceInfo) => isOwnExtension(resolvedPath, sourceInfo),
     excludedTools: SUBAGENT_BLOCKED_TOOLS,
-    shellTools: (getSettings) => createShellQolDefinitions(getSettings, bashqolEnabled, jobs),
+    shellTools: () => [],
     install(pi, pipeline) {
+      registerShellQol(pi, bashqolEnabled, jobs);
       pi.on("context", (event) => ({ messages: event.messages.filter(modelContextFilter([WAKE])) }));
       pipeline.setPersona(() => ({ persona, subagent: true }));
       pipeline.setProfile(createPromptProfileAdapter());
-      registerShellQolCleanup(pi, jobs);
       pi.on("tool_call", (event) => {
         const reason = blockedToolReason(persona, event.toolName, event.input, true);
         return reason ? { block: true, reason } : undefined;

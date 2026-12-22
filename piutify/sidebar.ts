@@ -8,7 +8,7 @@ import {sectionLine} from "../tui/chrome.ts";
 import {terminalLine as clean} from "../tui/text.ts";
 import {branchMessages, TranscriptRenderer} from "../tui/transcript.ts";
 import type { SidebarProject, SidebarSession } from "./projects.ts";
-import { bestEffort, rescue } from "./support.ts";
+import { bestEffort, rescue, themeKey } from "./support.ts";
 import { withUserPromptIterations } from "./user.ts";
 
 const PROJECT_CLICK_DELAY = 550;
@@ -80,6 +80,7 @@ interface SidebarLayout {
   width: number;
   height: number;
   theme: Theme;
+  themeKey: unknown;
   projectHeight: number;
   maxScroll: number;
   targets: Target[];
@@ -151,7 +152,8 @@ export class PiutifySidebar implements Component {
     if (!data || width <= 0) return undefined;
     const height = Number.isFinite(this.height()) ? Math.max(1, Math.floor(this.height())) : 1;
     const theme = this.theme();
-    if (this.layout?.width === width && this.layout.height === height && this.layout.theme === theme) return this.layout;
+    const key = themeKey(theme);
+    if (this.layout?.width === width && this.layout.height === height && this.layout.themeKey === key) return this.layout;
     return (this.layout = this.buildLayout(width, height, theme, data));
   };
 
@@ -225,7 +227,7 @@ export class PiutifySidebar implements Component {
       } else if (row.action && this.focused && actionKey(row.action) === this.selectedKey) text = theme.bg("selectedBg", text);
       return truncateToWidth(" " + text, width, "");
     });
-    return { width, height, theme, projectHeight, maxScroll, targets, lines };
+    return { width, height, theme, themeKey: themeKey(theme), projectHeight, maxScroll, targets, lines };
   };
 
   private readonly moveSelection = (layout: SidebarLayout, index: number, delta: number): void => {

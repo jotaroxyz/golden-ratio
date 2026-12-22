@@ -82,10 +82,10 @@ export function registerFlexSettings(pi: ExtensionAPI, deps: FlexCommandDeps): (
 			case "reconnect":
 				await coordinator.reconnectPresence();
 				return ctx.ui.notify(`flex: presence ${coordinator.effectivePresenceState()}`, "info");
-			case "refresh":
-				coordinator.invalidateUsage();
-				await coordinator.syncPresence(true);
-				return ctx.ui.notify(`flex: rescanning sessions · ${describeStatus(await coordinator.usageStats())}`, "info");
+			case "refresh": {
+				const stats = await coordinator.refreshUsage();
+				return ctx.ui.notify(`flex: rescanning sessions · ${describeStatus(stats)}`, "info");
+			}
 			case "status":
 				return ctx.ui.notify(describeStatus(await coordinator.usageStats()), "info");
 			case "widget": {

@@ -155,15 +155,18 @@ test("invalid save envelopes and configuration schemas reject with 400 without c
     ["duplicate profile ids", { ...valid, profiles: [profile, { ...profile, name: "Duplicate" }] }],
     ["blank active profile", { ...valid, active: " \t" }],
     ["missing active profile", { ...valid, active: "missing" }],
+    ["control profile name", { ...valid, profiles: [{ ...valid.profiles[0], name: "bad\tname" }] }],
     ["blank profile id", withProfile({ id: " " })],
     ["nonstring profile id", withProfile({ id: 1 })],
     ["blank profile name", withProfile({ name: "\n" })],
+    ["control profile name", withProfile({ name: "bad\tname" })],
     ["unknown mode", withProfile({ mode: "literal" })],
     ["nonstring raw prompt", withProfile({ raw: null })],
     ["nonarray blocks", withBlocks({})],
     ["nonobject block", withBlocks([null])],
     ["blank block id", withBlocks([{ ...block, id: " " }])],
     ["blank block name", withBlocks([{ ...block, name: "" }])],
+    ["control block name", withBlocks([{ ...block, name: "bad\nname" }])],
     ["missing block source", withBlocks([{ ...block, source: undefined }])],
     ["blank block source", withBlocks([{ ...block, source: " " }])],
     ["nonstring block source", withBlocks([{ ...block, source: 1 }])],
@@ -202,6 +205,8 @@ test("invalid persisted profiles and legacy schemas reject with 400", async () =
     ["enabled legacy prompt null", { enabled: true, prompt: null }],
     ["nonstring legacy prompt", { enabled: false, prompt: 42 }],
     ["nonboolean legacy enabled", { enabled: "false", prompt: "text" }],
+    ["null legacy enabled", { enabled: null, prompt: "text" }],
+    ["disabled legacy prompt null", { enabled: false, prompt: null }],
   ] as [string, unknown][]) {
     await seedConfig({ "system-prompt": section });
     await assert.rejects(loadConfig(), hasStatus(400), name);
@@ -258,7 +263,7 @@ test("saving prompt settings preserves the complete agents and piutify sections"
   const stored = await storedConfig();
   assert.deepEqual(stored.agents, siblings.agents);
   assert.deepEqual(stored.piutify, siblings.piutify);
-  assert.deepEqual(Object.keys(stored).sort(), ["agents", "piutify", "system-prompt"]);
+  assert.deepEqual(Object.keys(stored).sort(), ["agents", "piutify", "system-prompt", "system-prompt-history"]);
   assert.deepEqual(await loadConfig(), saved);
 });
 
@@ -368,4 +373,40 @@ test("missing revisions reject with 404 before and after history exists", async 
   const saved = await saveConfig({ config: rawConfig("saved"), revision: initial.revision });
   await assert.rejects(loadRevision("missing"), hasStatus(404));
   assert.deepEqual(await loadConfig(), saved);
+});
+
+test("history commits in the config document and preserves a corrupt legacy archive", async () => {
+  const config = rawConfig("active prompt");
+  const archived = { ...rawConfig("archived prompt"), enabled: false };
+  await seedConfig({
+    "system-prompt": {
+      ...config,
+      history: [{ id: "kept", at: "2024-01-01T00:00:00.000Z", name: "Saved", config: archived }],
+    },
+  });
+  await mkdir(dirname(historyPath()), { recursive: true });
+  await writeFile(historyPath(), "{corrupt", "utf8");
+
+  const loaded = await loadConfig();
+  assert.deepEqual(loaded.history, [{ id: "kept", at: "2024-01-01T00:00:00.000Z", name: "Saved" }]);
+  assert.deepEqual(await loadRevision("kept"), { config: archived });
+  assert.equal(await readFile(`${historyPath()}.corrupt`, "utf8"), "{corrupt", "corrupt legacy archive is quarantined");
+
+  const saved = await saveConfig({ config: rawConfig("next prompt"), revision: loaded.revision });
+  assert.equal(saved.history.length, 2);
+  const stored = await storedConfig() as unknown as Record<string, unknown> & {
+    "system-prompt-history": { history: (RevisionSummary & { config: PromptConfig })[] };
+  };
+  const atomicHistory = stored["system-prompt-history"].history;
+  assert.deepEqual(atomicHistory.map((entry) => entry.id), saved.history.map((entry) => entry.id));
+  assert.deepEqual(atomicHistory.map((entry) => entry.config), [config, archived]);
+  assert.deepEqual((await storedHistory()).map((entry) => entry.config), [config, archived]);
+  assert.deepEqual(await loadConfig(), saved);
+  assert.deepEqual(await loadRevision("kept"), { config: archived });
+});
+
+test("a malformed history section in the config document fails closed instead of being discarded", async () => {
+  await seedConfig({ "system-prompt": rawConfig("active"), "system-prompt-history": { history: "broken" } });
+  await assert.rejects(loadConfig(), hasStatus(500));
+  await assert.rejects(loadRevision("anything"), hasStatus(500));
 });

@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { inspectLock, lockToken, ownsLock, reclaimStaleLock, releaseLock, tryAcquireLock } from "../lock.ts";
+import { processIdentity } from "../fs.ts";
+import {
+  inspectLock, lockToken, ownsLock, reclaimStaleLock, releaseLock, releaseLockAsync, tryAcquireLock,
+} from "../lock.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -86,22 +91,27 @@ test("stale, corrupt, and reused-PID locks are reclaimed", async () => {
   assert.equal(tryAcquireLock(lockPath, lockToken()), true);
   await unlink(lockPath);
 
-  const reusedPid = lockToken().split(":");
-  reusedPid[4] = "0";
-  await writeFile(lockPath, reusedPid.join(":"));
-  assert.equal(inspectLock(lockPath)?.stale, true);
-  const reuseReplacement = lockToken();
-  assert.equal(tryAcquireLock(lockPath, reuseReplacement), true);
-  assert.equal(await readFile(lockPath, "utf8"), reuseReplacement);
-  releaseLock(lockPath, reuseReplacement);
-  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+  if (processIdentity().split(":").at(-1) !== "-") {
+    const reusedPid = lockToken().split(":");
+    reusedPid[reusedPid.length - 1] = "0";
+    await writeFile(lockPath, reusedPid.join(":"));
+    assert.equal(inspectLock(lockPath)?.stale, true);
+    const reuseReplacement = lockToken();
+    assert.equal(tryAcquireLock(lockPath, reuseReplacement), true);
+    assert.equal(await readFile(lockPath, "utf8"), reuseReplacement);
+    releaseLock(lockPath, reuseReplacement);
+    await assert.rejects(stat(lockPath), { code: "ENOENT" });
+  } else {
+    await writeFile(lockPath, lockToken(999_999));
+    assert.equal(inspectLock(lockPath)?.stale, true);
+  }
 });
 
 test("a live lock in another PID namespace is never stolen", async () => {
   const root = await tmp();
   const lockPath = join(root, "foreign.lock");
   const parts = lockToken().split(":");
-  parts[3] = "foreign-namespace";
+  parts[4] = "foreign-namespace";
   const foreign = parts.join(":");
   await writeFile(lockPath, foreign);
 
@@ -109,6 +119,184 @@ test("a live lock in another PID namespace is never stolen", async () => {
   assert.equal(tryAcquireLock(lockPath, lockToken()), false);
   assert.equal(await readFile(lockPath, "utf8"), foreign);
   assert.deepEqual(await readdir(root), ["foreign.lock"]);
+});
+
+test("a token from another host is unverifiable even when its PID is absent locally", async () => {
+  const root = await tmp();
+  const lockPath = join(root, "foreign-host.lock");
+  const parts = lockToken(999_999).split(":");
+  parts[2] = "foreign-host";
+  const foreign = parts.join(":");
+  await writeFile(lockPath, foreign);
+  assert.equal(inspectLock(lockPath)?.stale, false);
+  assert.equal(tryAcquireLock(lockPath, lockToken()), false);
+  assert.equal(await readFile(lockPath, "utf8"), foreign);
+});
+
+test("dead owners from a prior boot or expired foreign namespace are reclaimed", async () => {
+  const root = await tmp();
+  const lockPath = join(root, "rebooted.lock");
+  const rebooted = lockToken().split(":");
+  rebooted[3] = "previous-boot";
+  await writeFile(lockPath, rebooted.join(":"));
+  assert.equal(inspectLock(lockPath)?.stale, true, "same host with a different boot id is provably dead");
+  const rebootReplacement = lockToken();
+  assert.equal(tryAcquireLock(lockPath, rebootReplacement), true);
+  assert.equal(await readFile(lockPath, "utf8"), rebootReplacement);
+  releaseLock(lockPath, rebootReplacement);
+
+  const foreignParts = lockToken(999_999).split(":");
+  foreignParts[4] = "dead-namespace";
+  await writeFile(lockPath, foreignParts.join(":"));
+  await utimes(lockPath, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+  assert.equal(inspectLock(lockPath)?.stale, true, "unverifiable foreign identities expire with the lease");
+  const foreignReplacement = lockToken();
+  assert.equal(tryAcquireLock(lockPath, foreignReplacement), true);
+  assert.equal(await readFile(lockPath, "utf8"), foreignReplacement);
+  releaseLock(lockPath, foreignReplacement);
+  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+test("a live PID without start ticks is still treated as live", async () => {
+  if (processIdentity().split(":").at(-1) === "-") return;
+  const root = await tmp();
+  const lockPath = join(root, "unknown-start.lock");
+  const parts = lockToken().split(":");
+  parts[parts.length - 1] = "-";
+  const unknown = parts.join(":");
+  await writeFile(lockPath, unknown);
+  assert.equal(inspectLock(lockPath)?.stale, false);
+  assert.equal(tryAcquireLock(lockPath, lockToken()), false);
+  assert.equal(await readFile(lockPath, "utf8"), unknown);
+});
+
+test("one token can own distinct lock paths and duplicate release does not remove a successor", async () => {
+  const root = await tmp();
+  const firstPath = join(root, "first.lock");
+  const secondPath = join(root, "second.lock");
+  const token = lockToken();
+  assert.equal(tryAcquireLock(firstPath, token), true);
+  assert.equal(tryAcquireLock(secondPath, token), true);
+  assert.equal(ownsLock(firstPath, token), true);
+  assert.equal(ownsLock(secondPath, token), true);
+
+  releaseLock(secondPath, token);
+  await assert.rejects(stat(secondPath), { code: "ENOENT" });
+  assert.equal(ownsLock(firstPath, token), true);
+  assert.equal(await readFile(firstPath, "utf8"), token);
+
+  const successor = lockToken();
+  releaseLock(firstPath, token);
+  assert.equal(tryAcquireLock(firstPath, successor), true);
+  await releaseLockAsync(firstPath, token);
+  releaseLock(firstPath, token);
+  assert.equal(ownsLock(firstPath, successor), true);
+  assert.equal(await readFile(firstPath, "utf8"), successor);
+  releaseLock(firstPath, successor);
+  await assert.rejects(stat(firstPath), { code: "ENOENT" });
+});
+
+test("concurrent release calls for the same token release at most once", async () => {
+  const root = await tmp();
+  const lockPath = join(root, "double.lock");
+  const token = lockToken();
+  assert.equal(tryAcquireLock(lockPath, token), true);
+  await Promise.all([releaseLockAsync(lockPath, token), releaseLockAsync(lockPath, token)]);
+  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+  const successor = lockToken();
+  assert.equal(tryAcquireLock(lockPath, successor), true);
+  await releaseLockAsync(lockPath, token);
+  assert.equal(ownsLock(lockPath, successor), true);
+  releaseLock(lockPath, successor);
+});
+
+test("a failed release keeps ownership so a retry removes the still-held lock", async (t) => {
+  const root = await tmp();
+  const lockPath = join(root, "retry.lock");
+  const token = lockToken();
+  assert.equal(tryAcquireLock(lockPath, token), true);
+  const originalUnlink = fs.unlinkSync;
+  const unlinkMock = t.mock.method(fs, "unlinkSync");
+  unlinkMock.mock.mockImplementation((path: fs.PathLike) => {
+    if (String(path).endsWith(".claim")) throw Object.assign(new Error("simulated"), { code: "EACCES" });
+    return originalUnlink(path);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  assert.throws(() => releaseLock(lockPath, token), /simulated/);
+  assert.equal(ownsLock(lockPath, token), true, "ownership survives a failed release");
+  assert.equal(await readFile(lockPath, "utf8"), token);
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  releaseLock(lockPath, token);
+  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+test("reclaim restores a replacement that appears during the claim and leaves a later replacement untouched", async (t) => {
+  const root = await tmp();
+  const lockPath = join(root, "race.lock");
+  await writeFile(lockPath, lockToken(999_999));
+  const snapshot = inspectLock(lockPath);
+  assert.ok(snapshot?.stale);
+  const originalRename = fs.renameSync;
+  let swaps = 0;
+  const contender = lockToken();
+  const renameMock = t.mock.method(fs, "renameSync");
+  renameMock.mock.mockImplementation((from: fs.PathLike, to: fs.PathLike) => {
+    if (String(from) === lockPath && swaps++ === 0) {
+      fs.unlinkSync(lockPath);
+      fs.writeFileSync(lockPath, lockToken());
+    }
+    const result = originalRename(from, to);
+    if (String(from) === lockPath && swaps === 1) {
+      assert.equal(tryAcquireLock(lockPath, contender), false, "the guard closes the claim window to acquisition");
+    }
+    return result;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  assert.equal(reclaimStaleLock(lockPath, snapshot), false);
+  assert.equal(inspectLock(lockPath)?.stale, false);
+  await unlink(lockPath);
+  await writeFile(lockPath, lockToken(999_999));
+  const secondSnapshot = inspectLock(lockPath);
+  assert.ok(secondSnapshot?.stale);
+  const laterToken = lockToken();
+  renameMock.mock.mockImplementation((from: fs.PathLike, to: fs.PathLike) => {
+    const result = originalRename(from, to);
+    if (String(from) === lockPath) fs.writeFileSync(lockPath, laterToken);
+    return result;
+  });
+  assert.equal(reclaimStaleLock(lockPath, secondSnapshot), true);
+  assert.equal(await readFile(lockPath, "utf8"), laterToken);
+  assert.equal(inspectLock(lockPath)?.stale, false);
+});
+
+test("corrupt guard files and subdirectories do not block stale lock reclamation", async () => {
+  const root = await tmp();
+  const fileGuardLock = join(root, "file-guard.lock");
+  await writeFile(fileGuardLock, lockToken(999_999));
+  await writeFile(`${fileGuardLock}.guard`, "junk");
+  const fileGuardToken = lockToken();
+  assert.equal(tryAcquireLock(fileGuardLock, fileGuardToken), true);
+  releaseLock(fileGuardLock, fileGuardToken);
+
+  const directoryGuardLock = join(root, "dir-guard.lock");
+  await writeFile(directoryGuardLock, lockToken(999_999));
+  await mkdir(join(`${directoryGuardLock}.guard`, "junk"), { recursive: true });
+  const directoryGuardToken = lockToken();
+  assert.equal(tryAcquireLock(directoryGuardLock, directoryGuardToken), true);
+  assert.equal(await readFile(directoryGuardLock, "utf8"), directoryGuardToken);
+  releaseLock(directoryGuardLock, directoryGuardToken);
+  await assert.rejects(stat(directoryGuardLock), { code: "ENOENT" });
 });
 
 test("release removes only its acquired inode even when the token content matches", async () => {

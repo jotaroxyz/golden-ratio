@@ -13,7 +13,7 @@ usage statistics, share cards, and Discord rich presence. included in the golden
 | `/gr flex on` / `/gr flex off` | enable or disable Discord presence |
 | `/gr flex status` | show presence status and usage totals |
 | `/gr flex reconnect` | reconnect to Discord |
-| `/gr flex refresh` | rescan session files |
+| `/gr flex refresh` | rescan session files and refresh the widget snapshot |
 | `/gr flex widget on|off|key` | enable/disable the widget endpoint, or rotate its key |
 | `/gr flex help` | list the subcommands |
 
@@ -74,7 +74,7 @@ some Discord widget sites import stats from a public https JSON endpoint instead
 
 the payload carries everything presence can render: the flat presence variables from [variables.ts](variables.ts) (`{{alltimeusage}}`, `{{model}}`, `{{streak}}`, …) plus raw numbers for the same data (`stats.allTime.total`, `stats.today.cost`, `sessionTotals.total`, `streaks.current`, `context.percent`, `cacheHitRate`, `updatedAt`) so the site can format them itself. the snapshot rebuilds on the presence refresh cadence (the configured update interval, with usage scans throttled to two minutes as presence already does) and only in the selected window; requests serve the last snapshot and never trigger a scan, so responses stay small and fast.
 
-the key in the URL is the only auth: anyone who has the full tunnel URL can read these stats, so treat it like a password and rotate it with dashboard section 05 or `/gr flex widget key`. the endpoint only answers while this pc is on and pi is running in the selected window — when either stops, the site's fetch fails and what it renders then is the site's own behaviour.
+the key in the URL is the only auth: anyone who has the full tunnel URL can read these stats, so treat it like a password and rotate it with dashboard section 05 or `/gr flex widget key`. only the selected window serves the endpoint; during a window handoff the new owner retries a transient port collision instead of reporting an error, while a collision with an unrelated process is reported. the endpoint only answers while this pc is on and pi is running in the selected window — when either stops, the site's fetch fails and what it renders then is the site's own behaviour. `/gr flex refresh` and dashboard saves rebuild the snapshot promptly.
 
 ## development
 

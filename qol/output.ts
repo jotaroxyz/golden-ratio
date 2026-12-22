@@ -8,7 +8,7 @@ function createLineStream(
   carriageReturns: boolean,
   complete: (out: string[], line: string, terminated: boolean) => void,
 ) {
-  const state = { current: "", pendingCR: false };
+  const state = { current: "", pendingCR: false, overwritten: false };
   const append = (text: string) => {
     if (state.pendingCR) {
       // A carriage return followed by text overwrites the current line.
@@ -17,6 +17,17 @@ function createLineStream(
     } else {
       state.current += text;
     }
+  };
+  const reset = () => {
+    state.current = "";
+    state.pendingCR = false;
+    state.overwritten = false;
+  };
+  const flush = (): string => {
+    const out: string[] = [];
+    if (state.current !== "" || state.pendingCR) complete(out, state.current, false);
+    reset();
+    return out.join("");
   };
   return {
     push(text: string): string {
@@ -30,13 +41,13 @@ function createLineStream(
           if (span) append(span);
           if (state.pendingCR) state.current = "";
           state.pendingCR = true;
+          state.overwritten = true;
           index = carriage + 1;
         } else if (newline !== -1) {
           const span = text.slice(index, newline);
           if (span) append(span);
           complete(out, state.current, true);
-          state.current = "";
-          state.pendingCR = false;
+          reset();
           index = newline + 1;
         } else {
           append(text.slice(index));
@@ -45,13 +56,11 @@ function createLineStream(
       }
       return out.join("");
     },
-    flush(): string {
-      const out: string[] = [];
-      if (state.current !== "" || state.pendingCR) complete(out, state.current, false);
-      state.current = "";
-      state.pendingCR = false;
-      return out.join("");
+    /** Release an unterminated line only when later carriage returns cannot still overwrite it. */
+    idle(): string {
+      return state.overwritten ? "" : flush();
     },
+    flush,
   };
 }
 
@@ -111,9 +120,15 @@ export function createProgressCleaner() {
     flushHeld(out);
     return out.join("");
   };
+  const idle = () => {
+    const emitted = stream.idle();
+    const out: string[] = [emitted];
+    flushHeld(out);
+    return out.join("");
+  };
   return {
     push: (text: string) => stream.push(text),
-    idle: flush,
+    idle,
     flush,
   };
 }
@@ -144,9 +159,15 @@ export function createRepeatFolder() {
     emitHeld(out);
     return out.join("");
   };
+  const idle = () => {
+    const emitted = stream.idle();
+    const out: string[] = [emitted];
+    emitHeld(out);
+    return out.join("");
+  };
   return {
     push: (text: string) => stream.push(text),
-    idle: flush,
+    idle,
     flush,
   };
 }
@@ -167,7 +188,7 @@ export function createShellOutput(onData: (data: Buffer) => void, options: { idl
     if (out) onData(Buffer.from(out, "utf8"));
   };
   const scheduleIdle = () => {
-    if (idleTimer) return;
+    if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(flushIdle, idleMs);
   };
   return {

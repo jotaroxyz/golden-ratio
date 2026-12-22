@@ -21,21 +21,27 @@ function fixture(initialEnabled = true) {
     for (const handler of handlers.get(event) ?? []) result = handler(payload, undefined) ?? result;
     return result;
   };
-  const result = (toolName: string, input: unknown, isError: boolean, text = "") => emit("tool_result", {
+  const result = (toolName: string, input: unknown, isError: boolean, text = "", toolCallId = "call") => emit("tool_result", {
     type: "tool_result",
     toolName,
-    toolCallId: "call",
+    toolCallId,
     input,
     content: [{ type: "text", text }],
     isError,
   });
-  const call = (toolName: string, input: unknown) => emit("tool_call", {
+  const call = (toolName: string, input: unknown, toolCallId = "call") => emit("tool_call", {
     type: "tool_call",
     toolName,
-    toolCallId: "call",
+    toolCallId,
     input,
   }) as { block?: boolean; reason?: string } | undefined;
-  return { guard, state, emit, result, call };
+  const start = (toolName: string, input: unknown, toolCallId: string) => emit("tool_execution_start", {
+    type: "tool_execution_start", toolName, toolCallId, args: input,
+  });
+  const end = (toolName: string, isError: boolean, toolCallId: string) => emit("tool_execution_end", {
+    type: "tool_execution_end", toolName, toolCallId, isError,
+  });
+  return { guard, state, emit, result, call, start, end };
 }
 
 test("an identical failed tool call is blocked with the previous error", () => {
@@ -111,4 +117,68 @@ test("empty errors still produce a useful reason and reset clears state", () => 
   assert.match(f.call("bash", { command: "x", timeout: 300 })?.reason ?? "", /\(no error text\)/);
   f.guard.reset();
   assert.equal(f.call("bash", { command: "x", timeout: 300 }), undefined);
+});
+
+test("parallel tool results are applied in model call order regardless of completion order", () => {
+  const orders = [
+    ["fast", "slow"],
+    ["slow", "fast"],
+  ] as const;
+  for (const order of orders) {
+    const f = fixture();
+    // The second call is the one that failed; a preceding parallel success must not mask it.
+    f.start("fast", "f", "c1");
+    f.call("fast", "f", "c1");
+    f.start("slow", "s", "c2");
+    f.call("slow", "s", "c2");
+    for (const name of order) {
+      if (name === "fast") {
+        f.result("fast", "f", false, "ok", "c1");
+        f.end("fast", false, "c1");
+      } else {
+        f.result("slow", "s", true, "boom", "c2");
+        f.end("slow", true, "c2");
+      }
+    }
+    const retry = f.call("slow", "s", "c3");
+    assert.ok(retry, `${order.join(" then ")} blocks the retry`);
+    assert.equal(retry.block, true, `${order.join(" then ")} still records the last call's failure`);
+    assert.match(retry.reason ?? "", /boom/);
+  }
+
+  for (const order of orders) {
+    const f = fixture();
+    // The second call succeeded; completion order cannot let the earlier failure win.
+    f.start("slow", "s", "c1");
+    f.call("slow", "s", "c1");
+    f.start("fast", "f", "c2");
+    f.call("fast", "f", "c2");
+    for (const name of order) {
+      if (name === "fast") {
+        f.result("fast", "f", false, "ok", "c2");
+        f.end("fast", false, "c2");
+      } else {
+        f.result("slow", "s", true, "boom", "c1");
+        f.end("slow", true, "c1");
+      }
+    }
+    assert.equal(f.call("slow", "s", "c3"), undefined, `${order.join(" then ")} clears via the last call's success`);
+  }
+});
+
+test("immediate prepared calls preserve failure state when tool_execution_end has no tool_result", () => {
+  const f = fixture();
+  f.start("bash", { command: "ls missing" }, "c1");
+  f.call("bash", { command: "ls missing" }, "c1");
+  // A prepared call settles on its tool_result; the following end is a no-op.
+  f.result("bash", { command: "ls missing" }, true, "missing", "c1");
+  f.end("bash", true, "c1");
+  assert.equal(f.call("bash", { command: "ls missing" }, "c2")?.block, true);
+
+  // A blocked call never emits tool_result; its start/call/end must leave that failure intact.
+  f.start("bash", { command: "ls missing" }, "c3");
+  const blocked = f.call("bash", { command: "ls missing" }, "c3");
+  assert.equal(blocked?.block, true);
+  f.end("bash", true, "c3");
+  assert.equal(f.call("bash", { command: "ls missing" }, "c4")?.block, true);
 });

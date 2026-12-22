@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -15,7 +15,7 @@ import { isRecord } from "../util.ts";
 import { listSessionFiles, projectKey, sameSessionRevision } from "./sessions.ts";
 import { transcriptTotals, usageTotal } from "../session.ts";
 import { createUsageStore } from "./usage.ts";
-import { parseSessionBuffer } from "./usage-parser.ts";
+import { parseSessionBuffer, parseSessionFile } from "./usage-parser.ts";
 import { buildSessionReview, type SessionSummary } from "./session-stats.ts";
 import { buildVariables, cacheHitRate, VARIABLE_INFO } from "./variables.ts";
 import { startPanel } from "./web/server.ts";
@@ -240,7 +240,7 @@ test("summary and non-turn usage contribute tokens but never turns", () => {
 	const transcript = transcriptTotals(entries);
 	assert.equal(transcript.total, 700);
 	assert.equal(transcript.messages, 1);
-	const ledger = required(parseSession(entries.map((value) => entry(value)).join("\n")).days["2026-01-05"]);
+	const ledger = required(parseSession(entries.map((value) => entry(value)).join("\n")).days[dateKey(new Date("2026-01-05T10:00:00.000Z"))]);
 	assert.equal(ledger.total, 700);
 	assert.equal(ledger.messages, 1);
 	assert.ok(Math.abs(ledger.cost - 0.071) < 1e-9);
@@ -470,7 +470,7 @@ test("usage store scans session files, reuses its cache, and picks up changes", 
 	assert.equal(required(first.recentDays[29]).cacheRead, 0);
 	const cached: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 	assert.ok(isRecord(cached) && isRecord(cached.files));
-	assert.equal(cached.version, 11);
+	assert.equal(cached.version, 12);
 	assert.equal(Object.keys(cached.files).length, 1);
 
 	const again = await store.get();
@@ -1074,13 +1074,13 @@ test("usage store retains in-memory cache across foreign cache versions and rest
 	assert.equal((await store.get()).allTime.total, 300);
 	const restored: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 	assert.ok(isRecord(restored) && isRecord(restored.files));
-	assert.equal(restored.version, 11);
+	assert.equal(restored.version, 12);
 	assert.equal(Object.keys(restored.files).length, 1);
 
 	store.invalidate();
 	const [file, record] = required(Object.entries(restored.files)[0]);
 	assert.ok(isRecord(record));
-	await writeFile(cachePath, JSON.stringify({ version: 11, files: { [file]: { ...record, days: "invalid" } } }));
+	await writeFile(cachePath, JSON.stringify({ version: 12, files: { [file]: { ...record, events: "invalid" } } }));
 	assert.equal((await store.get()).allTime.total, 300);
 });
 
@@ -1171,4 +1171,191 @@ test("flex client format helpers use local dates and preserve long image/button 
 	const longUrl = `https://example.com/${"a".repeat(180)}`;
 	assert.equal(substituteTemplate(longUrl, {}, 256), longUrl);
 	assert.equal(substituteTemplate(longUrl, {}, 128).length, 128);
+});
+
+test("parseSessionFile rejects larger rewrites and truncate-regrow instead of resuming stale state", async () => {
+	const root = await tmp();
+	const file = join(root, "s.jsonl");
+	const time = new Date().toISOString();
+	const session = (id: string, cwd: string) => entry({ type: "session", version: 3, id, timestamp: time, cwd });
+	await writeFile(file, [session("old", "/old"), assistant(time, usage({ totalTokens: 100, cost: { total: 0.01 } }))].join("\n"));
+	const store = createUsageStore({ dirs: () => [root], cachePath: join(root, "cache.json"), maxAgeMs: 0 });
+	assert.equal((await store.get()).allTime.total, 100);
+	await writeFile(file, [
+		session("new", "/new"),
+		assistant(time, usage({ totalTokens: 5, cost: { total: 0.01 } })),
+		entry({ type: "message", id: "extra", timestamp: time, message: { role: "assistant", provider: "p", model: "m", content: [{ type: "text", text: "x".repeat(400) }] } }),
+	].join("\n"));
+	const rewritten = await store.get();
+	assert.equal(rewritten.allTime.total, 5);
+	assert.equal(rewritten.sessionReview?.recent[0]?.id, "new");
+	assert.ok(rewritten.projects?.[projectKey("/new")]);
+	await writeFile(file, "");
+	assert.equal((await store.get()).allTime.total, 0);
+	await writeFile(file, [session("again", "/again"), assistant(time, usage({ totalTokens: 55, cost: { total: 0.01 } }))].join("\n"));
+	assert.equal((await store.get()).allTime.total, 55);
+
+	// same size + restored mtime still changes file identity and must not be served from cache
+	await writeFile(file, [session("s", "/x"), assistant(time, usage({ totalTokens: 100, cost: { total: 0.01 } }))].join("\n"));
+	const fixed = 1_700_000_000;
+	await utimes(file, fixed, fixed);
+	const same = createUsageStore({ dirs: () => [root], cachePath: join(root, "cache2.json"), maxAgeMs: 0 });
+	assert.equal((await same.get()).allTime.total, 100);
+	await writeFile(file, [session("s", "/x"), assistant(time, usage({ totalTokens: 200, cost: { total: 0.01 } }))].join("\n"));
+	await utimes(file, fixed, fixed);
+	assert.equal((await same.get()).allTime.total, 200);
+});
+
+test("usage store refreshes snapshots after a foreign cache update", async () => {
+	const root = await tmp();
+	const file = join(root, "s.jsonl");
+	const time = new Date().toISOString();
+	const write = (total: number) => writeFile(file, [entry({ type: "session", version: 3, id: "s", timestamp: time, cwd: "/x" }), assistant(time, usage({ totalTokens: total, cost: { total: 0.01 } }))].join("\n"));
+	await write(100);
+	const cachePath = join(root, "cache.json");
+	const a = createUsageStore({ dirs: () => [root], cachePath, maxAgeMs: 0 });
+	const b = createUsageStore({ dirs: () => [root], cachePath, maxAgeMs: 0 });
+	assert.equal((await a.get()).allTime.total, 100);
+	await write(200);
+	assert.equal((await b.get()).allTime.total, 200);
+	assert.equal((await a.get()).allTime.total, 200);
+	assert.equal((await a.get()).allTime.total, 200);
+});
+
+test("usage cache is timezone-neutral and deduplicates by file key", async () => {
+	const originalTz = process.env.TZ;
+	const root = await tmp();
+	const file = join(root, "s.jsonl");
+	const time = new Date(Date.now() - 60_000).toISOString();
+	await writeFile(file, [entry({ type: "session", version: 3, id: "s", timestamp: time, cwd: "/x" }), assistant(time, usage())].join("\n"));
+	try {
+		process.env.TZ = "UTC";
+		await createUsageStore({ dirs: () => [root], cachePath: join(root, "cache.json"), maxAgeMs: 0 }).get();
+		process.env.TZ = "America/Los_Angeles";
+		const cached = await createUsageStore({ dirs: () => [root], cachePath: join(root, "cache.json"), maxAgeMs: 0 }).get();
+		const fresh = await createUsageStore({ dirs: () => [root], cachePath: join(root, "fresh.json"), maxAgeMs: 0 }).get();
+		assert.equal(cached.today.total, fresh.today.total);
+		assert.deepEqual(cached.todayHours, fresh.todayHours);
+		assert.deepEqual(cached.recentDays, fresh.recentDays);
+		assert.deepEqual(cached.rhythm, fresh.rhythm);
+		assert.equal(cached.sessionReview?.recent[0]?.key, fresh.sessionReview?.recent[0]?.key);
+	} finally {
+		if (originalTz === undefined) delete process.env.TZ;
+		else process.env.TZ = originalTz;
+	}
+});
+
+test("usage aggregation counts zero-token and cost-only sessions consistently", async () => {
+	const root = await tmp();
+	const time = new Date().toISOString();
+	const session = (id: string) => entry({ type: "session", version: 3, id, timestamp: time, cwd: "/x" });
+	await writeFile(join(root, "text.jsonl"), [session("text"), entry({ type: "message", id: "a1", timestamp: time, message: { role: "assistant", provider: "p", model: "m", content: [{ type: "text", text: "hi" }] } })].join("\n"));
+	await writeFile(join(root, "tool.jsonl"), [session("tool"), entry({ type: "message", id: "a1", timestamp: time, message: { role: "assistant", provider: "p", model: "m", content: [{ type: "toolCall", name: "bash", arguments: {} }] } })].join("\n"));
+	await writeFile(join(root, "cost.jsonl"), [session("cost"), assistant(time, usage({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, cost: { total: 0.5 } }))].join("\n"));
+	await writeFile(join(root, "shell.jsonl"), [session("shell"), entry({ type: "message", id: "a1", timestamp: time, message: { role: "assistant", provider: "p", model: "m", stopReason: "error", content: [] } })].join("\n"));
+	const stats = await createUsageStore({ dirs: () => [root], cachePath: join(root, "cache.json"), maxAgeMs: 0 }).get();
+	assert.equal(stats.sessions, 3);
+	assert.deepEqual(stats.sessionsByPeriod, { today: 3, week: 3, month: 3, allTime: 3 });
+	assert.equal(required(stats.sessionReview).scopes.allTime.sessions, 3);
+	assert.equal(required(stats.sessionReview).scopes.today.sessions, 3);
+	assert.equal(Object.values(required(stats.projects)).reduce((sum, project) => sum + project.sessions, 0), 3);
+	assert.equal(Object.values(required(stats.projects)).reduce((sum, project) => sum + project.cost, 0), 0.5);
+	assert.equal(required(stats.streaks).activeDays, 1);
+	assert.equal(required(stats.streaks).biggestSession?.cost, 0.5);
+});
+
+test("future-dated entries are excluded from every time scope", async () => {
+	const root = await tmp();
+	const future = new Date();
+	future.setDate(future.getDate() + 1);
+	future.setHours(12, 0, 0, 0);
+	const timestamp = future.toISOString();
+	await writeFile(join(root, "future.jsonl"), [entry({ type: "session", version: 3, id: "future", timestamp, cwd: "/x" }), assistant(timestamp, usage())].join("\n"));
+	const stats = await createUsageStore({ dirs: () => [root], cachePath: join(root, "cache.json"), maxAgeMs: 0 }).get();
+	assert.equal(stats.allTime.total, 0);
+	assert.equal(stats.today.total, 0);
+	assert.equal(required(stats.sessionsByPeriod).today, 0);
+	assert.equal(required(stats.sessionReview).scopes.today.sessions, 0);
+	assert.equal(required(stats.sessionReview).scopes.allTime.sessions, 0);
+	assert.equal(required(stats.streaks).activeDays, 0);
+	assert.equal(required(stats.streaks).current, 0);
+	assert.equal(stats.recentDays.at(-1)?.date, dateKey(new Date()));
+});
+
+test("fork filtering uses parent provenance for copied history across clock skew", async () => {
+	const root = await tmp();
+	const parentPath = join(root, "parent.jsonl");
+	const T = Date.parse(new Date().toISOString()) - 60_000;
+	const old = new Date(T - 60_000).toISOString();
+	const ahead = new Date(T + 60_000).toISOString();
+	const back = new Date(T - 120_000).toISOString();
+	const parentEntry = entry({ type: "message", id: "p1", timestamp: old, message: { role: "assistant", provider: "p", model: "m", usage: usage({ totalTokens: 100, cost: { total: 0.01 } }) } });
+	const futureCopy = entry({ type: "message", id: "p2", timestamp: ahead, message: { role: "assistant", provider: "p", model: "m", usage: usage({ totalTokens: 50, cost: { total: 0.01 } }) } });
+	await writeFile(parentPath, [entry({ type: "session", version: 3, id: "parent", timestamp: old, cwd: "/x" }), parentEntry, futureCopy].join("\n"));
+	const childPath = join(root, "child.jsonl");
+	const fresh = entry({ type: "message", id: "n1", timestamp: back, message: { role: "assistant", provider: "p", model: "m", usage: usage({ totalTokens: 7, cost: { total: 0.01 } }) } });
+	await writeFile(childPath, [
+		"not json",
+		entry({ type: "session", version: 3, id: "child", timestamp: new Date(T).toISOString(), cwd: "", parentSession: "parent.jsonl" }),
+		parentEntry,
+		futureCopy,
+		fresh,
+	].join("\n"));
+	const info = await stat(childPath);
+	const parsed = await parseSessionFile({ path: childPath, size: info.size, mtimeMs: info.mtimeMs });
+	const child = required(parsed.parsed);
+	assert.equal(child.id, "child");
+	assert.equal(child.project, "");
+	assert.equal(Object.values(child.days).reduce((sum, bucket) => sum + bucket.total, 0), 7);
+});
+
+test("duplicate header ids keep distinct keys and symlink discovery follows logical names", async () => {
+	const root = await tmp();
+	const time = new Date().toISOString();
+	for (const parent of ["one", "two"]) {
+		const dir = join(root, "links", parent);
+		await mkdir(dir, { recursive: true });
+		await writeFile(join(dir, "a.jsonl"), [entry({ type: "session", version: 3, id: "a", timestamp: time, cwd: "/x" }), assistant(time, usage())].join("\n"));
+	}
+	const stats = await createUsageStore({ dirs: () => [join(root, "links")], cachePath: join(root, "cache.json"), maxAgeMs: 0 }).get();
+	const rows = stats.sessionReview?.recent ?? [];
+	assert.equal(rows.length, 2);
+	assert.deepEqual(rows.map((row) => row.id), ["a", "a"]);
+	assert.equal(new Set(rows.map((row) => row.key)).size, 2);
+
+	const dir = join(root, "sessions");
+	const outside = join(root, "outside");
+	await mkdir(dir, { recursive: true });
+	await mkdir(outside, { recursive: true });
+	await writeFile(join(outside, "target.data"), [entry({ type: "session", version: 3, id: "x", timestamp: time, cwd: "/x" }), assistant(time, usage())].join("\n"));
+	await writeFile(join(outside, "real.jsonl"), [entry({ type: "session", version: 3, id: "y", timestamp: time, cwd: "/x" }), assistant(time, usage())].join("\n"));
+	await symlink(join(outside, "target.data"), join(dir, "looks-like-session.jsonl"));
+	await symlink(join(outside, "real.jsonl"), join(dir, "real-copy.jsonl"));
+	await symlink(join(outside, "real.jsonl"), join(dir, "not-a-session.txt"));
+	const files = await listSessionFiles([dir]);
+	assert.equal(files.length, 2);
+	assert.ok(files.every((file) => file.path === join(outside, "target.data") || file.path === join(outside, "real.jsonl")));
+});
+
+test("usage store retains month model/hour detail and handles both full/summary promise orders", async () => {
+	const root = await tmp();
+	const day = new Date();
+	day.setDate(day.getDate() - 29);
+	day.setHours(12, 0, 0, 0);
+	const timestamp = day.toISOString();
+	await writeFile(join(root, "s.jsonl"), [entry({ type: "session", version: 3, id: "s", timestamp, cwd: "/x" }), assistant(timestamp, usage())].join("\n"));
+	const stats = await createUsageStore({ dirs: () => [root], cachePath: join(root, "cache.json"), maxAgeMs: 0 }).get();
+	assert.equal(stats.month.total, 180);
+	assert.equal(stats.modelsByPeriod?.month["test-provider/test-model"]?.total, 180);
+	assert.equal(stats.rhythmByPeriod?.month.hours.reduce((sum, value) => sum + value, 0), 180);
+
+	for (const reverse of [false, true]) {
+		let scans = 0;
+		const store = createUsageStore({ dirs: () => { scans++; return [root]; }, cachePath: join(root, `order-${reverse}.json`), maxAgeMs: 0 });
+		if (reverse) await Promise.all([store.get(), store.getSummary()]);
+		else await Promise.all([store.getSummary(), store.get()]);
+		assert.equal(scans, 1);
+		assert.equal((await store.get(60_000)).allTime.total, 180);
+		assert.equal(scans, 1);
+	}
 });

@@ -14,6 +14,8 @@ const MAX_ASSET = 256;
 const flatten = (value: string): string => value.replace(/\s+/g, " ").trim().slice(0, MAX_TEXT);
 const shorten = (value: string): string | undefined => value.length >= 2 ? value : undefined;
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
+const payloadMessage = (data: unknown, fallback: string): string =>
+	isRecord(data) && typeof data.message === "string" ? data.message : fallback;
 
 export function buildActivity(config: PresenceConfig, vars: Record<string, string>, startedAt: number) {
 	// Discord rejects one-character details/state; dropping the field keeps the rest of the card visible.
@@ -71,20 +73,22 @@ const pong = (socket: Socket, payload: unknown): void => {
 
 /** Discord's local IPC socket, per platform and install flavour. */
 function pipePaths(): string[] {
+	// Named pipes on Windows are connection endpoints: probing them with existsSync consumes a
+	// listening instance. Enumerate them and let connect() be the only probe.
 	if (process.platform === "win32") return pipes("\\\\.\\pipe\\");
 	const bases = [process.env.XDG_RUNTIME_DIR, process.env.TMPDIR, process.env.TMP, process.env.TEMP, "/tmp"]
 		.filter((base): base is string => Boolean(base));
 	const dirs = new Set(
 		bases.flatMap((base) => ["", "/snap.discord", "/app/com.discordapp.Discord"].map((suffix) => base.replace(/\/$/, "") + suffix)),
 	);
-	return [...dirs].filter((dir) => existsSync(dir)).flatMap((dir) => pipes(`${dir}/`)).filter((path) => existsSync(path));
+	return [...dirs].filter((dir) => existsSync(dir)).flatMap((dir) => pipes(`${dir}/`));
 }
 
 /** An explicit protocol rejection: trying the other pipes cannot help. */
 class IpcError extends Error {}
 
 type Frame = { op: number; data: Record<string, unknown> };
-type Handshake = { socket: Socket; rest: Buffer };
+type Handshake = { socket: Socket; rest: Buffer; frames: Frame[] };
 
 export const remainingFrames = (buffer: Buffer) => {
 	const frames: Frame[] = [];
@@ -118,6 +122,8 @@ export class DiscordPresence {
 	private activity?: Activity;
 	private lastSent = 0;
 	private sentPayload = "";
+	private sentNonce?: string;
+	private connectedAt?: number;
 	private sendTimer?: NodeJS.Timeout;
 	private retryTimer?: NodeJS.Timeout;
 	private stableTimer?: NodeJS.Timeout;
@@ -148,7 +154,7 @@ export class DiscordPresence {
 		clearTimeout(this.sendTimer);
 		clearTimeout(this.retryTimer);
 		clearTimeout(this.stableTimer);
-		Object.assign(this, { attempts: 0, sendTimer: undefined, retryTimer: undefined, stableTimer: undefined, socket: undefined, buffer: Buffer.alloc(0) });
+		Object.assign(this, { attempts: 0, connectedAt: undefined, sentNonce: undefined, sendTimer: undefined, retryTimer: undefined, stableTimer: undefined, socket: undefined, buffer: Buffer.alloc(0) });
 		this.setState("off");
 	}
 
@@ -168,14 +174,20 @@ export class DiscordPresence {
 		for (const path of pipePaths()) {
 			if (epoch !== this.epoch) return;
 			try {
-				const { socket, rest } = await this.handshake(path);
+				const { socket, rest, frames } = await this.handshake(path);
 				if (epoch !== this.epoch) {
 					socket.destroy();
 					return;
 				}
 				this.attach(socket, rest);
-				if (this.socket !== socket || socket.destroyed) return;
+				const alive = (): boolean => this.socket === socket && !socket.destroyed;
+				if (!alive()) return;
 				this.setState("connected");
+				for (const message of frames) {
+					if (!alive()) break;
+					this.dispatch(socket, message);
+				}
+				if (!alive() || this.state !== "connected") return;
 				this.flush();
 				return;
 			} catch (error) {
@@ -194,12 +206,12 @@ export class DiscordPresence {
 			this.socket = socket;
 			let buffer: Buffer = Buffer.alloc(0);
 			let settled = false;
-			const finish = (error?: Error): void => {
+			const finish = (error?: Error, frames: Frame[] = []): void => {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timer);
 				socket.removeAllListeners();
-				if (!error) return resolve({ socket, rest: buffer });
+				if (!error) return resolve({ socket, rest: buffer, frames });
 				this.socket = this.socket === socket ? undefined : this.socket;
 				socket.destroy();
 				reject(error);
@@ -208,15 +220,25 @@ export class DiscordPresence {
 			socket.on("data", (chunk: Buffer) => {
 				const parsed = remainingFrames(Buffer.concat([buffer, chunk]));
 				buffer = parsed.rest;
-				for (const message of parsed.frames) if (message.op === OP.PING) pong(socket, message.data);
-				const message = parsed.frames.find((entry) => entry.op === OP.FRAME && (entry.data.evt === "READY" || entry.data.evt === "ERROR"));
-				if (!message) return;
-				if (message.data.evt === "READY") return finish();
-				finish(new IpcError(
-					isRecord(message.data.data) && typeof message.data.data.message === "string"
-						? message.data.data.message
-						: "Discord refused the handshake",
-				));
+				let ready = false;
+				const after: Frame[] = [];
+				for (const message of parsed.frames) {
+					if (message.op === OP.PING) {
+						pong(socket, message.data);
+						continue;
+					}
+					if (!ready) {
+						if (message.op === OP.FRAME && message.data.evt === "READY") ready = true;
+						else if (message.op === OP.FRAME && message.data.evt === "ERROR") {
+							return finish(new IpcError(payloadMessage(message.data.data, "Discord refused the handshake")));
+						} else if (message.op === OP.CLOSE) {
+							return finish(new Error("Discord connection closed during handshake"));
+						}
+						continue;
+					}
+					after.push(message);
+				}
+				if (ready) finish(undefined, after);
 			});
 			socket.on("error", finish);
 			socket.on("close", () => finish(new Error("Discord connection closed during handshake")));
@@ -230,25 +252,40 @@ export class DiscordPresence {
 		});
 	}
 
+	private dispatch(socket: Socket, message: Frame): void {
+		if (message.op === OP.CLOSE) {
+			socket.destroy();
+			return;
+		}
+		if (message.op === OP.PING) {
+			pong(socket, message.data);
+			return;
+		}
+		if (message.op !== OP.FRAME || message.data.evt !== "ERROR") return;
+		const nonce = typeof message.data.nonce === "string" ? message.data.nonce : undefined;
+		const isActivity = message.data.cmd === "SET_ACTIVITY" || (nonce !== undefined && nonce === this.sentNonce);
+		if (!isActivity) return;
+		if (nonce !== undefined && this.sentNonce !== undefined && nonce !== this.sentNonce) return;
+		this.sentPayload = "";
+		this.sentNonce = undefined;
+		this.setState("error", payloadMessage(message.data.data, "Discord rejected the activity"));
+	}
+
 	private consume(socket: Socket, data: Buffer): void {
 		const parsed = remainingFrames(data);
 		this.buffer = parsed.rest;
 		for (const message of parsed.frames) {
-			if (message.op === OP.CLOSE) {
-				socket.destroy();
-				continue;
-			}
-			if (this.socket === socket) this.attempts = 0;
-			if (message.op === OP.PING && this.socket === socket && !socket.destroyed) pong(socket, message.data);
+			if (this.socket !== socket) return;
+			this.dispatch(socket, message);
 		}
 	}
 
 	private attach(socket: Socket, initial: Buffer = Buffer.alloc(0)): void {
 		clearTimeout(this.stableTimer);
-		Object.assign(this, { socket, buffer: initial, sentPayload: "" });
+		Object.assign(this, { socket, buffer: initial, sentPayload: "", sentNonce: undefined, connectedAt: Date.now() });
 		this.stableTimer = setTimeout(() => {
-			if (this.socket !== socket || this.state !== "connected") return;
 			this.stableTimer = undefined;
+			if (this.socket !== socket || this.state !== "connected") return;
 			this.attempts = 0;
 		}, STABLE_CONNECTION_MS).unref();
 		socket.on("data", (chunk: Buffer) => {
@@ -260,11 +297,12 @@ export class DiscordPresence {
 			if (this.socket !== socket) return;
 			clearTimeout(this.stableTimer);
 			this.stableTimer = undefined;
+			if (this.connectedAt !== undefined && Date.now() - this.connectedAt >= STABLE_CONNECTION_MS) this.attempts = 0;
+			this.connectedAt = undefined;
 			this.socket = undefined;
 			this.setState("connecting");
 			this.scheduleRetry(this.epoch);
 		});
-		this.consume(socket, initial);
 	}
 
 	private scheduleRetry(epoch: number): void {
@@ -287,9 +325,11 @@ export class DiscordPresence {
 		if (payload === this.sentPayload) return;
 		this.sentPayload = payload;
 		this.lastSent = Date.now();
+		const nonce = randomUUID();
+		this.sentNonce = nonce;
 		try {
 			this.socket.write(
-				frame(OP.FRAME, { cmd: "SET_ACTIVITY", args: { pid: process.pid, activity: this.activity }, nonce: randomUUID() }),
+				frame(OP.FRAME, { cmd: "SET_ACTIVITY", args: { pid: process.pid, activity: this.activity }, nonce }),
 			);
 		} catch {
 			this.socket.destroy();

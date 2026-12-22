@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,6 +15,8 @@ import {
   isChildState,
   isPersonaState,
   isSessionMetrics,
+  isUsageCount,
+  isUsageTotals,
   lastCustomEntryData,
   sessionMetrics,
   transcriptTotals,
@@ -44,6 +46,70 @@ test("session cost readers agree across message, usage, compaction, and branch-s
   assert.equal(sidebarCost(entries), totals.cost);
   assert.equal(entryUsage(entries[0])?.model, "fixture/model-a");
   assert.equal(entryUsage(entries[2]), undefined, "legacy delegated usage must not be counted twice");
+});
+
+test("transcript helpers recompute from their input instead of sharing append-only cache state", () => {
+  const usage = (total: number) => ({ type: "usage", usage: { input: total, totalTokens: total, cost: { total: 0 } } });
+  const first = usage(10);
+  const last = usage(50);
+  assert.equal(transcriptTotals([first, usage(100), last]).total, 160);
+  assert.equal(transcriptTotals([first, usage(200), last]).total, 260, "different middle entries sharing endpoints must not reuse cached totals");
+
+  const prefix = [
+    {
+      type: "message", timestamp: new Date(2000).toISOString(),
+      message: { role: "assistant", timestamp: 1000, content: [{ type: "toolCall", id: "a" }, { type: "toolCall", id: "b" }] },
+    },
+  ];
+  const complete = [
+    ...prefix,
+    { type: "message", timestamp: new Date(3000).toISOString(), message: { role: "toolResult", toolCallId: "a", timestamp: 0 } },
+    { type: "message", timestamp: new Date(6000).toISOString(), message: { role: "toolResult", toolCallId: "b", timestamp: 0 } },
+  ];
+  assert.deepEqual(sessionMetrics(prefix), { elapsed: 1000, turns: 1 });
+  assert.deepEqual(sessionMetrics(complete), { elapsed: 5000, turns: 1 }, "warming the cache with a prefix must preserve parallel tool windows");
+
+  const head = { type: "message", timestamp: new Date(0).toISOString(), message: { role: "user", timestamp: 0 } };
+  const tail = { type: "message", timestamp: new Date(2000).toISOString(), message: { role: "user", timestamp: 0 } };
+  const assistant = { type: "message", timestamp: new Date(1000).toISOString(), message: { role: "assistant", timestamp: 0 } };
+  assert.deepEqual(sessionMetrics([head, assistant, tail]), { elapsed: 1000, turns: 1 });
+  assert.deepEqual(sessionMetrics([head, usage(1), tail]), { elapsed: 0, turns: 0 }, "a replaced middle entry invalidates the first entry's cached metrics");
+});
+
+test("forked transcript totals exclude copied parent history even at equal millisecond timestamps", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const root = await mkdtemp(join(tmpdir(), "golden-ratio-fork-"));
+  try {
+    const parentDir = join(root, "parent");
+    const forkDir = join(root, "fork");
+    const parent = SessionManager.create(parentDir, parentDir);
+    parent.appendMessage({
+      role: "assistant", content: [{ type: "text", text: "parent" }], timestamp: 1_000_000, provider: "p", model: "m", api: "openai-completions",
+      stopReason: "stop", usage: {
+        input: 100, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 100,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+      },
+    });
+    const parentFile = parent.getSessionFile();
+    assert.ok(parentFile);
+    const fork = SessionManager.forkFrom(parentFile, forkDir, forkDir);
+    fork.appendMessage({
+      role: "assistant", content: [{ type: "text", text: "child" }], timestamp: 1_000_000, provider: "p", model: "m", api: "openai-completions",
+      stopReason: "stop", usage: {
+        input: 50, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 50,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 },
+      },
+    });
+    const forkFile = fork.getSessionFile();
+    assert.ok(forkFile);
+    const lines = (await readFile(forkFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as unknown);
+    const totals = transcriptTotals(lines);
+    assert.equal(totals.total, 50, "only the child's own usage counts");
+    assert.equal(totals.cost, 0.5);
+    assert.deepEqual(sessionMetrics(lines), { elapsed: 0, turns: 1 }, "copied parent assistants must not count as child turns");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("custom session entries round-trip and validate through main and child readers", async () => {
@@ -113,6 +179,27 @@ test("custom session entries round-trip and validate through main and child read
     assert.equal(isChildState(missingStatus), false);
     assert.deepEqual(childIndexOf(missingStatus), { id: "a", parentId: "parent", persona: childPersona, sessionFile });
     assert.equal(isChildState({ ...childFull, status: "unknown" }), false);
+    for (const malformed of [
+      { ...childFull, persona: { name: "reader" } },
+      { ...childFull, persona: { ...childPersona, tools: "read" } },
+      { ...childFull, elapsedMs: "25" },
+      { ...childFull, startedAt: "1000" },
+      { ...childFull, error: 42 },
+      { ...childFull, id: "" },
+      { ...childFull, parentId: " " },
+      { ...childFull, sessionFile: "" },
+    ]) {
+      assert.equal(isChildState(malformed), false);
+    }
+    assert.equal(childIndexOf({ id: "a", parentId: "parent", persona: { name: "reader" }, sessionFile }), undefined);
+    for (const malformed of [
+      { total: Number.NaN, cost: 1, messages: 1 },
+      { total: 1, cost: Number.POSITIVE_INFINITY, messages: 1 },
+      { total: 1, cost: 1, messages: -1 },
+    ]) {
+      assert.equal(isUsageCount(malformed), false);
+      assert.equal(isUsageTotals({ input: 1, output: 1, cacheRead: 1, cacheWrite: 1, reasoning: 1, ...malformed }), false);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

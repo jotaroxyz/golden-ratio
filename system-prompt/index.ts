@@ -3,7 +3,7 @@ import { usePromptPipeline, type PromptPipeline } from "../prompt.ts";
 import type { SessionGuard, SessionIdentity } from "../session-facts.ts";
 import { contributeSettings } from "../settings.ts";
 import type { Subsystem } from "../subsystems.ts";
-import { openBrowser } from "../web.ts";
+import { HttpError, openBrowser } from "../web.ts";
 import { loadActiveConfigSync, loadConfig, loadRevision, saveConfig } from "./config.ts";
 import { capturePrompt } from "./host.ts";
 import { createPromptProfileAdapter } from "./profile.ts";
@@ -37,17 +37,22 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
   });
   const liveContext = (token: SessionIdentity): ExtensionCommandContext | undefined =>
     guard.isCurrent(token) && state.contextToken !== undefined && guard.isCurrent(state.contextToken) ? state.context : undefined;
+  const requireLiveContext = (token: SessionIdentity): ExtensionCommandContext => {
+    const live = liveContext(token);
+    if (!live) throw new HttpError(410, "system prompt session is closed");
+    return live;
+  };
+  const runActive = (): boolean => state.running && (state.context && typeof state.context.isIdle === "function" ? !state.context.isIdle() : true);
 
   async function liveSnapshot(token: SessionIdentity = guard.identity()) {
-    const live = liveContext(token);
-    if (!live) throw new Error("system prompt session is closed");
+    const live = requireLiveContext(token);
     const inputs = pipeline.preview(live.getSystemPromptOptions());
     if (inputs.forceSystemPrompt !== undefined && state.runRevision !== undefined) {
       let currentRevision: string | undefined;
       try { currentRevision = loadActiveConfigSync().revision; } catch { /* invalid config is reported by the adapter */ }
       if (currentRevision !== undefined && currentRevision !== state.runRevision) delete inputs.forceSystemPrompt;
     }
-    if (!guard.isCurrent(token)) throw new Error("system prompt session is closed");
+    if (!guard.isCurrent(token) || !guard.isCurrent(state.contextToken)) throw new HttpError(410, "system prompt session is closed");
     const snapshot = await capturePrompt(inputs, { model: live.model });
     return {
       ...snapshot,
@@ -65,12 +70,24 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
         return { ...document, snapshot, applied: state.applied };
       },
       save: async (value) => {
+        const token = guard.identity();
+        requireLiveContext(token);
         const saved = await saveConfig(value);
-        if (state.running) state.resetOnIdle = true;
-        else pipeline.reset();
+        if (liveContext(token)) {
+          if (runActive()) state.resetOnIdle = true;
+          else {
+            state.running = false;
+            state.runRevision = undefined;
+            state.resetOnIdle = false;
+            pipeline.reset();
+          }
+        }
         return saved;
       },
-      history: loadRevision,
+      history: async (id) => {
+        requireLiveContext(guard.identity());
+        return loadRevision(id);
+      },
       onClose: () => {
         if (state.editor === pending) state.editor = undefined;
       },
@@ -123,12 +140,30 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
     state.running = true;
   });
 
-  pi.on("agent_end", () => {
+  pi.on("agent_settled", () => {
     state.running = false;
+    state.runRevision = undefined;
     if (state.resetOnIdle) {
       state.resetOnIdle = false;
       pipeline.reset();
     }
+  });
+
+  pi.on("session_tree", () => {
+    const identity = guard.identity();
+    if (state.context && state.contextToken && identity.key !== state.contextToken.key) {
+      state.context = undefined;
+      state.contextToken = undefined;
+      const panel = state.editor;
+      state.editor = undefined;
+      void panel?.then((editor) => editor.close(), () => {}).catch(() => undefined);
+    } else if (state.context) {
+      state.contextToken = identity;
+    }
+    state.running = false;
+    state.runRevision = undefined;
+    state.resetOnIdle = false;
+    pipeline.reset();
   });
 
   pi.on("session_shutdown", async () => {
@@ -138,7 +173,7 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
     pipeline.reset();
     const pending = state.editor;
     state.editor = undefined;
-    await pending?.then((panel) => panel.close(), () => {});
+    await pending?.then((panel) => panel.close(), () => {}).catch(() => undefined);
   });
 }
 

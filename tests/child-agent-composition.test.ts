@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +9,8 @@ import { isolateAgentDir } from "./isolate.ts";
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
+  createCodemodeExtension,
+  createToolSearchExtension,
   DefaultResourceLoader,
   ModelRuntime,
   SessionManager,
@@ -92,7 +95,7 @@ test("child and main persona composition share pipeline selection, section text,
   usePromptPipeline(childHost.pi).setPersona(() => ({ persona: child, subagent: true }));
   const childOptions = { cwd: "/unused", sections: {}, selectedTools: ["read", "write", "delegate"] } as unknown as PromptInputs;
   await beforeAgentStart(childHost.events, childOptions, childHost.context);
-  assert.equal(childOptions.sections[PERSONA_SECTION], personaPromptSection(child, SUBAGENT_NOTE));
+  assert.equal(childOptions.sections[PERSONA_SECTION], personaPromptSection(child, SUBAGENT_NOTE, childTools));
   assert.equal(childOptions.sections[SUBAGENTS_SECTION], undefined);
   assert.deepEqual(childOptions.selectedTools, childTools);
   assert.deepEqual(childHost.active(), childTools);
@@ -186,7 +189,7 @@ test("real child sessions keep shared persona/tool selection and filter WAKE cus
     const childPersona = parsePersona("worker", "---\nmode: all\ntools: read bash(echo) delegate\n---\nCHILD_PERSONA");
     const expectedTools = personaToolSelection(childPersona, true);
     assert.ok(expectedTools);
-    const expectedSection = personaPromptSection(childPersona, SUBAGENT_NOTE);
+    const expectedSection = personaPromptSection(childPersona, SUBAGENT_NOTE, expectedTools);
 
     const result = await agents.delegate({ id: "a", persona: "worker", task: "ping" }, [childPersona]);
     assert.equal(result.status, "done");
@@ -281,7 +284,7 @@ test("real child sessions apply the active system-prompt profile and its disable
     const result = await agents.delegate({ id: "a", persona: "worker", task: "ping" }, [childPersona]);
     assert.equal(result.status, "done");
     assert.equal(requests.length, 1);
-    assert.equal(requests[0]!.prompt, `PROFILE\n<golden_ratio_persona>\n${personaPromptSection(childPersona, SUBAGENT_NOTE)}\n</golden_ratio_persona>`);
+    assert.equal(requests[0]!.prompt, `PROFILE\n<golden_ratio_persona>\n${personaPromptSection(childPersona, SUBAGENT_NOTE, ["bash"])}\n</golden_ratio_persona>`);
     assert.deepEqual(requests[0]!.tools, ["bash"]);
   } finally {
     await agents?.close();
@@ -319,13 +322,30 @@ test("child sessions inherit parent resolved resources, extensions, skills, and 
     runtime.registerProvider("fixture", provider);
     const model = runtime.getModel("fixture", "mock");
     assert.ok(model);
+    const hookPackage = join(root, "hook-package");
+    await mkdir(join(hookPackage, "extensions"), { recursive: true });
+    const hookExtension = join(hookPackage, "extensions", "hook-only.ts");
+    const shutdownMarker = join(root, "child-shutdown.txt");
+    await writeFile(hookExtension, [
+      'import { appendFileSync } from "node:fs";',
+      "export default function hook(pi: any) {",
+      '  pi.on("before_agent_start", (event: any) => { event.systemPromptOptions.sections = { ...event.systemPromptOptions.sections, hook: "HOOK_MARK" }; });',
+      `  pi.on("session_shutdown", (event: any) => { appendFileSync(${JSON.stringify(shutdownMarker)}, event.reason + "\\n"); });`,
+      "}",
+    ].join("\n"));
+    await writeFile(join(hookPackage, "package.json"), JSON.stringify({
+      name: "hook-package", pi: { extensions: ["./extensions/hook-only.ts"] },
+    }));
     const settingsManager = SettingsManager.inMemory({
-      packages: [], cacheWarming: "off", retry: { enabled: false }, compaction: { enabled: false },
+      packages: [hookPackage], cacheWarming: "off", retry: { enabled: false }, compaction: { enabled: false },
     });
     await writeFile(join(root, "AGENTS.md"), "SECRET_PARENT_CONTEXT");
     const skillDir = join(root, "skills", "parent-skill");
     await mkdir(skillDir, { recursive: true });
     await writeFile(join(skillDir, "SKILL.md"), "---\nname: parent-skill\ndescription: PARENT_SKILL_DESCRIPTION\n---\nSKILL_BODY");
+    const promptDir = join(root, "prompts");
+    await mkdir(promptDir, { recursive: true });
+    await writeFile(join(promptDir, "review.md"), "---\ndescription: REVIEW_DESCRIPTION\n---\nREVIEW_TEMPLATE");
     const hostExtension = join(root, "host-extension.ts");
     await writeFile(hostExtension, [
       'import { Type } from "typebox";',
@@ -335,7 +355,12 @@ test("child sessions inherit parent resolved resources, extensions, skills, and 
     ].join("\n"));
     const parentResources = new DefaultResourceLoader({
       cwd: root, agentDir: root, settingsManager, noContextFiles: true,
+      extensionFactories: [
+        { name: "tool-search", factory: createToolSearchExtension(), builtin: true, replaceable: true },
+        createCodemodeExtension(),
+      ],
       additionalExtensionPaths: [hostExtension], additionalSkillPaths: [join(root, "skills")],
+      additionalPromptTemplatePaths: [promptDir],
     });
     await parentResources.reload();
     assert.deepEqual(parentResources.getExtensions().errors, []);
@@ -343,7 +368,8 @@ test("child sessions inherit parent resolved resources, extensions, skills, and 
     const parentManager = SessionManager.create(root, root);
     const { session: parentSession } = await createAgentSession({
       cwd: root, agentDir: root, modelRuntime: runtime, model, thinkingLevel: "off", settingsManager,
-      resourceLoader: parentResources, sessionManager: parentManager, tools: ["read", "bash", "host_tool"], excludeTools: ["bash"],
+      resourceLoader: parentResources, sessionManager: parentManager,
+      tools: ["read", "bash", "host_tool", "codemode", "tool_search"], excludeTools: ["bash"],
     });
     parent = parentSession;
     const errors: string[] = [];
@@ -357,26 +383,49 @@ test("child sessions inherit parent resolved resources, extensions, skills, and 
       },
       isProjectTrusted: () => false,
       abort: () => {},
-      resourceLoader: parent.resourceLoader,
     } as unknown as ExtensionContext;
+    const beforeStart: ((event: unknown) => unknown)[] = [];
     const pi = {
       getSettings: () => settingsManager.getSettings(),
       appendEntry: (customType: string, data: unknown) => { parentManager.appendCustomEntry(customType, data); },
       getAllTools: () => parentSession.getAllTools(),
       getActiveTools: () => parentSession.getActiveToolNames(),
+      getCommands: () => [
+        ...parentSession.extensionRunner.getRegisteredCommands().map((command) => ({
+          name: command.invocationName, description: command.description, source: "extension", sourceInfo: command.sourceInfo,
+        })),
+        ...parentSession.promptTemplates.map((template) => ({
+          name: template.name, description: template.description, source: "prompt", sourceInfo: template.sourceInfo,
+        })),
+        ...parentResources.getSkills().skills.map((skill) => ({
+          name: `skill:${skill.name}`, description: skill.description, source: "skill", sourceInfo: skill.sourceInfo,
+        })),
+      ],
+      on: (event: string, handler: (value: unknown) => unknown) => { if (event === "before_agent_start") beforeStart.push(handler); },
     } as unknown as ExtensionAPI;
     agents = new Subagents(pi, () => context);
-    const persona = parsePersona("worker", "---\nmode: all\ntools: read bash host_tool\n---\nCHILD");
+    const parentOptions = parentSession.extensionRunner.createCommandContext().getSystemPromptOptions();
+    for (const handler of beforeStart) await handler({ type: "before_agent_start", prompt: "", systemPromptOptions: parentOptions });
+    const persona = parsePersona("worker", "---\nmode: all\ntools: read bash host_tool codemode\n---\nCHILD");
     const result = await agents.delegate({ id: "a", persona: "worker", task: "ping" }, [persona]);
     assert.equal(result.status, "done");
     assert.ok(prompt.includes("PARENT_SKILL_DESCRIPTION"), "child should inherit the parent skill set");
+    assert.ok(prompt.includes("HOOK_MARK"), "child should load hook-only package extensions");
     assert.ok(!prompt.includes("SECRET_PARENT_CONTEXT"), "child must keep the parent noContextFiles restriction");
-    assert.deepEqual(new Set(tools), new Set(["read", "host_tool"]));
+    assert.deepEqual(new Set(tools), new Set(["read", "host_tool", "codemode"]));
     const child = agents.list()[0]!;
     const extensionPaths = child.session!.resourceLoader.getExtensions().extensions.map((extension) => extension.resolvedPath);
     assert.ok(extensionPaths.includes(hostExtension), "child should load the parent host extension");
+    assert.ok(extensionPaths.includes(hookExtension), "child should load hook-only package extensions");
+    assert.ok(extensionPaths.includes("<inline:1>"), "child should preserve parent inline extension ownership");
+    assert.ok(extensionPaths.includes("builtin:tool-search"), "child should preserve parent built-in extension ownership");
     assert.ok(extensionPaths.every((path) => !isOwnExtension(path)));
+    assert.ok(child.session!.promptTemplates.some((template) => template.name === "review"), "child should inherit prompt templates");
     assert.deepEqual(errors, []);
+    await agents.close();
+    agents = undefined;
+    assert.ok(existsSync(shutdownMarker), "closing children should notify inherited session_shutdown handlers");
+    assert.match(readFileSync(shutdownMarker, "utf8"), /quit/);
   } finally {
     await agents?.close();
     parent?.dispose();

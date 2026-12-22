@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { checkBash, checkTool } from "./capabilities.ts";
-import { childPersonas, mainPersonas, parseCapabilities, parsePersona } from "./personas.ts";
+import { capabilityPrompt, childPersonas, loadPersonas, mainPersonas, parseCapabilities, parsePersona } from "./personas.ts";
 
 test("agent-files expose exactly the supported fields and default to main-agent personas", () => {
   const basic = parsePersona("writer", "---\ndescription: private description\n---\nwrite well");
@@ -129,4 +129,96 @@ test("restricted bash blocks literal file-creation attempts", (t) => {
     assert.ok(checkBash(command, allowed), command);
     assert.equal(existsSync(target), false, command);
   }
+});
+
+
+test("persona names reject sentinels, blanks, whitespace, and control characters", () => {
+  for (const name of ["", "   ", " none", "none ", "none", "bad\nname", "bad\x1bname"]) {
+    assert.throws(() => parsePersona(name, "prompt"), JSON.stringify(name));
+  }
+  assert.doesNotThrow(() => parsePersona("writer", "prompt"));
+});
+
+test("persona loading reports invalid, duplicate, and transiently unreadable files and recovers after chmod", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "golden-ratio-personas-"));
+  try {
+    writeFileSync(join(dir, ".md"), "---\nmode: agent\n---\nempty name");
+    writeFileSync(join(dir, "none.md"), "---\nmode: agent\n---\nreserved");
+    writeFileSync(join(dir, "dup.md"), "---\nmode: agent\n---\nfirst");
+    writeFileSync(join(dir, "dup.MD"), "---\nmode: agent\n---\nsecond");
+    const invalid = await loadPersonas(dir);
+    assert.deepEqual(invalid.personas.map((persona) => persona.name), ["dup"]);
+    assert.ok(invalid.errors.some((error) => error.startsWith(".md: ")), invalid.errors.join("\n"));
+    assert.ok(invalid.errors.some((error) => error.includes("reserved: none")), invalid.errors.join("\n"));
+    assert.ok(invalid.errors.some((error) => error.includes("duplicate persona name: dup")), invalid.errors.join("\n"));
+
+    const file = join(dir, "bad.md");
+    writeFileSync(file, "---\nmode: agent\n---\nwrite");
+    chmodSync(file, 0o000);
+    const denied = await loadPersonas(dir);
+    assert.ok(denied.errors.some((error) => error.startsWith("bad.md: EACCES")), denied.errors.join("\n"));
+    chmodSync(file, 0o644);
+    const recovered = await loadPersonas(dir);
+    assert.ok(recovered.personas.some((persona) => persona.name === "bad"));
+    assert.ok(!recovered.errors.some((error) => error.startsWith("bad.md:")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("restricted bash uses a positive vetted command table and rejects execution-capable arguments", () => {
+  for (const name of ["sed", "git", "tar", "ssh", "let", "mapfile", "readarray", "compgen", "test", "make", "npx", "rg", "python3.12"]) {
+    assert.throws(() => parseCapabilities(`bash(${name})`), name);
+  }
+  for (const name of ["find", "sort", "printf", "ls", "grep", "echo", "cat"]) {
+    assert.doesNotThrow(() => parseCapabilities(`bash(${name})`), name);
+  }
+  for (const [command, allowed] of [
+    ["find . -exec touch /tmp/x \\;", ["find"]],
+    ["find . -execdir touch /tmp/x \\;", ["find"]],
+    ["find . -ok touch /tmp/x \\;", ["find"]],
+    ["find . -okdir touch /tmp/x \\;", ["find"]],
+    ["sort --compress-program=sh input", ["sort"]],
+    ["sort --comp=sh input", ["sort"]],
+    ["printf -v 'a[$(touch /tmp/x)]' x", ["printf"]],
+    ["printf -vfoo x", ["printf"]],
+    ["sed '1e touch /tmp/x' input", ["sed"]],
+    ["git -c alias.pwn='!sh -c x' pwn", ["git"]],
+    ["tar --checkpoint-action=exec='touch /tmp/x' -cf out.tar input", ["tar"]],
+    ["ssh -o ProxyCommand='touch /tmp/x' host", ["ssh"]],
+    ["let 'a[$(touch /tmp/x)]'", ["let"]],
+    ["mapfile -C 'touch /tmp/x' -c 1", ["mapfile"]],
+    ["compgen -C touch", ["compgen"]],
+    ["test -v 'a[$(touch /tmp/x)]'", ["test"]],
+    ["ls *", ["ls"]],
+    ["echo *", ["echo"]],
+    ["echo ~", ["echo"]],
+  ] as const) {
+    assert.ok(checkBash(command, [...allowed]), command);
+  }
+  for (const command of [
+    "find . -maxdepth 0",
+    "sort input",
+    "printf '%s\\n' hello",
+    "printf '%s' -v",
+    "printf -- -v",
+    "ls -la | grep 'hello world'",
+    "echo '*'",
+    "echo \\*",
+  ]) {
+    assert.equal(checkBash(command, command.startsWith("sort") ? ["sort"] : command.startsWith("printf") ? ["printf"] : command.startsWith("find") ? ["find"] : command.startsWith("ls") ? ["ls", "grep"] : ["echo"]), undefined, command);
+  }
+});
+
+test("capability prompts reflect the effective tool set after composition filters", () => {
+  const capabilities = parseCapabilities("read bash(echo) delegate");
+  assert.match(capabilityPrompt(capabilities), /allowed tools: read, bash, delegate\./);
+  const filtered = capabilityPrompt(capabilities, ["read", "bash"]);
+  assert.match(filtered, /allowed tools: read, bash\./);
+  assert.doesNotMatch(filtered, /delegate/);
+  assert.match(filtered, /bash accepts only these vetted commands: echo\./);
+  const noBash = capabilityPrompt(capabilities, ["read"]);
+  assert.match(noBash, /allowed tools: read\./);
+  assert.doesNotMatch(noBash, /bash accepts/);
+  assert.equal(capabilityPrompt(capabilities, []), "no tools are allowed.");
 });

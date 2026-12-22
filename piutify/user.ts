@@ -1,6 +1,7 @@
 import type { SessionEntry, Theme, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import {Markdown, stripTerminalSequences, truncateToWidth, visibleWidth, type Component} from "@earendil-works/pi-tui";
 import {patchUserMessageRebuild, resetUserMarkdownStyle, userMessageId} from "../host.ts";
+import {stripTerminalControls} from "../tui/text.ts";
 import {attempt, bestEffort, columns} from "./support.ts";
 
 class UserPrompt implements Component {
@@ -36,14 +37,22 @@ class UserPrompt implements Component {
   }
 }
 
-const scopedIterations: (() => number | undefined)[] = [];
+interface PromptScope {
+  next: () => number | undefined;
+  last?: number;
+}
+
+const scopedIterations: PromptScope[] = [];
 
 export function withUserPromptIterations<T>(iterations: Iterable<number>, render: () => T): T {
   const queue = [...iterations][Symbol.iterator]();
-  scopedIterations.push(() => {
-    const next = queue.next();
-    return next.done ? undefined : next.value;
-  });
+  const scope: PromptScope = {
+    next: () => {
+      const next = queue.next();
+      return next.done ? undefined : next.value;
+    },
+  };
+  scopedIterations.push(scope);
   try {
     return render();
   } finally {
@@ -54,8 +63,24 @@ export function withUserPromptIterations<T>(iterations: Iterable<number>, render
 // pi exposes no user-message renderer; retain its Markdown transforms and terminal zones.
 export function installUserPrompts(getTheme: () => Theme, getBranch: () => readonly SessionEntry[]): () => void {
   const iterations = new WeakMap<UserMessageComponent, number>();
-  let branchIterations = new Map<string, number>();
+  const branchIterations = new Map<string, number>();
+  const scanBranch = (): number => {
+    const entries = getBranch();
+    let prompts = 0;
+    for (const entry of entries) {
+      if (entry.type !== "message" || entry.message.role !== "user") continue;
+      prompts++;
+      branchIterations.set(entry.id, prompts);
+    }
+    return prompts;
+  };
   return patchUserMessageRebuild((component, original) => {
+    // Prompt text is untrusted terminal input; sanitize it before pi builds its Markdown component.
+    const source: unknown = Reflect.get(component, "text");
+    if (typeof source === "string") {
+      const safe = stripTerminalControls(source);
+      if (safe !== source) Reflect.set(component, "text", safe);
+    }
     original();
     // leave the last component state rather than crashing the host.
     bestEffort(() => {
@@ -63,32 +88,24 @@ export function installUserPrompts(getTheme: () => Theme, getBranch: () => reado
       if (!(markdown instanceof Markdown)) return;
       let iteration = iterations.get(component);
       if (iteration === undefined) {
-        iteration = scopedIterations.at(-1)?.();
-        if (iteration === undefined) {
+        const scope = scopedIterations.at(-1);
+        if (scope) {
+          iteration = scope.next() ?? ((scope.last ?? 0) + 1);
+          scope.last = iteration;
+          iterations.set(component, iteration);
+        } else {
           const messageId = userMessageId(component);
           if (messageId !== undefined) {
-            const cached = branchIterations.get(messageId);
-            if (cached !== undefined) iteration = cached;
-            else {
-              const map = new Map<string, number>();
-              let prompts = 0;
-              for (const entry of getBranch()) {
-                if (entry.type !== "message" || entry.message.role !== "user") continue;
-                prompts++;
-                map.set(entry.id, prompts);
-              }
-              branchIterations = map;
-              iteration = map.get(messageId) ?? prompts + 1;
+            iteration = branchIterations.get(messageId);
+            if (iteration === undefined) {
+              scanBranch();
+              iteration = branchIterations.get(messageId) ?? 1;
             }
           } else {
-            let prompts = 0;
-            for (const entry of getBranch()) {
-              if (entry.type === "message" && entry.message.role === "user") prompts++;
-            }
-            iteration = prompts + 1;
+            iteration = scanBranch() + 1;
+            iterations.set(component, iteration);
           }
         }
-        iterations.set(component, iteration);
       }
       resetUserMarkdownStyle(markdown);
       markdown.invalidate();

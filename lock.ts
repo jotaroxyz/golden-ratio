@@ -1,23 +1,26 @@
 import { randomUUID } from "node:crypto";
 import {
-  closeSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync,
-  readFileSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
+  closeSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync,
+  readFileSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import {
-  type FileHandle, link as linkAsync, mkdir as mkdirAsync, open as openAsync, readFile as readFileAsync,
-  readdir as readdirAsync, rename as renameAsync, rm as rmAsync, rmdir as rmdirAsync,
-  unlink as unlinkAsync, writeFile as writeFileAsync,
+  type FileHandle, link as linkAsync, lstat as lstatAsync, mkdir as mkdirAsync, open as openAsync,
+  readdir as readdirAsync, rename as renameAsync, rm as rmAsync, rmdir as rmdirAsync, unlink as unlinkAsync,
 } from "node:fs/promises";
 import { join } from "node:path";
-import { isProcessAlive, processIdentity } from "./fs.ts";
+import { processIdentity, processState } from "./fs.ts";
 
 /**
  * One ownership-safe lock algorithm shared by every lock in the bundle: a lock file holds a
- * `pid:uuid:boot:pidNamespace:startTicks` token so PID reuse and foreign PID namespaces are not
- * mistaken for liveness. Mutations are serialized by a non-empty guard directory whose unique
- * owner marker allows stale reclamation without ever deleting a replacement lock.
+ * `pid:uuid:host:boot:pidNamespace:startTicks` token so PID reuse, reboots, and foreign namespaces are
+ * classified explicitly. Acquisition/release move the lock aside atomically under a guard directory
+ * instead of path-based check-then-unlink, so a replacement lock is restored rather than deleted.
+ * Unverifiable foreign identities expire only after a heartbeat-maintained lease.
  */
 export const lockToken = (pid = process.pid): string => `${pid}:${randomUUID()}:${processIdentity(pid)}`;
+
+const LEASE_MS = 15_000;
+const HEARTBEAT_MS = 3_000;
 
 export interface LockSnapshot {
   readonly dev: number;
@@ -26,16 +29,23 @@ export interface LockSnapshot {
 }
 
 interface Ownership {
-  readonly path: string;
   readonly dev: number;
   readonly ino: number;
+  timer?: NodeJS.Timeout;
 }
 
-const ownership = new Map<string, Ownership>();
+const ownership = new Map<string, Map<string, Ownership>>();
 const tempSibling = (path: string): string => `${path}.${process.pid}.${randomUUID()}.tmp`;
 const isCode = (error: unknown, code: string): boolean => (error as NodeJS.ErrnoException).code === code;
 
-function readLockFile(path: string): { dev: number; ino: number; content: string } | undefined {
+interface LockFile {
+  readonly dev: number;
+  readonly ino: number;
+  readonly content: string;
+  readonly mtimeMs: number;
+}
+
+function readLockFile(path: string): LockFile | undefined {
   let fd: number;
   try {
     fd = openSync(path, "r");
@@ -45,13 +55,13 @@ function readLockFile(path: string): { dev: number; ino: number; content: string
   }
   try {
     const info = fstatSync(fd);
-    return { dev: info.dev, ino: info.ino, content: readFileSync(fd, "utf8") };
+    return { dev: info.dev, ino: info.ino, content: readFileSync(fd, "utf8"), mtimeMs: info.mtimeMs };
   } finally {
     closeSync(fd);
   }
 }
 
-async function readLockFileAsync(path: string): Promise<{ dev: number; ino: number; content: string } | undefined> {
+async function readLockFileAsync(path: string): Promise<LockFile | undefined> {
   let handle: FileHandle;
   try {
     handle = await openAsync(path, "r");
@@ -62,7 +72,7 @@ async function readLockFileAsync(path: string): Promise<{ dev: number; ino: numb
   try {
     const info = await handle.stat();
     const content = await handle.readFile("utf8");
-    return { dev: info.dev, ino: info.ino, content };
+    return { dev: info.dev, ino: info.ino, content, mtimeMs: info.mtimeMs };
   } finally {
     await handle.close();
   }
@@ -80,64 +90,219 @@ interface ParsedToken {
 
 function parseToken(content: string): ParsedToken | undefined {
   const parts = content.trim().split(":");
-  if (parts.length !== 5) return undefined;
-  const owner = parts[0];
-  const uuid = parts[1];
-  const boot = parts[2];
-  const namespace = parts[3];
-  const start = parts[4];
-  if (owner === undefined || uuid === undefined || boot === undefined || namespace === undefined || start === undefined) return undefined;
-  if (owner === "" || uuid === "" || boot === "" || namespace === "" || start === "") return undefined;
+  if (parts.length !== 6 && parts.length !== 5) return undefined;
+  if (parts.some((part) => part === "")) return undefined;
+  const [owner] = parts;
+  if (owner === undefined) return undefined;
   const pid = Number(owner);
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
-  return { pid, identity: `${boot}:${namespace}:${start}` };
+  return { pid, identity: parts.slice(2).join(":") };
 }
 
-function tokenAlive(content: string): boolean {
+/** Unknown foreign identities are bounded by the lease refreshed by the owner's heartbeat; local identities use process identity. */
+function tokenStaleAt(content: string, mtimeMs: number): boolean {
   const parsed = parseToken(content);
-  return parsed !== undefined && isProcessAlive(parsed.pid, parsed.identity);
+  if (parsed === undefined) return true;
+  const state = processState(parsed.pid, parsed.identity);
+  if (state === "dead") return true;
+  if (state === "alive") return false;
+  return Date.now() - mtimeMs > LEASE_MS;
 }
 
-function discardTemp(path: string): void { try { unlinkSync(path); } catch {} }
+function tokenAliveAt(content: string, mtimeMs: number): boolean {
+  return !tokenStaleAt(content, mtimeMs);
+}
 
-function createExclusive(path: string, content: string): boolean {
-  const temp = tempSibling(path);
+function discardTemp(path: string): void {
   try {
-    writeFileSync(temp, content, { mode: 0o600 });
+    unlinkSync(path);
+  } catch {}
+}
+
+function stopHeartbeat(entry: Ownership): void {
+  if (entry.timer !== undefined) {
+    clearInterval(entry.timer);
+    entry.timer = undefined;
+  }
+}
+
+function startHeartbeat(path: string, entry: Ownership): void {
+  if (entry.timer !== undefined) return;
+  const timer = setInterval(() => {
+    try {
+      const info = statSync(path);
+      if (info.dev !== entry.dev || info.ino !== entry.ino) {
+        stopHeartbeat(entry);
+        return;
+      }
+      const now = new Date();
+      utimesSync(path, now, now);
+    } catch {
+      stopHeartbeat(entry);
+    }
+  }, HEARTBEAT_MS);
+  timer.unref();
+  entry.timer = timer;
+}
+
+function claimOwnership(path: string, token: string): Ownership | undefined {
+  const tokens = ownership.get(path);
+  const entry = tokens?.get(token);
+  if (tokens === undefined || entry === undefined) return undefined;
+  tokens.delete(token);
+  if (tokens.size === 0) ownership.delete(path);
+  return entry;
+}
+
+function restoreOwnership(path: string, token: string, entry: Ownership): void {
+  let tokens = ownership.get(path);
+  if (tokens === undefined) {
+    tokens = new Map();
+    ownership.set(path, tokens);
+  }
+  if (!tokens.has(token)) tokens.set(token, entry);
+}
+
+function recordOwnership(path: string, token: string, created: { readonly dev: number; readonly ino: number }): void {
+  let tokens = ownership.get(path);
+  if (tokens === undefined) {
+    tokens = new Map();
+    ownership.set(path, tokens);
+  }
+  const previous = tokens.get(token);
+  if (previous !== undefined) stopHeartbeat(previous);
+  const entry: Ownership = { dev: created.dev, ino: created.ino };
+  tokens.set(token, entry);
+  startHeartbeat(path, entry);
+}
+
+interface CreatedLock {
+  readonly dev: number;
+  readonly ino: number;
+}
+
+function createExclusive(path: string, content: string): CreatedLock | undefined {
+  const temp = tempSibling(path);
+  let fd: number | undefined;
+  try {
+    fd = openSync(temp, "wx", 0o600);
+    writeFileSync(fd, content);
+    const info = fstatSync(fd);
+    try {
+      linkSync(temp, path);
+    } catch (error) {
+      if (isCode(error, "EEXIST")) return undefined;
+      throw error;
+    }
+    return { dev: info.dev, ino: info.ino };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+      discardTemp(temp);
+    }
+  }
+}
+
+async function createExclusiveAsync(path: string, content: string): Promise<CreatedLock | undefined> {
+  const temp = tempSibling(path);
+  let handle: FileHandle | undefined;
+  try {
+    handle = await openAsync(temp, "wx", 0o600);
+    await handle.writeFile(content);
+    const info = await handle.stat();
+    try {
+      await linkAsync(temp, path);
+    } catch (error) {
+      if (isCode(error, "EEXIST")) return undefined;
+      throw error;
+    }
+    return { dev: info.dev, ino: info.ino };
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => {});
+      await unlinkAsync(temp).catch(() => {});
+    }
+  }
+}
+
+interface ClaimedLock extends LockFile {
+  readonly temp: string;
+}
+
+/** Atomically detach the path into a unique claim name before inspecting it; absent path returns undefined. */
+function claimAside(path: string): ClaimedLock | undefined {
+  const temp = `${path}.${process.pid}.${randomUUID()}.claim`;
+  try {
+    renameSync(path, temp);
+  } catch (error) {
+    if (isCode(error, "ENOENT")) return undefined;
+    throw error;
+  }
+  let current: LockFile | undefined;
+  try {
+    current = readLockFile(temp);
+  } catch (error) {
+    restoreClaimed(temp, path);
+    throw error;
+  }
+  if (current === undefined) return undefined;
+  return { temp, ...current };
+}
+
+async function claimAsideAsync(path: string): Promise<ClaimedLock | undefined> {
+  const temp = `${path}.${process.pid}.${randomUUID()}.claim`;
+  try {
+    await renameAsync(path, temp);
+  } catch (error) {
+    if (isCode(error, "ENOENT")) return undefined;
+    throw error;
+  }
+  let current: LockFile | undefined;
+  try {
+    current = await readLockFileAsync(temp);
+  } catch (error) {
+    await restoreClaimedAsync(temp, path);
+    throw error;
+  }
+  if (current === undefined) return undefined;
+  return { temp, ...current };
+}
+
+/** Restore a claimed object to the original path only when no newer lock occupies it. */
+function restoreClaimed(temp: string, path: string): void {
+  try {
     linkSync(temp, path);
-    return true;
-  } catch (error) {
-    if (!isCode(error, "EEXIST")) throw error;
-    return false;
-  } finally {
-    discardTemp(temp);
+  } catch {
+    return;
   }
+  try {
+    unlinkSync(temp);
+  } catch {}
 }
 
-async function createExclusiveAsync(path: string, content: string): Promise<boolean> {
-  const temp = tempSibling(path);
+async function restoreClaimedAsync(temp: string, path: string): Promise<void> {
   try {
-    await writeFileAsync(temp, content, { mode: 0o600 });
     await linkAsync(temp, path);
-    return true;
-  } catch (error) {
-    if (!isCode(error, "EEXIST")) throw error;
-    return false;
-  } finally {
-    await unlinkAsync(temp).catch(() => {});
+  } catch {
+    return;
   }
+  try {
+    await unlinkAsync(temp);
+  } catch {}
 }
 
 function inspectLockUnlocked(path: string): LockSnapshot | undefined {
   const current = readLockFile(path);
   if (current === undefined) return undefined;
-  return { dev: current.dev, ino: current.ino, stale: !tokenAlive(current.content) };
+  return { dev: current.dev, ino: current.ino, stale: tokenStaleAt(current.content, current.mtimeMs) };
 }
 
 async function inspectLockUnlockedAsync(path: string): Promise<LockSnapshot | undefined> {
   const current = await readLockFileAsync(path);
   if (current === undefined) return undefined;
-  return { dev: current.dev, ino: current.ino, stale: !tokenAlive(current.content) };
+  return { dev: current.dev, ino: current.ino, stale: tokenStaleAt(current.content, current.mtimeMs) };
 }
 
 export function inspectLock(path: string): LockSnapshot | undefined {
@@ -146,29 +311,37 @@ export function inspectLock(path: string): LockSnapshot | undefined {
 
 function reclaimStaleLockUnlocked(path: string, snapshot: LockSnapshot): boolean {
   if (!snapshot.stale) return false;
-  const current = readLockFile(path);
-  if (current === undefined) return true;
-  if (current.dev !== snapshot.dev || current.ino !== snapshot.ino) return false;
-  if (tokenAlive(current.content)) return false;
+  const claimed = claimAside(path);
+  if (claimed === undefined) return true;
+  if (claimed.dev !== snapshot.dev || claimed.ino !== snapshot.ino || tokenAliveAt(claimed.content, claimed.mtimeMs)) {
+    restoreClaimed(claimed.temp, path);
+    return false;
+  }
   try {
-    unlinkSync(path);
+    unlinkSync(claimed.temp);
     return true;
   } catch (error) {
-    return isCode(error, "ENOENT");
+    restoreClaimed(claimed.temp, path);
+    if (isCode(error, "ENOENT")) return true;
+    throw error;
   }
 }
 
 async function reclaimStaleLockUnlockedAsync(path: string, snapshot: LockSnapshot): Promise<boolean> {
   if (!snapshot.stale) return false;
-  const current = await readLockFileAsync(path);
-  if (current === undefined) return true;
-  if (current.dev !== snapshot.dev || current.ino !== snapshot.ino) return false;
-  if (tokenAlive(current.content)) return false;
+  const claimed = await claimAsideAsync(path);
+  if (claimed === undefined) return true;
+  if (claimed.dev !== snapshot.dev || claimed.ino !== snapshot.ino || tokenAliveAt(claimed.content, claimed.mtimeMs)) {
+    await restoreClaimedAsync(claimed.temp, path);
+    return false;
+  }
   try {
-    await unlinkAsync(path);
+    await unlinkAsync(claimed.temp);
     return true;
   } catch (error) {
-    return isCode(error, "ENOENT");
+    await restoreClaimedAsync(claimed.temp, path);
+    if (isCode(error, "ENOENT")) return true;
+    throw error;
   }
 }
 
@@ -177,76 +350,82 @@ export function reclaimStaleLock(path: string, snapshot: LockSnapshot): boolean 
   return withGuard(path, 1_000, () => reclaimStaleLockUnlocked(path, snapshot), () => false);
 }
 
-function releaseOwnedUnlocked(path: string, token: string): void {
-  const expected = ownership.get(token);
-  if (expected === undefined || expected.path !== path) return;
-  try {
-    const current = readLockFile(path);
-    if (current === undefined || current.content !== token || current.dev !== expected.dev || current.ino !== expected.ino) return;
-    try {
-      unlinkSync(path);
-    } catch (error) {
-      if (!isCode(error, "ENOENT")) throw error;
-    }
-  } finally {
-    ownership.delete(token);
-  }
-}
-
-async function releaseOwnedUnlockedAsync(path: string, token: string): Promise<void> {
-  const expected = ownership.get(token);
-  if (expected === undefined || expected.path !== path) return;
-  try {
-    const current = await readLockFileAsync(path);
-    if (current === undefined || current.content !== token || current.dev !== expected.dev || current.ino !== expected.ino) return;
-    try {
-      await unlinkAsync(path);
-    } catch (error) {
-      if (!isCode(error, "ENOENT")) throw error;
-    }
-  } finally {
-    ownership.delete(token);
-  }
-}
-
-function isOwnLiveToken(token: string): boolean {
-  const parsed = parseToken(token);
-  return parsed !== undefined && parsed.pid === process.pid && parsed.identity === processIdentity();
-}
-
-/** Remove our lock only when the path still holds both our token and our acquired inode. */
-export function releaseLock(path: string, token: string): void {
-  const expected = ownership.get(token);
-  if (expected === undefined || expected.path !== path) return;
-  if (isOwnLiveToken(token)) {
-    releaseOwnedUnlocked(path, token);
+function releaseOwnedUnlocked(path: string, token: string, expected: Ownership): void {
+  const claimed = claimAside(path);
+  if (claimed === undefined) return;
+  if (claimed.content !== token || claimed.dev !== expected.dev || claimed.ino !== expected.ino) {
+    restoreClaimed(claimed.temp, path);
     return;
   }
-  withGuard<void>(path, 1_000, () => { releaseOwnedUnlocked(path, token); }, () => { releaseOwnedUnlocked(path, token); });
+  try {
+    unlinkSync(claimed.temp);
+  } catch (error) {
+    restoreClaimed(claimed.temp, path);
+    if (isCode(error, "ENOENT")) return;
+    throw error;
+  }
+}
+
+async function releaseOwnedUnlockedAsync(path: string, token: string, expected: Ownership): Promise<void> {
+  const claimed = await claimAsideAsync(path);
+  if (claimed === undefined) return;
+  if (claimed.content !== token || claimed.dev !== expected.dev || claimed.ino !== expected.ino) {
+    await restoreClaimedAsync(claimed.temp, path);
+    return;
+  }
+  try {
+    await unlinkAsync(claimed.temp);
+  } catch (error) {
+    await restoreClaimedAsync(claimed.temp, path);
+    if (isCode(error, "ENOENT")) return;
+    throw error;
+  }
+}
+
+/** Remove our lock only when the path still holds both our token and our acquired inode. Ownership is consumed synchronously. */
+export function releaseLock(path: string, token: string): void {
+  const expected = claimOwnership(path, token);
+  if (expected === undefined) return;
+  try {
+    const lease = acquireGuard(path, 1_000);
+    if (lease === undefined) throw new Error(`timed out waiting for lock guard: ${path}`);
+    try {
+      releaseOwnedUnlocked(path, token, expected);
+    } finally {
+      releaseGuard(lease);
+    }
+    stopHeartbeat(expected);
+  } catch (error) {
+    restoreOwnership(path, token, expected);
+    throw error;
+  }
 }
 
 export async function releaseLockAsync(path: string, token: string): Promise<void> {
-  const expected = ownership.get(token);
-  if (expected === undefined || expected.path !== path) return;
-  if (isOwnLiveToken(token)) {
-    await releaseOwnedUnlockedAsync(path, token);
-    return;
+  const expected = claimOwnership(path, token);
+  if (expected === undefined) return;
+  try {
+    const lease = await acquireGuardAsync(path, 1_000);
+    if (lease === undefined) throw new Error(`timed out waiting for lock guard: ${path}`);
+    try {
+      await releaseOwnedUnlockedAsync(path, token, expected);
+    } finally {
+      await releaseGuardAsync(lease);
+    }
+    stopHeartbeat(expected);
+  } catch (error) {
+    restoreOwnership(path, token, expected);
+    throw error;
   }
-  const released = await withGuardAsync(path, 1_000, async () => {
-    await releaseOwnedUnlockedAsync(path, token);
-    return true;
-  }, () => false);
-  if (!released) await releaseOwnedUnlockedAsync(path, token);
 }
 
 function tryAcquireLockUnlocked(path: string, token: string): boolean {
   for (let attempt = 0; attempt < 4; attempt++) {
     const snapshot = inspectLockUnlocked(path);
     if (snapshot === undefined) {
-      if (!createExclusive(path, token)) continue;
-      const created = readLockFile(path);
-      if (created === undefined || created.content !== token) return false;
-      ownership.set(token, { path, dev: created.dev, ino: created.ino });
+      const created = createExclusive(path, token);
+      if (created === undefined) continue;
+      recordOwnership(path, token, created);
       return true;
     }
     if (!snapshot.stale || !reclaimStaleLockUnlocked(path, snapshot)) return false;
@@ -258,10 +437,9 @@ async function tryAcquireLockUnlockedAsync(path: string, token: string): Promise
   for (let attempt = 0; attempt < 4; attempt++) {
     const snapshot = await inspectLockUnlockedAsync(path);
     if (snapshot === undefined) {
-      if (!await createExclusiveAsync(path, token)) continue;
-      const created = await readLockFileAsync(path);
-      if (created === undefined || created.content !== token) return false;
-      ownership.set(token, { path, dev: created.dev, ino: created.ino });
+      const created = await createExclusiveAsync(path, token);
+      if (created === undefined) continue;
+      recordOwnership(path, token, created);
       return true;
     }
     if (!snapshot.stale || !await reclaimStaleLockUnlockedAsync(path, snapshot)) return false;
@@ -269,41 +447,35 @@ async function tryAcquireLockUnlockedAsync(path: string, token: string): Promise
   return false;
 }
 
-/** Try once to acquire the lock, reclaiming a corrupt, reused-PID, or dead-owner lock on the way. */
+/**
+ * Try once to acquire the lock, reclaiming a corrupt, reused-PID, rebooted, or dead-owner lock on the way.
+ * Every acquisition mutates under the guard: a reclaim/release may have moved a mismatched lock aside while
+ * holding the guard, and an unguarded create in that window would split ownership with the lock being restored.
+ */
 export function tryAcquireLock(path: string, token: string): boolean {
   const preview = inspectLockUnlocked(path);
   if (preview !== undefined && !preview.stale) return false;
-  if (preview === undefined && createExclusive(path, token)) {
-    const created = readLockFile(path);
-    if (created === undefined || created.content !== token) return false;
-    ownership.set(token, { path, dev: created.dev, ino: created.ino });
-    return true;
-  }
   return withGuard(path, 50, () => tryAcquireLockUnlocked(path, token), () => false);
 }
 
 export async function tryAcquireLockAsync(path: string, token: string): Promise<boolean> {
   const preview = await inspectLockUnlockedAsync(path);
   if (preview !== undefined && !preview.stale) return false;
-  if (preview === undefined && await createExclusiveAsync(path, token)) {
-    const created = await readLockFileAsync(path);
-    if (created === undefined || created.content !== token) return false;
-    ownership.set(token, { path, dev: created.dev, ino: created.ino });
-    return true;
-  }
   return withGuardAsync(path, 50, () => tryAcquireLockUnlockedAsync(path, token), () => false);
 }
 
 /** True while the lock file still holds our token in the inode we acquired. */
 export function ownsLock(path: string, token: string): boolean {
-  const expected = ownership.get(token);
-  if (expected === undefined || expected.path !== path) return false;
+  const expected = ownership.get(path)?.get(token);
+  if (expected === undefined) return false;
   const current = readLockFile(path);
   return current !== undefined && current.content === token && current.dev === expected.dev && current.ino === expected.ino;
 }
 
 const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
-const sleepSync = (ms: number): void => { Atomics.wait(waitBuffer, 0, 0, ms); };
+const sleepSync = (ms: number): void => {
+  Atomics.wait(waitBuffer, 0, 0, ms);
+};
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const guardDirectory = (path: string): string => `${path}.guard`;
 
@@ -323,9 +495,8 @@ function createGuardLease(directory: string, token: string, ownerFile: string): 
       renamed = true;
       return { directory, ownerFile };
     } catch (error) {
-      if (isCode(error, "EEXIST") || isCode(error, "ENOTEMPTY") || isCode(error, "ENOTDIR") || isCode(error, "EPERM")) {
-        return undefined;
-      }
+      if (isCode(error, "EEXIST") || isCode(error, "ENOTEMPTY") || isCode(error, "ENOTDIR")
+        || isCode(error, "EISDIR") || isCode(error, "EPERM")) return undefined;
       throw error;
     }
   } finally {
@@ -338,15 +509,14 @@ async function createGuardLeaseAsync(directory: string, token: string, ownerFile
   let renamed = false;
   try {
     await mkdirAsync(temp, { mode: 0o700 });
-    await writeFileAsync(join(temp, ownerFile), token, { mode: 0o600 });
+    await writeFilePromise(join(temp, ownerFile), token);
     try {
       await renameAsync(temp, directory);
       renamed = true;
       return { directory, ownerFile };
     } catch (error) {
-      if (isCode(error, "EEXIST") || isCode(error, "ENOTEMPTY") || isCode(error, "ENOTDIR") || isCode(error, "EPERM")) {
-        return undefined;
-      }
+      if (isCode(error, "EEXIST") || isCode(error, "ENOTEMPTY") || isCode(error, "ENOTDIR")
+        || isCode(error, "EISDIR") || isCode(error, "EPERM")) return undefined;
       throw error;
     }
   } finally {
@@ -354,98 +524,168 @@ async function createGuardLeaseAsync(directory: string, token: string, ownerFile
   }
 }
 
-function readGuardEntry(path: string): string | undefined {
+async function writeFilePromise(path: string, content: string): Promise<void> {
+  const handle = await openAsync(path, "wx", 0o600);
   try {
-    return readFileSync(path, "utf8");
-  } catch (error) {
-    if (isCode(error, "ENOENT") || isCode(error, "EISDIR") || isCode(error, "ENOTDIR")) return undefined;
-    throw error;
+    await handle.writeFile(content);
+  } finally {
+    await handle.close();
   }
 }
 
-async function readGuardEntryAsync(path: string): Promise<string | undefined> {
+interface GuardEntry {
+  readonly content: string;
+  readonly mtimeMs: number;
+}
+
+function readGuardEntry(path: string): GuardEntry | undefined {
+  let info;
   try {
-    return await readFileAsync(path, "utf8");
+    info = lstatSync(path);
   } catch (error) {
-    if (isCode(error, "ENOENT") || isCode(error, "EISDIR") || isCode(error, "ENOTDIR")) return undefined;
+    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return undefined;
     throw error;
+  }
+  if (!info.isFile()) return undefined;
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (error) {
+    if (isCode(error, "ENOENT")) return undefined;
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return undefined;
+    return { content: readFileSync(fd, "utf8"), mtimeMs: stat.mtimeMs };
+  } finally {
+    closeSync(fd);
   }
 }
 
-function inspectGuard(directory: string): "gone" | "busy" {
-  let names: string[];
+async function readGuardEntryAsync(path: string): Promise<GuardEntry | undefined> {
+  let info;
   try {
-    names = readdirSync(directory);
+    info = await lstatAsync(path);
   } catch (error) {
-    if (isCode(error, "ENOENT")) return "gone";
-    if (isCode(error, "ENOTDIR")) return "busy";
+    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return undefined;
     throw error;
   }
-  if (names.length === 0) {
-    try {
-      rmdirSync(directory);
-      return "gone";
-    } catch {
-      return "busy";
-    }
+  if (!info.isFile()) return undefined;
+  let handle: FileHandle;
+  try {
+    handle = await openAsync(path, "r");
+  } catch (error) {
+    if (isCode(error, "ENOENT")) return undefined;
+    throw error;
   }
-  for (const name of names) {
-    const content = readGuardEntry(join(directory, name));
-    if (content !== undefined && tokenAlive(content)) return "busy";
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) return undefined;
+    return { content: await handle.readFile("utf8"), mtimeMs: stat.mtimeMs };
+  } finally {
+    await handle.close();
   }
-  for (const name of names) {
-    try {
-      unlinkSync(join(directory, name));
-    } catch (error) {
-      if (!isCode(error, "ENOENT") && !isCode(error, "ENOTDIR")) throw error;
-    }
-  }
+}
+
+function removeEmptyGuard(directory: string): "gone" | "busy" {
   try {
     rmdirSync(directory);
     return "gone";
   } catch (error) {
     if (isCode(error, "ENOENT")) return "gone";
-    if (isCode(error, "ENOTEMPTY") || isCode(error, "EEXIST") || isCode(error, "EPERM")) return "busy";
+    if (isCode(error, "ENOTEMPTY") || isCode(error, "EEXIST") || isCode(error, "EPERM")
+      || isCode(error, "EACCES") || isCode(error, "ENOTDIR")) return "busy";
     throw error;
   }
 }
 
-async function inspectGuardAsync(directory: string): Promise<"gone" | "busy"> {
-  let names: string[];
-  try {
-    names = await readdirAsync(directory);
-  } catch (error) {
-    if (isCode(error, "ENOENT")) return "gone";
-    if (isCode(error, "ENOTDIR")) return "busy";
-    throw error;
-  }
-  if (names.length === 0) {
-    try {
-      await rmdirAsync(directory);
-      return "gone";
-    } catch {
-      return "busy";
-    }
-  }
-  for (const name of names) {
-    const content = await readGuardEntryAsync(join(directory, name));
-    if (content !== undefined && tokenAlive(content)) return "busy";
-  }
-  for (const name of names) {
-    try {
-      await unlinkAsync(join(directory, name));
-    } catch (error) {
-      if (!isCode(error, "ENOENT") && !isCode(error, "ENOTDIR")) throw error;
-    }
-  }
+async function removeEmptyGuardAsync(directory: string): Promise<"gone" | "busy"> {
   try {
     await rmdirAsync(directory);
     return "gone";
   } catch (error) {
     if (isCode(error, "ENOENT")) return "gone";
-    if (isCode(error, "ENOTEMPTY") || isCode(error, "EEXIST") || isCode(error, "EPERM")) return "busy";
+    if (isCode(error, "ENOTEMPTY") || isCode(error, "EEXIST") || isCode(error, "EPERM")
+      || isCode(error, "EACCES") || isCode(error, "ENOTDIR")) return "busy";
     throw error;
   }
+}
+
+function inspectGuard(directory: string): "gone" | "busy" {
+  let info;
+  try {
+    info = lstatSync(directory);
+  } catch (error) {
+    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return "gone";
+    throw error;
+  }
+  if (!info.isDirectory()) {
+    try {
+      unlinkSync(directory);
+    } catch (error) {
+      if (!isCode(error, "ENOENT")) return "busy";
+    }
+    return "gone";
+  }
+  let names: string[];
+  try {
+    names = readdirSync(directory);
+  } catch (error) {
+    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return "gone";
+    throw error;
+  }
+  if (names.length === 0) return removeEmptyGuard(directory);
+  for (const name of names) {
+    const entry = readGuardEntry(join(directory, name));
+    if (entry !== undefined && tokenAliveAt(entry.content, entry.mtimeMs)) return "busy";
+  }
+  for (const name of names) {
+    try {
+      rmSync(join(directory, name), { recursive: true, force: true });
+    } catch (error) {
+      if (!isCode(error, "ENOENT") && !isCode(error, "ENOTDIR")) return "busy";
+    }
+  }
+  return removeEmptyGuard(directory);
+}
+
+async function inspectGuardAsync(directory: string): Promise<"gone" | "busy"> {
+  let info;
+  try {
+    info = await lstatAsync(directory);
+  } catch (error) {
+    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return "gone";
+    throw error;
+  }
+  if (!info.isDirectory()) {
+    try {
+      await unlinkAsync(directory);
+    } catch (error) {
+      if (!isCode(error, "ENOENT")) return "busy";
+    }
+    return "gone";
+  }
+  let names: string[];
+  try {
+    names = await readdirAsync(directory);
+  } catch (error) {
+    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return "gone";
+    throw error;
+  }
+  if (names.length === 0) return removeEmptyGuardAsync(directory);
+  for (const name of names) {
+    const entry = await readGuardEntryAsync(join(directory, name));
+    if (entry !== undefined && tokenAliveAt(entry.content, entry.mtimeMs)) return "busy";
+  }
+  for (const name of names) {
+    try {
+      await rmAsync(join(directory, name), { recursive: true, force: true });
+    } catch (error) {
+      if (!isCode(error, "ENOENT") && !isCode(error, "ENOTDIR")) return "busy";
+    }
+  }
+  return removeEmptyGuardAsync(directory);
 }
 
 function acquireGuard(path: string, timeoutMs: number): GuardLease | undefined {
@@ -481,9 +721,18 @@ async function acquireGuardAsync(path: string, timeoutMs: number): Promise<Guard
 }
 
 function releaseGuard(lease: GuardLease): void {
+  const ownerPath = join(lease.directory, lease.ownerFile);
+  let released = false;
   try {
-    unlinkSync(join(lease.directory, lease.ownerFile));
-  } catch {
+    unlinkSync(ownerPath);
+    released = true;
+  } catch (error) {
+    if (isCode(error, "ENOENT")) released = true;
+  }
+  if (!released) {
+    try {
+      rmSync(lease.directory, { recursive: true, force: true });
+    } catch {}
     return;
   }
   try {
@@ -492,14 +741,19 @@ function releaseGuard(lease: GuardLease): void {
 }
 
 async function releaseGuardAsync(lease: GuardLease): Promise<void> {
+  const ownerPath = join(lease.directory, lease.ownerFile);
+  let released = false;
   try {
-    await unlinkAsync(join(lease.directory, lease.ownerFile));
-  } catch {
+    await unlinkAsync(ownerPath);
+    released = true;
+  } catch (error) {
+    if (isCode(error, "ENOENT")) released = true;
+  }
+  if (!released) {
+    await rmAsync(lease.directory, { recursive: true, force: true }).catch(() => {});
     return;
   }
-  try {
-    await rmdirAsync(lease.directory);
-  } catch {}
+  await rmdirAsync(lease.directory).catch(() => {});
 }
 
 function withGuard<T>(path: string, timeoutMs: number, run: () => T, fallback: () => T): T {

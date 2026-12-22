@@ -20,6 +20,8 @@ export type SessionMetrics = {
 
 export type SessionSummary = SessionMetrics & {
 	id: string;
+	/** Globally unique identity for this session file; header ids are only unique within a parent. */
+	key?: string;
 	project: string;
 	label: string;
 	startedAt: number;
@@ -71,6 +73,7 @@ const isUsageTotalsRecord = (value: unknown): value is UsageTotals => {
 export const isSessionSummary = (value: unknown): value is SessionSummary => {
 	if (!isRecord(value)) return false;
 	for (const key of SESSION_STRING_KEYS) if (typeof value[key] !== "string") return false;
+	if (value.key !== undefined && typeof value.key !== "string") return false;
 	for (const key of SESSION_NUMBER_KEYS) if (typeof value[key] !== "number") return false;
 	return typeof value.assistantOutput === "boolean"
 		&& isUsageTotalsRecord(value.totals)
@@ -101,21 +104,29 @@ const sortStops = (stops: Record<string, number>) =>
 		.map(([reason, count]) => ({ reason, count }))
 		.sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason));
 
-/** A session only counts in the review when it produced something: spend, a tool call, or actual assistant output. */
-const isMeaningfulSession = (session: SessionSummary): boolean => {
-	if (session.totals.total > 0 || session.totals.cost > 0 || session.assistantOutput) return true;
-	for (const key in session.tools) {
-		if (!Object.hasOwn(session.tools, key)) continue;
-		const tool = session.tools[key];
+/** A session only counts when it produced something: spend, a tool call, or actual assistant output. */
+export const hasSessionActivity = (
+	totals: UsageTotals,
+	tools: Record<string, SessionToolUsage>,
+	assistantOutput: boolean,
+): boolean => {
+	if (totals.total > 0 || totals.cost > 0 || assistantOutput) return true;
+	for (const key in tools) {
+		if (!Object.hasOwn(tools, key)) continue;
+		const tool = tools[key];
 		if (tool && tool.calls > 0) return true;
 	}
 	return false;
 };
 
+export const isMeaningfulSession = (session: SessionSummary): boolean =>
+	hasSessionActivity(session.totals, session.tools, session.assistantOutput);
+
 const recordOf = (session: SessionSummary, tools: SessionToolUsage) => {
 	const project = session.project || "unknown";
 	return {
 		id: session.id,
+		key: session.key || session.id,
 		label: session.label || project,
 		project,
 		date: dateKey(new Date(session.endedAt)),
@@ -214,7 +225,7 @@ const addDerived = (scope: ScopeAccumulator, derived: DerivedSession): void => {
 	scope.peakContext = Math.max(scope.peakContext, session.peakContext);
 	scope.compactions += session.compactions;
 	const records = scope.records;
-	if (!records.heaviest || record.total > records.heaviest.total) records.heaviest = record;
+	if (!records.heaviest || record.total > records.heaviest.total || (record.total === records.heaviest.total && record.cost > records.heaviest.cost)) records.heaviest = record;
 	if (!records.longest || record.durationMs > records.longest.durationMs) records.longest = record;
 	if (!records.tooliest || record.toolCalls > records.tooliest.toolCalls) records.tooliest = record;
 	if (!records.turniest || record.messages > records.turniest.messages) records.turniest = record;
@@ -254,6 +265,7 @@ const toPanelRow = (session: SessionSummary, counts: SessionToolUsage, durationM
 		.sort((a, b) => b.total - a.total || a.model.localeCompare(b.model));
 	return {
 		...pick(session, ["id", "startedAt", "endedAt", "totals", "assistantMs", "userMessages", "longestRun", "peakContext", "compactions", "activeDays"]),
+		key: session.key || session.id,
 		project,
 		label: session.label || project,
 		durationMs,
@@ -276,9 +288,13 @@ export function buildSessionReview(sessions: Iterable<SessionSummary>, now = new
 		}
 	}
 	derived.sort((a, b) =>
-		b.session.endedAt - a.session.endedAt || b.session.startedAt - a.session.startedAt || a.session.id.localeCompare(b.session.id));
+		b.session.endedAt - a.session.endedAt
+		|| b.session.startedAt - a.session.startedAt
+		|| (a.session.key ?? a.session.id).localeCompare(b.session.key ?? b.session.id)
+		|| a.session.id.localeCompare(b.session.id));
 	const [today, week, month] = [0, 6, 29].map((daysAgo) =>
 		new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo).getTime()) as [number, number, number];
+	const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
 	const accumulators: Record<SessionScopeId, ScopeAccumulator> = {
 		today: newScope(),
 		week: newScope(),
@@ -296,9 +312,9 @@ export function buildSessionReview(sessions: Iterable<SessionSummary>, now = new
 		if (index < 7) addDerived(accumulators.last7, item);
 		if (index < 30) addDerived(accumulators.last30, item);
 		if (index < 90) addDerived(accumulators.last90, item);
-		if (endedAt >= today) addDerived(accumulators.today, item);
-		if (endedAt >= week) addDerived(accumulators.week, item);
-		if (endedAt >= month) addDerived(accumulators.month, item);
+		if (endedAt >= today && endedAt < tomorrow) addDerived(accumulators.today, item);
+		if (endedAt >= week && endedAt < tomorrow) addDerived(accumulators.week, item);
+		if (endedAt >= month && endedAt < tomorrow) addDerived(accumulators.month, item);
 	}
 	const scopes = Object.fromEntries(
 		SESSION_SCOPES.map((scope) => [scope, finalizeScope(accumulators[scope])]),

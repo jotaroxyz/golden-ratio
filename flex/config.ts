@@ -7,8 +7,16 @@ export type Button = { label: string; url: string };
 
 const bool = (value: unknown, fallback: boolean): boolean => typeof value === "boolean" ? value : fallback;
 const str = (value: unknown, fallback: string, max = Infinity): string => typeof value === "string" ? value.trim().slice(0, max) : fallback;
-const clamp = (value: unknown, min: number, max: number, fallback: number): number =>
-	Number.isFinite(Number(value)) ? Math.min(max, Math.max(min, Math.round(Number(value)))) : fallback;
+const finiteNumber = (value: unknown): number | undefined => {
+	const number = typeof value === "number" ? value
+		: typeof value === "string" && value.trim() !== "" ? Number(value)
+		: Number.NaN;
+	return Number.isFinite(number) ? number : undefined;
+};
+const clamp = (value: unknown, min: number, max: number, fallback: number): number => {
+	const number = finiteNumber(value);
+	return number === undefined ? fallback : Math.min(max, Math.max(min, Math.round(number)));
+};
 
 export const DEFAULT_PRESENCE = {
 	enabled: true,
@@ -64,13 +72,13 @@ export function sanitizePresence(raw: unknown, defaults: PresenceConfig = DEFAUL
 		const url = isRecord(button) && typeof button.url === "string" ? button.url.trim() : "";
 		return label && /^https?:\/\/\S+$/i.test(url) ? [{ label, url: url.slice(0, 512) }] : [];
 	});
-	const activityType = Number(value.activityType);
+	const activityType = finiteNumber(value.activityType);
 	return {
 		enabled: bool(value.enabled, defaults.enabled),
 		clientId: str(value.clientId, defaults.clientId),
 		details: str(value.details, defaults.details, 256),
 		state: str(value.state, defaults.state, 256),
-		activityType: [0, 2, 3, 5].includes(activityType) ? activityType : defaults.activityType,
+		activityType: activityType !== undefined && [0, 2, 3, 5].includes(activityType) ? activityType : defaults.activityType,
 		showElapsed: bool(value.showElapsed, defaults.showElapsed),
 		largeImage: str(value.largeImage, defaults.largeImage, 256),
 		largeText: str(value.largeText, defaults.largeText, 128),
@@ -111,7 +119,7 @@ export const withGeneratedWidgetKey = (config: FlexConfig): FlexConfig => ({
 export function applyConfigPatch(current: FlexConfig, patch: unknown): FlexConfig {
 	const value = isRecord(patch) ? patch : {};
 	return sanitizeConfig({
-		source: current.source,
+		source: value.source === "latest" || value.source === "longest" ? value.source : current.source,
 		presence: value.presence,
 		widget: value.widget,
 		usage: value.usage,
@@ -135,5 +143,5 @@ export function updateFlexConfig(update: (current: FlexConfig) => FlexConfig): P
 }
 
 export async function saveConfig(config: FlexConfig): Promise<void> {
-	await updateSection("flex", () => config);
+	await updateFlexConfig(() => config);
 }

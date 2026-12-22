@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { isolateAgentDir } from "../tests/isolate.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { configPath, readSection } from "../config.ts";
+import { PERSONA_STATE } from "../session.ts";
 import { type PromptInputs } from "../prompt.ts";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
-import agents from "./index.ts";
+import { parsePersona } from "./personas.ts";
+import { pickPersona } from "./picker.ts";
+import agents, { agentsConfigSchema } from "./index.ts";
 
 type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
@@ -113,7 +117,7 @@ test("main persona selection reconciles catalog edits, directory changes, and to
 
 test("a persona that does not narrow tools never restores a stale loadout", async () => {
   const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
-  const branch = [{ type: "custom", customType: "golden-ratio:persona", data: { name: "writer" } }];
+  const branch = [{ type: "custom", customType: "golden-ratio:persona", data: { name: "writer", previousTools: ["read"] } }];
   const events = new EventEmitter();
   const commands = new Map<string, Command>();
   let activeTools = ["read", "bash"];
@@ -143,6 +147,245 @@ test("a persona that does not narrow tools never restores a stale loadout", asyn
     activeTools = ["read"];
     await commands.get("persona")!.handler("", ctx);
     assert.deepEqual(activeTools, ["read"], "reloading the catalog must not re-enable tools the user disabled");
+  } finally {
+    await restore();
+  }
+});
+
+
+function hasControl(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function makeHarness(root: string, branch: unknown[], initialTools = ["read", "bash", "delegate"]) {
+  const events = new EventEmitter();
+  const commands = new Map<string, Command>();
+  const entries: { customType: string; data: unknown }[] = [];
+  const notifications: string[] = [];
+  const statuses = new Map<string, string>();
+  let activeTools = [...initialTools];
+  let registeredTool: Tool | undefined;
+  let selector: ((labels: string[]) => string | undefined) | undefined;
+  const pi = {
+    events,
+    on: events.on.bind(events),
+    registerCommand: (name: string, command: Command) => commands.set(name, command),
+    registerTool: (tool: Tool) => { registeredTool = tool; },
+    appendEntry: (customType: string, data: unknown) => entries.push({ customType, data }),
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (tools: string[]) => { activeTools = [...tools]; },
+    getSettings: () => ({}),
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    cwd: root,
+    mode: "rpc",
+    hasUI: true,
+    ui: {
+      notify: (message: string) => { notifications.push(message); },
+      setStatus: (key: string, value: string) => { statuses.set(key, value); },
+      select: async (_title: string, labels: string[]) => selector?.(labels),
+      input: async () => undefined,
+    },
+    sessionManager: { getBranch: () => branch },
+  } as unknown as ExtensionContext & ExtensionCommandContext;
+  agents(pi);
+  const settings: SettingsItem[] = [];
+  events.emit(SETTINGS, settings);
+  const before = events.listeners("before_agent_start")[0] as (event: { systemPromptOptions: PromptInputs }, context: ExtensionContext) => void;
+  const toolCall = events.listeners("tool_call")[0] as (event: { toolName: string; input: unknown }) => { block: boolean; reason: string } | undefined;
+  return {
+    ctx, commands, entries, notifications, statuses, settings,
+    get active() { return [...activeTools]; },
+    set active(tools: string[]) { activeTools = [...tools]; },
+    get tool() { return registeredTool; },
+    set select(fn: ((labels: string[]) => string | undefined) | undefined) { selector = fn; },
+    start: () => (events.listeners("session_start")[0] as (event: unknown, context: ExtensionContext) => Promise<void>)({ reason: "startup" }, ctx),
+    tree: () => (events.listeners("session_tree")[0] as (event: unknown, context: ExtensionContext) => Promise<void>)({}, ctx),
+    prompt: () => {
+      const options = { sections: {}, selectedTools: [...activeTools] } as unknown as PromptInputs;
+      before({ systemPromptOptions: options }, ctx);
+      return options;
+    },
+    toolCall: (toolName: string, input: Record<string, unknown>) => toolCall({ toolName, input }),
+  };
+}
+
+test("default restricted persona keeps one baseline across reload and session_tree", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
+  try {
+    await mkdir(join(root, "agents"));
+    await writeFile(join(root, "agents", "writer.md"), personaFile("WRITER", "read"));
+    await mkdir(join(root, "golden-ratio"));
+    await writeFile(configPath(), JSON.stringify({ agents: { default: "writer" } }));
+    const h = makeHarness(root, []);
+    await h.start();
+    assert.deepEqual(h.active, ["read"]);
+    await h.tree();
+    assert.deepEqual(h.active, ["read"], "re-applying the same persona must not recapture the narrowed loadout");
+    await h.commands.get("persona")!.handler("none", h.ctx);
+    assert.deepEqual(h.active, ["read", "bash", "delegate"]);
+  } finally {
+    await restore();
+  }
+});
+
+test("branch navigation restores the host baseline and ignores stale persisted tool snapshots", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
+  try {
+    await mkdir(join(root, "agents"));
+    await writeFile(join(root, "agents", "writer.md"), personaFile("WRITER", "read"));
+    await writeFile(join(root, "agents", "free.md"), personaFile("FREE"));
+    const branch: unknown[] = [{ type: "custom", customType: PERSONA_STATE, data: { name: "writer", previousTools: ["only-stale"] } }];
+    const h = makeHarness(root, branch);
+    await h.start();
+    assert.deepEqual(h.active, ["read"]);
+    branch.length = 0;
+    await h.tree();
+    assert.deepEqual(h.active, ["read", "bash", "delegate"], "leaving a persona branch must restore the session baseline");
+    assert.equal(h.prompt().sections["golden_ratio_persona"], undefined);
+    branch.push({ type: "custom", customType: PERSONA_STATE, data: { name: "free", previousTools: ["only-stale"] } });
+    await h.tree();
+    assert.deepEqual(h.active, ["read", "bash", "delegate"], "an unrestricted persona must not replay a persisted snapshot");
+    assert.match(h.prompt().sections["golden_ratio_persona"]!, /FREE/);
+    branch.push({ type: "custom", customType: PERSONA_STATE, data: { name: "writer" } });
+    await h.tree();
+    assert.deepEqual(h.active, ["read"]);
+    branch.push({ type: "custom", customType: PERSONA_STATE, data: { name: "free" } });
+    await h.tree();
+    assert.deepEqual(h.active, ["read", "bash", "delegate"]);
+  } finally {
+    await restore();
+  }
+});
+
+test("failed config or catalog discovery still restores branch state fail-closed with sanitized display text", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
+  try {
+    await writeFile(join(root, "agents"), "not a directory");
+    await mkdir(join(root, "golden-ratio"));
+    await writeFile(configPath(), "{not json");
+    const payload = "writer \x1b]52;c;ZXZpbA==\x07";
+    const branch = [{ type: "custom", customType: PERSONA_STATE, data: { name: payload } }];
+    const h = makeHarness(root, branch);
+    await h.start();
+    assert.deepEqual(h.active, []);
+    assert.throws(() => h.prompt(), /main persona is unavailable/);
+    assert.match(h.toolCall("read", {})?.reason ?? "", /unavailable/);
+    assert.ok(h.notifications.some((message) => message.includes("main persona is unavailable")));
+    for (const message of h.notifications) assert.ok(!hasControl(message), JSON.stringify(message));
+    const status = h.statuses.get(PERSONA_STATE) ?? "";
+    assert.ok(!hasControl(status), JSON.stringify(status));
+  } finally {
+    await restore();
+  }
+});
+
+test("session_tree rediscovers the persona catalog before restoring branch state", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
+  try {
+    await mkdir(join(root, "agents"));
+    await writeFile(join(root, "agents", "writer.md"), personaFile("OLD_PROMPT", "read bash"));
+    const branch = [{ type: "custom", customType: PERSONA_STATE, data: { name: "writer" } }];
+    const h = makeHarness(root, branch);
+    await h.start();
+    assert.deepEqual(h.active, ["read", "bash"]);
+    assert.match(h.prompt().sections["golden_ratio_persona"]!, /OLD_PROMPT/);
+    await writeFile(join(root, "agents", "writer.md"), personaFile("NEW_PROMPT_TIGHTENED", "read"));
+    await h.tree();
+    assert.deepEqual(h.active, ["read"]);
+    assert.match(h.prompt().sections["golden_ratio_persona"]!, /NEW_PROMPT_TIGHTENED/);
+    await writeFile(join(root, "agents", "fresh.md"), personaFile("FRESH_PERSONA"));
+    branch.push({ type: "custom", customType: PERSONA_STATE, data: { name: "fresh" } });
+    await h.tree();
+    assert.ok(!h.notifications.some((message) => message.includes("unavailable")));
+    assert.match(h.prompt().sections["golden_ratio_persona"]!, /FRESH_PERSONA/);
+  } finally {
+    await restore();
+  }
+});
+
+test("the production persona path recovers after a permission fix", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
+  try {
+    await mkdir(join(root, "agents"));
+    const file = join(root, "agents", "writer.md");
+    await writeFile(file, personaFile("WRITER"));
+    await chmod(file, 0o000);
+    const h = makeHarness(root, []);
+    await h.start();
+    assert.ok(h.notifications.some((message) => message.includes("EACCES")));
+    await chmod(file, 0o644);
+    const count = h.notifications.length;
+    await h.commands.get("persona")!.handler("", h.ctx);
+    assert.equal(h.notifications.length, count, "a recovered file must not replay the cached error");
+    await h.commands.get("persona")!.handler("writer", h.ctx);
+    assert.equal(h.notifications.length, count);
+    assert.match(h.prompt().sections["golden_ratio_persona"]!, /WRITER/);
+  } finally {
+    await restore();
+  }
+});
+
+test("persona picker maps selections by identity even when display labels collide", async () => {
+  const none = parsePersona("(none)", "");
+  const alice = { ...parsePersona("alice", "---\ndescription: fast\n---\n"), description: "fast" };
+  const aliceDash = parsePersona("alice — fast", "");
+  let labels: string[] = [];
+  let choose = 1;
+  const ctx = {
+    mode: "rpc",
+    ui: { select: async (_title: string, offered: string[]) => { labels = offered; return offered[choose]; } },
+  } as unknown as ExtensionCommandContext;
+  assert.equal(await pickPersona(ctx, [none]), "(none)");
+  choose = 0;
+  assert.equal(await pickPersona(ctx, [none]), "");
+  choose = 2;
+  assert.equal(await pickPersona(ctx, [alice, aliceDash]), "alice — fast");
+  assert.equal(new Set(labels).size, labels.length);
+});
+
+test("agents config accepts the legacy default alias and settings keep session and default persona actions distinct", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
+  try {
+    assert.deepEqual(agentsConfigSchema.parse({ default: "writer" }), { directory: undefined, persona: "writer" });
+    assert.deepEqual(agentsConfigSchema.parse({ persona: "a", default: "b" }), { directory: undefined, persona: "a" });
+    await mkdir(join(root, "agents"));
+    await writeFile(join(root, "agents", "writer.md"), personaFile("WRITER", "read"));
+    const h = makeHarness(root, []);
+    h.select = (offered) => offered.find((label) => label.startsWith("writer"));
+    const personaSetting = h.settings.find((item) => item.id === "agents.persona");
+    const defaultSetting = h.settings.find((item) => item.id === "agents.default");
+    assert.ok(personaSetting);
+    assert.ok(defaultSetting);
+    await personaSetting.open(h.ctx);
+    assert.deepEqual(h.active, ["read"]);
+    assert.equal((await readSection("agents")).persona, undefined, "the session persona setting must not write config");
+    await defaultSetting.open(h.ctx);
+    assert.equal((await readSection("agents")).persona, "writer", "the default persona setting writes agents.persona");
+  } finally {
+    await restore();
+  }
+});
+
+test("delegate renderers strip terminal controls from ids, personas, and output", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-");
+  try {
+    const h = makeHarness(root, []);
+    const theme = { fg: (_color: string, text: string) => text };
+    const rendered = h.tool as unknown as {
+      renderCall(args: unknown, theme: unknown, context: unknown): unknown;
+      renderResult(result: unknown, options: unknown, theme: unknown, context: unknown): unknown;
+    };
+    const text = (component: unknown) => (component as { render(width: number): readonly string[] }).render(80).join("\n");
+    assert.ok(!hasControl(text(rendered.renderCall({ tasks: [{ id: "a\x1b]52;c;ZXZpbA==\x07" }] }, theme, {}))));
+    const details = { results: [{ id: "c\x1b[2J", persona: "p\x1b]52;c;ZXZpbA==\x07", status: "error", output: "", sessionFile: "" }] };
+    const result = { content: [{ type: "text", text: "out \x1b]52;c;ZXZpbA==\x07 tail" }], details };
+    assert.ok(!hasControl(text(rendered.renderResult(result, { expanded: false }, theme, {}))));
+    assert.ok(!hasControl(text(rendered.renderResult(result, { expanded: true }, theme, {}))));
   } finally {
     await restore();
   }

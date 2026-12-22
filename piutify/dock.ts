@@ -34,9 +34,10 @@ export function installCompactDock(tui: TUI, sidebar?: CompactSidebar): () => vo
   if (mode === "fullscreen" && (!editor || !layoutEntryCompressible(editor))) throw unsupported();
   const minSizes = new Map<StackEntry, () => void>();
   const compactEditor = (entry: StackEntry) => {
+    if (minSizes.has(entry)) return;
     const restore = compressLayoutEntry(entry);
     if (!restore) throw unsupported();
-    if (!minSizes.has(entry)) minSizes.set(entry, restore);
+    minSizes.set(entry, restore);
   };
   const state: { source?: readonly string[]; compact: readonly string[] } = { compact: [] };
   interface CompositeCache {
@@ -133,32 +134,52 @@ export function installCompactDock(tui: TUI, sidebar?: CompactSidebar): () => vo
       return wrapper;
     });
   } catch (error) {
-    unwatchRender();
+    bestEffort(unwatchRender);
     throw error;
   }
 
-  const restoreAbove = patchComponentMethods(above, {
-    render: (render) => (width) => {
-      const lines = render.call(above, width);
-      return attempt(() => {
-        if (!hasLeadingSpacer(above, width)) return lines;
-        if (lines !== state.source) Object.assign(state, { source: lines, compact: lines.slice(1) });
-        return state.compact;
-      }, lines);
-    },
-    handleMouse: (handleMouse) => (event) => {
-      try {
-        if (event.y < 0 || event.y >= event.height) return undefined;
-        const offset = hasLeadingSpacer(above, event.width) ? 1 : 0;
-        return handleMouse.call(above, { ...event, y: event.y + offset, height: event.height + offset });
-      } catch {
-        return attempt(() => handleMouse.call(above, event), undefined);
-      }
-    },
-  }, unsupported);
-
-  if (editor) compactEditor(editor);
-  if (sidebar && isViewportTUI(tui) && isStackRoot(nativeRoot)) tui.setLayoutRoot(nativeRoot);
+  const restoreRoots = (): void => {
+    for (const ref of mountedRefs) {
+      const mounted = ref.deref();
+      const root = mounted && roots.get(mounted);
+      if (!mounted || !root) continue;
+      bestEffort(() => layoutRoot(mounted) === root.wrapper ? mounted.setLayoutRoot(root.native) : undefined);
+    }
+    mountedRefs.clear();
+  };
+  let restoreAbove: (() => void) | undefined;
+  try {
+    restoreAbove = patchComponentMethods(above, {
+      render: (render) => (width) => {
+        const lines = render.call(above, width);
+        return attempt(() => {
+          if (!hasLeadingSpacer(above, width)) return lines;
+          if (lines !== state.source) Object.assign(state, { source: lines, compact: lines.slice(1) });
+          return state.compact;
+        }, lines);
+      },
+      handleMouse: (handleMouse) => (event) => {
+        try {
+          if (event.y < 0 || event.y >= event.height) return undefined;
+          const offset = hasLeadingSpacer(above, event.width) ? 1 : 0;
+          return handleMouse.call(above, { ...event, y: event.y + offset, height: event.height + offset });
+        } catch {
+          return attempt(() => handleMouse.call(above, event), undefined);
+        }
+      },
+    }, unsupported);
+    if (editor) compactEditor(editor);
+    if (sidebar && isViewportTUI(tui) && isStackRoot(nativeRoot)) tui.setLayoutRoot(nativeRoot);
+  } catch (error) {
+    bestEffort(unwatchMount);
+    bestEffort(unwatchRender);
+    restoreRoots();
+    cache = undefined;
+    bestEffort(() => restoreAbove?.());
+    bestEfforts([...minSizes.values()]);
+    minSizes.clear();
+    throw error;
+  }
   bestEffort(() => tui.requestRender()); // a stopped renderer cannot block installation cleanup.
   let restored = false;
   return () => {
@@ -166,13 +187,7 @@ export function installCompactDock(tui: TUI, sidebar?: CompactSidebar): () => vo
     restored = true;
     bestEffort(unwatchMount); // keep releasing the remaining seams.
     bestEffort(unwatchRender); // keep releasing the remaining seams.
-    for (const ref of mountedRefs) {
-      const mounted = ref.deref();
-      const root = mounted && roots.get(mounted);
-      if (!mounted || !root) continue;
-      bestEffort(() => layoutRoot(mounted) === root.wrapper ? mounted.setLayoutRoot(root.native) : undefined); // continue restoring other mounted roots.
-    }
-    mountedRefs.clear();
+    restoreRoots();
     cache = undefined;
     bestEffort(restoreAbove); // keep releasing the remaining seams.
     bestEfforts([...minSizes.values()]); // keep restoring the remaining layout entries.

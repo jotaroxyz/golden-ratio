@@ -6,6 +6,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text, stripTerminalSequences, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { registerToolReceipts } from "../piutify/tools.ts";
+import { collectToolLabels } from "../tool-labels.ts";
 import { collectShellReceipts, registerShellEditCounts } from "./shell-receipts.ts";
 
 initTheme("dark");
@@ -46,6 +47,7 @@ function fixture(previews = true, shellFirst = false) {
   return {
     state,
     receiptFor: collectShellReceipts(api),
+    labelFor: collectToolLabels(api),
     row(name: "bash" | "powershell", args: { command: string }, native?: ToolRenderers) {
       const base = native ?? (name === "bash" ? createBashToolDefinition(process.cwd()) : createPowerShellToolDefinition(process.cwd())) as ToolRenderers;
       const renderers = resolvers[0]!(name, () => base);
@@ -206,5 +208,23 @@ test("shell edit inference exposes structured receipts and ignores registration 
     tool.setArgsComplete();
     tool.updateResult(result());
     assert.match(plain(tool), /✓ edit src\/a\.py ≈ \+2 -1 · via bash/);
+  }
+});
+
+
+test("alias-shaped shell arguments produce receipts and labels", () => {
+  const f = fixture();
+  for (const [name, args] of [
+    ["bash", { cmd: "echo first > a.txt" }],
+    ["powershell", { script: "echo first > a.txt", timeout_seconds: "5" }],
+  ] as const) {
+    const receipt = f.receiptFor(name, args);
+    assert.equal(receipt?.kind, "edit");
+    assert.equal(receipt.path, "a.txt");
+    assert.equal(receipt.added, 1);
+    assert.deepEqual(f.labelFor(name, args), {
+      name: "edit",
+      detail: `a.txt ≈ +1 · via ${name}`,
+    });
   }
 });

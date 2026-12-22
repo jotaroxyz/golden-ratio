@@ -575,3 +575,44 @@ test("auto-resume is off by default, persisted, and resumes every failed run whi
   await restarted.shutdown();
   assert.deepEqual(f.notifications, []);
 });
+
+
+test("an unreadable config fails closed for every qol feature on session_start", async (t) => {
+  const f = fixture(t, { qol: qolConfig({ autoResume: true, repeatGuard: true }) });
+  const runtime = f.runtime();
+  await runtime.start();
+  assert.notEqual(CustomEditor.prototype.addToHistory, f.original.add);
+  assert.equal(runtime.labelFor("bash", Object.freeze({ command: "echo first > a.txt" }))?.name, "edit");
+  const fail = async () => {
+    await runtime.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "error" } });
+    await runtime.emit("agent_settled", { type: "agent_settled", aborted: false });
+  };
+  await fail();
+  assert.equal(f.sent.length, 1, "auto-resume is on before the config becomes unreadable");
+  writeFileSync(f.configPath, "{ invalid json");
+  f.notifications.length = 0;
+  await runtime.start("new");
+  assert.equal(f.notifications.length, 1);
+  assert.match(f.notifications[0]!.message, /^qol: /);
+  assert.equal(prototypeState().add, f.original.add, "history is torn down when config fails closed");
+  assert.equal(runtime.labelFor("bash", Object.freeze({ command: "echo first > a.txt" })), undefined);
+  assert.match(runtime.settings().find((entry) => entry.id === "qol.autoResume")!.label, /off$/);
+  assert.match(runtime.settings().find((entry) => entry.id === "qol.repeatGuard")!.label, /off$/);
+  await fail();
+  assert.equal(f.sent.length, 1, "auto-resume stays off while config is unreadable");
+  await runtime.shutdown();
+});
+
+test("qol feature decisions follow external config edits without a session_start", async (t) => {
+  const f = fixture(t, { qol: qolConfig({ history: false, shellEdits: false, repeatGuard: false }) });
+  const runtime = f.runtime();
+  await runtime.start();
+  const args = Object.freeze({ command: "echo first > a.txt" });
+  assert.equal(runtime.labelFor("bash", args), undefined);
+  assert.match(runtime.settings().find((entry) => entry.id === "qol.shellEdits")!.label, /off$/);
+  writeFileSync(f.configPath, JSON.stringify({ qol: qolConfig({ history: false, shellEdits: true, repeatGuard: true }) }));
+  assert.equal(runtime.labelFor("bash", args)?.name, "edit");
+  assert.match(runtime.settings().find((entry) => entry.id === "qol.shellEdits")!.label, /on$/);
+  assert.match(runtime.settings().find((entry) => entry.id === "qol.repeatGuard")!.label, /on$/);
+  await runtime.shutdown();
+});

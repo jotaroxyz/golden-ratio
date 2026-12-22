@@ -20,6 +20,8 @@ const user = (id: string, parentId: string | null, content: string) => entry(id,
 
 interface HarnessOptions {
   copy?: (text: string) => Promise<void>;
+  keys?: KeybindingsManager;
+  afterInput?: (component: Component, input: string) => void;
 }
 
 function menuHarness(entries: unknown[], inputs: string[], options: HarnessOptions = {}) {
@@ -27,6 +29,7 @@ function menuHarness(entries: unknown[], inputs: string[], options: HarnessOptio
   const copied: string[] = [];
   let rendered: string[] = [];
   let customCalls = 0;
+  const activeKeys = options.keys ?? keybindings;
   const ctx = {
     mode: "tui",
     sessionManager: {
@@ -44,15 +47,18 @@ function menuHarness(entries: unknown[], inputs: string[], options: HarnessOptio
           italic: (text: string) => text,
         } as unknown as Theme;
         return new Promise<void>((resolve) => {
-          const component = factory(tui, theme, keybindings, () => resolve());
+          const component = factory(tui, theme, activeKeys, () => resolve());
           rendered = component.render(100).map(stripTerminalSequences);
-          for (const input of inputs) component.handleInput?.(input);
+          for (const input of inputs) {
+            component.handleInput?.(input);
+            options.afterInput?.(component, input);
+          }
         });
       },
     },
   } as unknown as ExtensionContext;
   const copy = options.copy ?? (async (text: string) => { copied.push(text); });
-  return { ctx, notifications, copied, copy, rendered: () => rendered, customCalls: () => customCalls };
+  return { ctx, notifications, copied, copy, rendered: () => rendered, customCalls: () => customCalls, activeKeys };
 }
 
 test("copyable messages collect user prompts and assistant text, skipping tools and empty content", () => {
@@ -181,5 +187,41 @@ test("installed /copy keeps the hotkey selection path on the native handler and 
     assert.equal(Object.getOwnPropertyDescriptor(InteractiveMode.prototype, key)?.value, native);
   } finally {
     Object.defineProperty(InteractiveMode.prototype, key, original);
+  }
+});
+
+test("bare shifted-letter keys search messages instead of being swallowed as tree actions", async () => {
+  const entries = [user("u1", null, "Lima alpha"), user("u2", "u1", "Tango beta")];
+  for (const [key, query] of [["L", "L"], ["T", "T"]] as const) {
+    const snapshots: string[][] = [];
+    const harness = menuHarness(entries, [key, "\x1b", "\x1b"], {
+      afterInput: (component) => { snapshots.push(component.render(100).map(stripTerminalSequences)); },
+    });
+    await openCopyMenu(harness.ctx, harness.copy);
+    const searchLines = snapshots[0]!;
+    assert.ok(searchLines.some((line) => line.includes(`Type to search: ${query}`)), `${key} starts a search query`);
+    assert.ok(searchLines.some((line) => line.includes("(1/1)")), `${key} filters the message list`);
+    assert.deepEqual(harness.copied, []);
+  }
+});
+
+test("core navigation and confirm win over rebound hidden tree actions", async () => {
+  const custom = new KeybindingsManager({
+    "app.tree.editLabel": "up",
+    "app.tree.toggleLabelTimestamp": "enter",
+  } as never);
+  setKeybindings(custom);
+  try {
+    const entries = [
+      user("u1", null, "first prompt"),
+      entry("a1", "u1", "assistant", [{ type: "text", text: "first answer" }]),
+      user("u2", "a1", "second prompt"),
+    ];
+    const harness = menuHarness(entries, ["\x1b[A", "\r"], { keys: custom });
+    await openCopyMenu(harness.ctx, harness.copy);
+    assert.deepEqual(harness.copied, ["first answer"], "up moves and enter confirms even when tree actions claim those keys");
+    assert.deepEqual(harness.notifications, [{ message: "copied assistant message", type: "info" }]);
+  } finally {
+    setKeybindings(keybindings);
   }
 });

@@ -8,7 +8,12 @@ export class PromptValidationError extends Error {}
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const invalid = (/** @type {string} */ message) => { throw new PromptValidationError(message); };
 const textOf = (/** @type {unknown} */ value, /** @type {string} */ field) => typeof value === "string" ? value : invalid(`${field} must be a string`);
-const namedOf = (/** @type {unknown} */ value, /** @type {string} */ field) => typeof value === "string" && value.trim() ? value : invalid(`${field} must be a nonempty string`);
+const controlCharacters = /[\x00-\x1f\x7f]/;
+const namedOf = (/** @type {unknown} */ value, /** @type {string} */ field) => {
+  if (typeof value !== "string" || !value.trim()) invalid(`${field} must be a nonempty string`);
+  if (controlCharacters.test(/** @type {string} */ (value))) invalid(`${field} must not contain control characters`);
+  return /** @type {string} */ (value);
+};
 const boolOf = (/** @type {unknown} */ value, /** @type {string} */ field) => typeof value === "boolean" ? value : invalid(`${field} must be a boolean`);
 const listOf = (/** @type {unknown} */ value, /** @type {string} */ message, /** @type {boolean} */ nonempty = false) => Array.isArray(value) && (!nonempty || value.length) ? value : invalid(message);
 /** @template T @param {T[]} items @param {string} message @param {(item: T) => unknown} [key] @returns {T[]} */
@@ -51,8 +56,9 @@ export function parseConfig(/** @type {unknown} */ value) {
 export function migrateConfig(/** @type {unknown} */ section) {
   const data = object(section) ? section : invalid("invalid system-prompt configuration");
   if (data.version !== undefined) return parseConfig(data);
-  const enabled = boolOf(data.enabled ?? false, "enabled");
-  const profile = /** @type {PromptProfile} */ (data.prompt !== undefined && data.prompt !== null ? { ...newProfile(), mode: "raw", raw: textOf(data.prompt, "prompt") }
+  const enabled = data.enabled === undefined ? false : boolOf(data.enabled, "enabled");
+  const prompt = data.prompt === undefined ? undefined : textOf(data.prompt, "prompt");
+  const profile = /** @type {PromptProfile} */ (prompt !== undefined ? { ...newProfile(), mode: "raw", raw: prompt }
     : enabled ? invalid("an enabled legacy configuration requires prompt text") : newProfile());
   return /** @type {PromptConfig} */ ({ version: 2, enabled, active: profile.id, profiles: [profile] });
 }
@@ -89,10 +95,89 @@ function buildRules(tools, toolGuidelines, promptGuidelines) {
 
 const skillUsage = /Use the read tool to load a skill's file when the task matches its description\.|Use bash to load a skill's file when the task matches its description\.|Load a skill's file when the task matches its description\./;
 
+const nativeToolsBody = (/** @type {string[]} */ tools, /** @type {Record<string, string>} */ snippets) => {
+  const visible = tools.filter((name) => Boolean(snippets[name]));
+  const body = visible.length > 0 ? visible.map((name) => `- ${name}: ${snippets[name]}`).join("\n") : "(none)";
+  return `<tools>\n${body}\n\nAdditional tools may be available.\n</tools>`;
+};
+const nativeRulesBody = (/** @type {string[]} */ tools, /** @type {Record<string, string[]>} */ toolGuidelines, /** @type {string[]} */ promptGuidelines) =>
+  `<rules>\n${buildRules(tools, toolGuidelines, promptGuidelines)}\n</rules>`;
+/** @param {PromptSource} source @param {PromptSnapshot} snapshot */
+const isNativeSource = (source, snapshot) => {
+  if (source.kind === "pi") return true;
+  if (source.kind !== undefined) return false;
+  // Legacy snapshots may lack provenance; only rewrite text matching the canonical generated form.
+  if (source.id === "tools") {
+    if (snapshot.toolSnippets) return source.text === nativeToolsBody(snapshot.tools, snapshot.toolSnippets);
+    const sameNames = (/** @type {string[]} */ names) => names.length === snapshot.tools.length
+      && new Set(names).size === names.length && names.every((name) => snapshot.tools.includes(name));
+    const compact = /^tools:\s*([^\n]*)$/.exec(source.text);
+    if (compact) return sameNames((compact[1] ?? "").split(",").map((name) => name.trim()).filter(Boolean));
+    if (source.text.startsWith("<tools>\n") && source.text.endsWith("\n\nAdditional tools may be available.\n</tools>")) {
+      const body = source.text.slice("<tools>\n".length, -"\n\nAdditional tools may be available.\n</tools>".length);
+      return body === "(none)" || (body.split("\n").every((line) => /^- [^:]+: /.test(line))
+        && sameNames(body.split("\n").map((line) => /^- ([^:]+): /.exec(line)?.[1] ?? "")));
+    }
+    return false;
+  }
+  if (source.id === "rules") return snapshot.toolGuidelines !== undefined
+    && source.text === nativeRulesBody(snapshot.tools, snapshot.toolGuidelines, snapshot.promptGuidelines ?? []);
+  if (source.id === "skills") return skillUsage.test(source.text)
+    && (source.text.includes("<available_skills>") || source.text.startsWith("The following skills provide specialized instructions"));
+  return false;
+};
+
+const bashCapabilityLine = "bash accepts only these vetted commands:";
+const capabilityLine = /^(?:allowed tools: .*\.|no tools are allowed\.|bash accepts only these vetted commands:.*)$/;
+/** @param {string} text @param {string[]} tools */
+function filterPersonaCapabilities(text, tools) {
+  const allowedToolNames = new Set(tools);
+  const openTag = "<golden_ratio_persona>\n";
+  const closeTag = "\n</golden_ratio_persona>";
+  const wrapped = text.startsWith(openTag) && text.endsWith(closeTag);
+  const body = wrapped ? text.slice(openTag.length, -closeTag.length) : text;
+  const lines = body.split("\n");
+  const note = "you are a subagent. complete the assigned task without delegating to other agents.";
+  let end = lines.length;
+  if (end >= 2 && lines[end - 1] === note && lines[end - 2] === "") end -= 2;
+  let start = end;
+  while (start > 0 && capabilityLine.test(lines[start - 1] ?? "")) start--;
+  if (start === end || (start > 0 && lines[start - 1] !== "")) return text;
+  let changed = false;
+  const mapped = lines.slice(start, end).flatMap((line) => {
+    const match = /^allowed tools: (.*)\.$/.exec(line);
+    if (match) {
+      const allowed = (match[1] ?? "").split(",").map((name) => name.trim()).filter(Boolean).filter((name) => allowedToolNames.has(name));
+      const next = allowed.length > 0 ? `allowed tools: ${allowed.join(", ")}.` : "no tools are allowed.";
+      if (next !== line) changed = true;
+      return [next];
+    }
+    if (line.startsWith(bashCapabilityLine) && !allowedToolNames.has("bash")) {
+      changed = true;
+      return [];
+    }
+    return [line];
+  });
+  if (!changed) return text;
+  const prefix = start > 0 ? lines.slice(0, start - 1) : [];
+  const tail = lines.slice(end);
+  const parts = [];
+  if (prefix.length > 0) parts.push(prefix.join("\n"));
+  if (mapped.length > 0) parts.push(mapped.join("\n"));
+  if (tail.length > 0) {
+    const tailText = tail.join("\n").replace(/^\n/, "");
+    if (tailText.length > 0) parts.push(tailText);
+  }
+  const filtered = parts.join("\n\n");
+  return wrapped ? `${openTag}${filtered}${closeTag}` : filtered;
+}
+
 /** @param {PromptProfile} profile @param {PromptSnapshot} snapshot @returns {{ snapshot: PromptSnapshot, tools: string[] }} */
 function effectiveSnapshot(profile, snapshot) {
-  const disabled = new Set((profile.disabledTools ?? []).filter((name) => snapshot.tools.includes(name)));
-  if (disabled.size === 0) return { snapshot, tools: snapshot.tools };
+  const requested = new Set(profile.disabledTools ?? []);
+  const disabled = new Set([...requested].filter((name) => snapshot.tools.includes(name)));
+  const suppressedSubagents = requested.has("delegate") && snapshot.sources.some((source) => source.id === "golden_ratio_subagents");
+  if (disabled.size === 0 && !suppressedSubagents) return { snapshot, tools: snapshot.tools };
   const tools = snapshot.tools.filter((name) => !disabled.has(name));
   let changed = false;
   /** @param {PromptSource} source @param {string} text */
@@ -101,17 +186,15 @@ function effectiveSnapshot(profile, snapshot) {
     return [{ ...source, text }];
   };
   const sources = snapshot.sources.flatMap((source) => {
-    if (source.id === "golden_ratio_subagents" && disabled.has("delegate")) {
+    if (source.id === "golden_ratio_subagents" && requested.has("delegate")) {
       changed = true;
-      return [];
+      return [{ ...source, suppressedBy: "disabled-tool:delegate" }];
     }
+    if (source.id === "golden_ratio_persona") return mapped(source, filterPersonaCapabilities(source.text, tools));
+    if (!isNativeSource(source, snapshot)) return [source];
     if (source.id === "tools") {
       const snippets = snapshot.toolSnippets;
-      if (snippets) {
-        const visible = tools.filter((name) => Boolean(snippets[name]));
-        const body = visible.length > 0 ? visible.map((name) => `- ${name}: ${snippets[name]}`).join("\n") : "(none)";
-        return mapped(source, `<tools>\n${body}\n\nAdditional tools may be available.\n</tools>`);
-      }
+      if (snippets) return mapped(source, nativeToolsBody(tools, snippets));
       if (/^tools:\s*[^\n]*$/.test(source.text)) return mapped(source, tools.length > 0 ? `tools: ${tools.join(", ")}` : "");
       const text = source.text.split("\n").filter((line) => {
         const match = /^- ([^:]+): /.exec(line);
@@ -120,7 +203,7 @@ function effectiveSnapshot(profile, snapshot) {
       return mapped(source, text);
     }
     if (source.id === "rules" && snapshot.toolGuidelines) {
-      return mapped(source, `<rules>\n${buildRules(tools, snapshot.toolGuidelines, snapshot.promptGuidelines ?? [])}\n</rules>`);
+      return mapped(source, nativeRulesBody(tools, snapshot.toolGuidelines, snapshot.promptGuidelines ?? []));
     }
     if (source.id === "skills") {
       const reader = tools.includes("read") ? "Use the read tool to load a skill's file when the task matches its description."
@@ -131,7 +214,7 @@ function effectiveSnapshot(profile, snapshot) {
     return [source];
   });
   const joinSections = (/** @type {PromptSnapshot["sources"]} */ items) =>
-    items.map((source) => source.text).filter((text) => text.length > 0).join("\n\n");
+    items.filter((source) => !source.suppressedBy).map((source) => source.text).filter((text) => text.length > 0).join("\n\n");
   const defaultPrompt = changed && snapshot.defaultPrompt === joinSections(snapshot.sources) ? joinSections(sources) : snapshot.defaultPrompt;
   return { snapshot: { ...snapshot, sources, defaultPrompt }, tools };
 }
@@ -147,11 +230,14 @@ function resolveBlocksFromEffective(profile, current) {
     ids.add(id);
     return id;
   };
-  const added = profile.includeNew ? current.sources.filter((source) => !used.has(source.id)).map((source) => ({
+  const added = profile.includeNew ? current.sources.filter((source) => !used.has(source.id) && !source.suppressedBy).map((source) => ({
     id: fresh(`native:${source.id}`), name: source.name, source: source.id, enabled: true, text: null })) : [];
   return [...profile.blocks, ...added].map((block) => {
     const source = block.source === null ? undefined : sources.get(block.source);
-    return { ...block, content: block.text ?? source?.text ?? "", live: block.text === null, available: block.source === null || !!source, kind: source?.kind ?? "custom", paths: source?.paths ?? [] };
+    const suppressedBy = source?.suppressedBy;
+    return { ...block, content: block.text ?? (suppressedBy ? "" : source?.text ?? ""), live: block.text === null,
+      available: block.source === null || !!source, suppressed: Boolean(suppressedBy), suppressedBy,
+      kind: source?.kind ?? "custom", paths: source?.paths ?? [] };
   });
 }
 
@@ -170,7 +256,7 @@ export function compose(/** @type {PromptProfile} */ profile, /** @type {PromptS
   const effective = effectiveSnapshot(profile, snapshot);
   const current = effective.snapshot;
   const values = /** @type {Record<string, string>} */ (profile.interpolate ? Object.fromEntries([...Object.entries(current.variables), ["pi", current.defaultPrompt],
-    ...current.sources.map((source) => [`section:${source.id}`, source.text]), ...Object.entries(profile.variables)]) : {});
+    ...current.sources.map((source) => [`section:${source.id}`, source.suppressedBy ? "" : source.text]), ...Object.entries(profile.variables)]) : {});
   const unresolved = /** @type {Set<string>} */ (new Set());
   // Intentionally stricter than the flex template helper: namespaced keys only, no fallback syntax,
   // and unknown placeholders are preserved so warning diagnostics can point at them.
@@ -188,7 +274,7 @@ export function compose(/** @type {PromptProfile} */ profile, /** @type {PromptS
   /** @type {{ tokens: number; characters: number; lines: number; enabled: number; total: number } | undefined} */
   let stats;
   return { prompt, blocks, tools: effective.tools, unresolved: [...unresolved],
-    missing: profile.mode === "raw" ? [] : blocks.filter((block) => block.enabled && block.live && !block.available).map((block) => block.name),
+    missing: profile.mode === "raw" ? [] : blocks.filter((block) => block.enabled && block.live && !block.available && !block.suppressed).map((block) => block.name),
     get stats() {
       const value = (stats ??= { tokens: estimateTokens(prompt), characters: prompt.length, lines: lineCount(prompt),
         enabled: blocks.filter((block) => block.enabled).length, total: blocks.length });
@@ -198,11 +284,75 @@ export function compose(/** @type {PromptProfile} */ profile, /** @type {PromptS
 
 const HTML_ENTITIES = /** @type {Record<string, string>} */ ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" });
 export const escapeHtml = (/** @type {string} */ value) => value.replace(/[&<>"']/g, (character) => HTML_ENTITIES[character] ?? character);
-const highlightLine = (/** @type {string} */ line) => /^#{1,6}\s/.test(line) ? `<span class="syntax-heading">${escapeHtml(line)}</span>`
-  : escapeHtml(line).replace(/(&lt;\/?[\w-]+(?:\s[^&]*?)?&gt;)|(\{\{[^{}\n]+\}\})|(`[^`\n]+`)/g, (match, /** @type {string | undefined} */ tag, /** @type {string | undefined} */ variable) =>
-    `<span class="${tag ? "syntax-tag" : variable ? "syntax-variable" : "syntax-code"}">${match}</span>`);
+/** Find the end of a raw inline tag starting at `<`, honoring quoted attributes; returns -1 when it is not a tag. */
+const matchTagEnd = (/** @type {string} */ line, /** @type {number} */ start) => {
+  let index = start + 1;
+  if (line[index] === "/") index++;
+  const nameStart = index;
+  while (index < line.length && /[\w:.-]/.test(line[index] ?? "")) index++;
+  if (index === nameStart || !/[\s/>]/.test(line[index] ?? "")) return -1;
+  while (index < line.length) {
+    const character = line[index] ?? "";
+    if (character === ">") return index + 1;
+    if (character === "/" || /\s/.test(character)) { index++; continue; }
+    const attributeStart = index;
+    while (index < line.length && !/[\s=/>]/.test(line[index] ?? "")) index++;
+    if (index === attributeStart) return -1;
+    let next = index;
+    while (next < line.length && /\s/.test(line[next] ?? "")) next++;
+    if (line[next] !== "=") { index = next; continue; }
+    next++;
+    while (next < line.length && /\s/.test(line[next] ?? "")) next++;
+    const quote = line[next];
+    if (quote === '"' || quote === "'") {
+      next++;
+      while (next < line.length && line[next] !== quote) next++;
+      if (next >= line.length) return -1;
+      index = next + 1;
+    } else {
+      const valueStart = next;
+      while (next < line.length && !/[\s>]/.test(line[next] ?? "")) next++;
+      if (next === valueStart) return -1;
+      index = next;
+    }
+  }
+  return -1;
+};
+const nextHighlightToken = (/** @type {string} */ line, /** @type {number} */ from) => {
+  for (let index = from; index < line.length; index++) {
+    const character = line[index];
+    if (character === "<") {
+      const end = matchTagEnd(line, index);
+      if (end > 0) return { start: index, end, kind: "syntax-tag" };
+    } else if (character === "{" && line[index + 1] === "{") {
+      const close = line.indexOf("}}", index + 2);
+      if (close > index + 2 && !/[{}]/.test(line.slice(index + 2, close))) return { start: index, end: close + 2, kind: "syntax-variable" };
+    } else if (character === "`") {
+      const close = line.indexOf("`", index + 1);
+      if (close > index + 1) return { start: index, end: close + 1, kind: "syntax-code" };
+    }
+  }
+  return undefined;
+};
+const highlightLine = (/** @type {string} */ line) => {
+  if (/^#{1,6}\s/.test(line)) return `<span class="syntax-heading">${escapeHtml(line)}</span>`;
+  let html = "";
+  let cursor = 0;
+  for (let token = nextHighlightToken(line, 0); token; token = nextHighlightToken(line, cursor)) {
+    html += escapeHtml(line.slice(cursor, token.start));
+    html += `<span class="${token.kind}">${escapeHtml(line.slice(token.start, token.end))}</span>`;
+    cursor = token.end;
+  }
+  return html + escapeHtml(line.slice(cursor));
+};
 export const highlight = (/** @type {string} */ text) => text.includes("\n") ? text.split("\n").map(highlightLine).join("\n") : highlightLine(text);
-const diffOf = (/** @type {DiffLine["type"]} */ type, /** @type {string[]} */ items) => items.map((text) => ({ type, text }));
+const appendLines = (/** @type {DiffLine[]} */ target, /** @type {DiffLine["type"]} */ type, /** @type {string[]} */ items,
+  /** @type {number} */ from = 0, /** @type {number} */ to = items.length) => {
+  for (let index = from; index < to; index++) {
+    const text = items[index];
+    if (text !== undefined) target.push({ type, text });
+  }
+};
 
 export function diffLines(/** @type {string} */ before, /** @type {string} */ after) {
   const a = before === "" ? [] : before.split("\n");
@@ -213,7 +363,8 @@ export function diffLines(/** @type {string} */ before, /** @type {string} */ af
   while (suffix < a.length - start && suffix < b.length - start && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
   const endA = a.length - suffix;
   const endB = b.length - suffix;
-  const result = diffOf("same", a.slice(0, start));
+  const result = /** @type {DiffLine[]} */ ([]);
+  appendLines(result, "same", a, 0, start);
   const n = endA - start;
   const m = endB - start;
   // bound work for unrelated large prompts; common prefixes and suffixes still survive.
@@ -250,11 +401,13 @@ export function diffLines(/** @type {string} */ before, /** @type {string} */ af
         else result.push({ type: "add", text: /** @type {string} */ (b[start + j++]) });
       }
     }
-    result.push(...diffOf("remove", a.slice(start + i, endA)), ...diffOf("add", b.slice(start + j, endB)));
+    appendLines(result, "remove", a, start + i, endA);
+    appendLines(result, "add", b, start + j, endB);
   } else {
-    result.push(...diffOf("remove", a.slice(start, endA)), ...diffOf("add", b.slice(start, endB)));
+    appendLines(result, "remove", a, start, endA);
+    appendLines(result, "add", b, start, endB);
   }
-  result.push(...diffOf("same", a.slice(endA)));
+  appendLines(result, "same", a, endA, a.length);
   return result;
 }
 const serializedValue = (/** @type {unknown} */ value) => JSON.stringify(value);

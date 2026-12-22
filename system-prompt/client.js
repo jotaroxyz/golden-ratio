@@ -1,5 +1,5 @@
 // @ts-check
-/** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Task, DocumentTask } from './client.js' */
+/** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Task, DocumentTask, Failure } from './client.js' */
 /** @import { PromptBlock, PromptDocument } from './model.ts' */
 import { compose, diffLines, DocumentOperations, estimateTokens, highlight, parseConfig, parseProfile, PromptDocumentModel, RequestError, resolveBlocks } from "./engine.js";
 
@@ -19,6 +19,9 @@ const byId = (id) => /** @type {Elements[Id]} */ (win.document.getElementById(id
 const listen = (id, event, handler) => byId(id).addEventListener(event, /** @type {EventListener} */ (handler));
 const copyValue = (/** @type {any} */ value) => win.structuredClone(value);
 const serialized = (/** @type {unknown} */ value) => JSON.stringify(value);
+const normalizeNewlines = (/** @type {string} */ value) => value.replace(/\r\n?/g, "\n");
+const singleLine = (/** @type {string} */ value) => value.replace(/[\r\n]/g, "");
+const controlCharacters = /[\x00-\x1f\x7f]/;
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 /** @param {unknown} value @returns {value is string[]} */
@@ -35,14 +38,44 @@ const accepts = (/** @type {(value: unknown) => unknown} */ parse, /** @type {un
 		return false;
 	}
 };
-/** @param {unknown} value @returns {value is PromptProfile} */
-const validProfile = (value) => accepts(parseProfile, value);
 /** @param {unknown} value @returns {value is PromptConfig} */
 const validConfig = (value) => accepts(parseConfig, value);
+/** @param {unknown} value @returns {PromptConfig} */
+function validatedConfig(value) {
+	const config = parseConfig(value);
+	for (const profile of config.profiles) {
+		if (controlCharacters.test(profile.name)) throw new Error("profile name must not contain control characters");
+		for (const block of profile.blocks) if (controlCharacters.test(block.name)) throw new Error("block name must not contain control characters");
+	}
+	return config;
+}
 
 /** @param {unknown} value @returns {value is PromptDocument} */
 const validDocument = (value) => isObject(value) && validConfig(value.config) && typeof value.revision === "string" && Array.isArray(value.history)
 	&& value.history.every((entry) => hasStrings(entry, ["id", "at", "name"]));
+
+/** @param {PromptProfile} profile @returns {PromptProfile} */
+const normalizeProfile = (profile) => ({ ...profile, name: singleLine(profile.name), raw: normalizeNewlines(profile.raw),
+	blocks: profile.blocks.map((block) => ({ ...block, name: singleLine(block.name), text: block.text === null ? null : normalizeNewlines(block.text) })),
+	variables: Object.fromEntries(Object.entries(profile.variables).map(([key, value]) => [key, singleLine(value)])),
+	disabledTools: [...(profile.disabledTools ?? [])] });
+/** @param {PromptConfig} config @returns {PromptConfig} */
+const normalizeConfig = (config) => ({ ...config, profiles: config.profiles.map(normalizeProfile) });
+/** @param {PromptSnapshot} snapshot @returns {PromptSnapshot} */
+const normalizeSnapshot = (snapshot) => ({ ...snapshot, defaultPrompt: normalizeNewlines(snapshot.defaultPrompt),
+	variables: Object.fromEntries(Object.entries(snapshot.variables).map(([key, value]) => [key, normalizeNewlines(value)])),
+	cwd: singleLine(snapshot.cwd), model: singleLine(snapshot.model), provider: singleLine(snapshot.provider),
+	sources: snapshot.sources.map((source) => ({ ...source, name: singleLine(source.name), text: normalizeNewlines(source.text), paths: source.paths.map(singleLine) })),
+	files: snapshot.files.map((file) => ({ ...file, path: singleLine(file.path), content: normalizeNewlines(file.content) })),
+	skills: snapshot.skills.map((skill) => ({ ...skill, name: singleLine(skill.name), description: normalizeNewlines(skill.description), filePath: singleLine(skill.filePath) })),
+	tools: snapshot.tools.map(singleLine),
+	...(snapshot.toolSnippets ? { toolSnippets: Object.fromEntries(Object.entries(snapshot.toolSnippets).map(([key, value]) => [key, normalizeNewlines(value)])) } : {}),
+	...(snapshot.toolGuidelines ? { toolGuidelines: Object.fromEntries(Object.entries(snapshot.toolGuidelines).map(([key, value]) => [key, value.map(normalizeNewlines)])) } : {}),
+	...(snapshot.promptGuidelines ? { promptGuidelines: snapshot.promptGuidelines.map(normalizeNewlines) } : {}) });
+/** @param {EditorState} state @returns {EditorState} */
+const normalizeState = (state) => ({ ...state, config: normalizeConfig(state.config), snapshot: normalizeSnapshot(state.snapshot) });
+/** @param {PromptDocument} document @returns {PromptDocument} */
+const normalizeDocument = (document) => ({ ...document, config: normalizeConfig(document.config) });
 
 /** @param {unknown} value @returns {value is EditorState} */
 const validState = (value) => isObject(value) && validDocument(value) && isObject(value.snapshot)
@@ -54,13 +87,48 @@ const validState = (value) => isObject(value) && validDocument(value) && isObjec
 	&& Array.isArray(value.snapshot.skills) && value.snapshot.skills.every((skill) => hasStrings(skill, ["name", "description", "filePath"]))
 	&& (value.applied === null || (hasStrings(value.applied, ["at", "prompt"]) && (value.applied.profile === null || typeof value.applied.profile === "string")));
 
-export function literalMatches(/** @type {string} */ text, /** @type {string} */ query, /** @type {boolean} */ sensitive) {
+/** @param {string} text @returns {{ folded: string; starts: number[]; ends: number[] }} */
+function foldText(text) {
+	let folded = "";
+	/** @type {number[]} */
+	const starts = [];
+	/** @type {number[]} */
+	const ends = [];
+	let offset = 0;
+	for (const character of text) {
+		const lower = character.toLowerCase();
+		for (let index = 0; index < lower.length; index++) {
+			starts.push(offset);
+			ends.push(offset + character.length);
+		}
+		folded += lower;
+		offset += character.length;
+	}
+	return { folded, starts, ends };
+}
+
+/** @param {string} text @param {string} query @param {boolean} sensitive @returns {{ start: number; end: number }[]} */
+export function literalRanges(text, query, sensitive) {
 	if (!query) return [];
-	const haystack = sensitive ? text : text.toLowerCase();
-	const needle = sensitive ? query : query.toLowerCase();
-	const matches = [];
-	for (let index = haystack.indexOf(needle); index !== -1; index = haystack.indexOf(needle, index + needle.length)) matches.push(index);
-	return matches;
+	/** @type {{ start: number; end: number }[]} */
+	const ranges = [];
+	if (sensitive) {
+		for (let index = text.indexOf(query); index !== -1; index = text.indexOf(query, index + query.length)) ranges.push({ start: index, end: index + query.length });
+		return ranges;
+	}
+	const haystack = foldText(text);
+	const needle = foldText(query).folded;
+	if (!needle) return ranges;
+	for (let index = haystack.folded.indexOf(needle); index !== -1; index = haystack.folded.indexOf(needle, index + needle.length)) {
+		const start = haystack.starts[index];
+		const end = haystack.ends[index + needle.length - 1];
+		if (start !== undefined && end !== undefined) ranges.push({ start, end });
+	}
+	return ranges;
+}
+
+export function literalMatches(/** @type {string} */ text, /** @type {string} */ query, /** @type {boolean} */ sensitive) {
+	return literalRanges(text, query, sensitive).map((range) => range.start);
 }
 
 export function indentationEdit(/** @type {string} */ text, /** @type {number} */ start, /** @type {number} */ end, /** @type {boolean} */ outdent) {
@@ -89,11 +157,29 @@ function cloneProfile(profile, name = profile.name) {
 
 /** @param {string} text @param {string} filename @param {PromptSnapshot} native @returns {PromptProfile[]} */
 export function importedProfiles(text, filename, native) {
-	if (/\.(?:md|markdown|txt)$/i.test(filename)) return [{ ...createProfile(filename.replace(/\.[^.]+$/, ""), native), mode: "raw", raw: text }];
-	const value = JSON.parse(text);
-	const profiles = validConfig(value) ? value.profiles : validProfile(value) ? [value] : null;
+	const normalized = normalizeNewlines(text);
+	if (/\.(?:md|markdown|txt)$/i.test(filename)) {
+		const name = singleLine(filename.replace(/\.[^.]+$/, "")).trim();
+		if (!name) throw new Error("expected a nonempty profile name");
+		const profile = parseProfile({ ...createProfile(name, native), mode: "raw", raw: normalized });
+		return [normalizeProfile(profile)];
+	}
+	const value = JSON.parse(normalized);
+	/** @type {PromptProfile[] | null} */
+	let profiles = null;
+	if (isObject(value)) {
+		try {
+			profiles = parseConfig(value).profiles;
+		} catch {
+			try {
+				profiles = [parseProfile(value)];
+			} catch {
+				profiles = null;
+			}
+		}
+	}
 	if (!profiles) throw new Error("expected a version 2 config or a complete prompt profile");
-	return profiles.map((profile) => cloneProfile(profile));
+	return profiles.map((profile) => cloneProfile(normalizeProfile(profile)));
 }
 
 /** @template {keyof HTMLElementTagNameMap} Tag
@@ -104,8 +190,13 @@ const node = (tag, options = {}, ...children) => {
 	Object.assign(element.dataset, dataset);
 	for (const [name, value] of Object.entries(attrs)) element.setAttribute(name, value);
 	for (const [event, handler] of Object.entries(on)) element.addEventListener(event, /** @type {EventListener} */ (handler));
-	element.append(...children.map((child) => typeof child === "number" ? String(child) : child));
+	for (const child of children) element.append(typeof child === "number" ? String(child) : child);
 	return element;
+};
+/** @param {Element} element @param {(Node | string)[]} children */
+const setChildren = (element, children) => {
+	element.replaceChildren();
+	for (const child of children) element.append(child);
 };
 /** @param {string} text @param {() => unknown} action @param {import('./client.d.ts').ElementOptions<"button">} [options] */
 const button = (text, action, options = {}) => node("button", { type: "button", on: { click: action }, ...options }, text);
@@ -175,14 +266,47 @@ const fail = (/** @type {string} */ message) => { throw new Error(message); };
 const validated = (value, check, message) => check(value) ? value : fail(message);
 
 const transport = {
-	state: async () => validated(await request("/api/state"), validState, "invalid editor state"),
-	save: async (/** @type {{ config: PromptConfig; revision: string }} */ submitted) => validated(await request("/api/config", { method: "POST", headers: { "Content-Type": "application/json" },
-		body: serialized(submitted) }), validDocument, "invalid save response"),
+	state: async () => normalizeState(validated(await request("/api/state"), validState, "invalid editor state")),
+	save: async (/** @type {{ config: PromptConfig; revision: string }} */ submitted) => {
+		const config = normalizeConfig(validatedConfig(submitted.config));
+		return normalizeDocument(validated(await request("/api/config", { method: "POST", headers: { "Content-Type": "application/json" },
+			body: serialized({ config, revision: submitted.revision }) }), validDocument, "invalid save response"));
+	},
 	history: async (/** @type {string} */ id) =>
-		validated(await request(`/api/history?id=${encodeURIComponent(id)}`).then((result) => isObject(result) ? result.config : null), validConfig, "invalid revision response"),
+		normalizeConfig(validated(await request(`/api/history?id=${encodeURIComponent(id)}`).then((result) => isObject(result) ? result.config : null), validConfig, "invalid revision response")),
 };
 export const model = new PromptDocumentModel();
 export const ops = new DocumentOperations({ model, transport, describeError: (error) => redact(error instanceof Error ? error.message : error), onChange: () => render() });
+
+/** @type {Map<Task, Failure & { seq: number }>} */
+const taskFailures = new Map();
+const taskAttempts = new Map();
+let taskFailureSeq = 0;
+/** @param {Task} task @param {unknown} error @param {(() => unknown) | null} [retry] */
+function reportTaskFailure(task, error, retry = null) {
+	taskFailures.set(task, { task, message: `${task} failed · ${redact(error instanceof Error ? error.message : error)}`, retry, seq: ++taskFailureSeq });
+	render();
+}
+/** @param {Task} task @param {boolean} [redraw] */
+function clearTaskFailure(task, redraw = true) {
+	const cleared = taskFailures.delete(task);
+	if (cleared && redraw) renderChrome();
+	return cleared;
+}
+function currentTaskFailure() {
+	let latest = null;
+	for (const failure of taskFailures.values()) if (!latest || failure.seq > latest.seq) latest = failure;
+	return latest;
+}
+const activeFailure = () => ops.failure ?? currentTaskFailure();
+/** @param {Task} task */
+function startAttempt(task) {
+	const next = (taskAttempts.get(task) ?? 0) + 1;
+	taskAttempts.set(task, next);
+	return next;
+}
+/** @param {Task} task @param {number} attempt */
+const attemptCurrent = (task, attempt) => taskAttempts.get(task) === attempt;
 
 /** @satisfies {[{ tab: ElementId; panel: ElementId; render: () => void }, ...{ tab: ElementId; panel: ElementId; render: () => void }[]]} */
 const inspectorViews = [{ tab: "tab-preview", panel: "panel-preview", render: renderPreview }, { tab: "tab-changes", panel: "panel-changes", render: renderDiff },
@@ -192,8 +316,9 @@ let inspection = inspectorViews[0];
 export let composition;
 
 // Inspector and editor UI state (document state lives in model/ops above).
-const ui = { editorKey: "", editorText: "", draggedId: "", dialogAction: /** @type {((value: string) => unknown) | null} */ (null),
-	matches: /** @type {number[]} */ ([]), selections: /** @type {Map<string, string | undefined>} */ (new Map()) };
+const ui = { editorKey: "", editorText: "", editorSource: "", draggedId: "", dialogAction: /** @type {((value: string) => unknown) | null} */ (null),
+	matches: /** @type {{ start: number; end: number }[]} */ ([]), selections: /** @type {Map<string, string | undefined>} */ (new Map()) };
+let pendingOwnerId = "";
 const activeProfile = () => /** @type {PromptProfile} */ (model.draft.profiles.find((profile) => profile.id === model.draft.active));
 const currentBlock = () => composition?.blocks.find((block) => block.id === ui.selections.get(model.draft.active)) ?? composition?.blocks[0] ?? null;
 /** @type {{ generation: number; revision: string; loaded: boolean; history: unknown; undo: number; redo: number; conflict: boolean; changed: boolean; dirty: boolean } | null} */
@@ -217,11 +342,18 @@ function currentComposition() {
 	return value;
 }
 const showsComposition = () => model.draft.enabled || dirtyState().changed;
-const displayedPrompt = () => byId("prompt-view").value === "sent" ? model.applied?.prompt ?? "" : showsComposition() ? composition.prompt : model.snapshot.defaultPrompt;
+function sentView() {
+	const view = byId("prompt-view");
+	if (view.value === "sent" && !model.applied) set("prompt-view", "value", "live");
+	return view.value === "sent";
+}
+const displayedPrompt = () => sentView() ? model.applied?.prompt ?? "" : showsComposition() ? composition.prompt : model.snapshot.defaultPrompt;
 export const isDirty = () => dirtyState().dirty;
 const narrowScreen = () => win.matchMedia("(max-width: 620px)").matches;
 
 function syncPendingInputs() {
+	if (!model.hasPendingVariable()) pendingOwnerId = "";
+	else if (!pendingOwnerId) pendingOwnerId = model.draft.active;
 	const name = byId("variable-name");
 	const value = byId("variable-value");
 	name.value !== model.pendingVariable.name && (name.value = model.pendingVariable.name);
@@ -234,7 +366,33 @@ const redraw = (/** @type {boolean} */ textOnly = false) => {
 };
 const changeConfig = (/** @type {(config: PromptConfig) => void} */ update, /** @type {string} */ group = "", /** @type {boolean} */ textOnly = false) =>
 	model.mutate(update, group) && redraw(textOnly);
-const undoModel = (/** @type {boolean} */ redo = false) => model.undo(redo) && redraw();
+const undoModel = (/** @type {boolean} */ redo = false) => {
+	if (!model.loaded) return false;
+	const beforeActive = model.draft.active;
+	const ownerId = pendingOwnerId || beforeActive;
+	const pending = model.hasPendingVariable() ? { name: model.pendingVariable.name.trim(), value: model.pendingVariable.value } : null;
+	if (!model.undo(redo)) return false;
+	if (pending && model.draft.active !== beforeActive) {
+		const ownerExists = model.draft.profiles.some((profile) => profile.id === ownerId);
+		if (ownerExists && /^[\w.:-]+$/.test(pending.name)) {
+			model.clearPendingVariable();
+			pendingOwnerId = "";
+			syncPendingInputs();
+			model.mutate(() => {
+				const owner = model.draft.profiles.find((profile) => profile.id === ownerId);
+				if (owner) owner.variables = { ...owner.variables, [pending.name]: pending.value };
+			});
+		} else if (ownerExists) {
+			pendingOwnerId = ownerId;
+		} else {
+			model.clearPendingVariable();
+			pendingOwnerId = "";
+			syncPendingInputs();
+		}
+	}
+	redraw();
+	return true;
+};
 const refreshState = async () => model.loaded && win.document.visibilityState === "visible" && (await ops.refresh());
 
 const materializedBlocks = (/** @type {PromptProfile} */ profile) =>
@@ -254,20 +412,30 @@ const syncWrap = (/** @type {"wrap" | "show-lines"} */ changed) => {
 const moveSelected = (/** @type {number} */ delta) => currentBlock() && moveBlock(/** @type {PromptBlock} */ (currentBlock()).id, delta);
 
 function addVariable() {
-	if (!model.loaded || !model.hasPendingVariable()) return true;
+	if (!model.loaded) return false;
+	if (!model.hasPendingVariable()) {
+		clearTaskFailure("Variable");
+		return true;
+	}
 	const name = model.pendingVariable.name.trim();
 	const value = model.pendingVariable.value;
 	if (!/^[\w.:-]+$/.test(name)) {
-		ops.reportFailure("Variable", new Error("use a name containing letters, numbers, _, ., : or -"), null);
+		reportTaskFailure("Variable", new Error("use a name containing letters, numbers, _, ., : or -"), null);
 		openOptions();
 		byId("variable-name").focus();
 		return false;
 	}
-	const clearFailure = ops.failure?.task === "Variable";
-	if (clearFailure) ops.failure = null;
-	model.clearPendingVariable() && syncPendingInputs();
-	changeConfig(() => Object.assign(activeProfile(), { variables: { ...activeProfile().variables, [name]: value } }));
-	clearFailure && renderChrome();
+	const ownerId = pendingOwnerId || model.draft.active;
+	const ownerExists = model.draft.profiles.some((profile) => profile.id === ownerId);
+	clearTaskFailure("Variable", false);
+	model.clearPendingVariable();
+	pendingOwnerId = "";
+	syncPendingInputs();
+	const changed = ownerExists && changeConfig(() => {
+		const owner = model.draft.profiles.find((profile) => profile.id === ownerId);
+		if (owner) owner.variables = { ...owner.variables, [name]: value };
+	});
+	!changed && renderChrome();
 	return true;
 }
 
@@ -276,9 +444,20 @@ const blockAction = (/** @type {string} */ action) => {
 	renderChrome();
 };
 
+function validateDraft() {
+	try {
+		validatedConfig(model.draft);
+		return true;
+	} catch (error) {
+		ops.reportFailure("Save", error, applyDraft);
+		return false;
+	}
+}
+
 async function applyDraft() {
 	if (byId("action-dialog").open) return blockAction("Apply");
 	if (!model.loaded || ops.operationIs("Save") || model.conflict || !addVariable()) return;
+	if (!validateDraft()) return;
 	changeConfig(() => Object.assign(model.draft, { enabled: true }));
 	byId("editor-options").open && closeOptions();
 	await ops.save();
@@ -345,8 +524,10 @@ const switchMode = (/** @type {PromptProfile["mode"]} */ mode) => (!model.loaded
 
 function editText() {
 	if (!model.loaded || byId("editor").disabled) return;
-	const text = byId("editor").value;
-	ui.editorText = text;
+	const editor = byId("editor");
+	const text = normalizeNewlines(editor.value);
+	editor.value !== text && (editor.value = text);
+	ui.editorText = editor.value;
 	const changed = activeProfile().mode === "raw" ? changeConfig(() => Object.assign(activeProfile(), { raw: text }), `text:${ui.editorKey}`, true)
 		: changeBlock((block) => Object.assign(block, { text }), `text:${ui.editorKey}`, true);
 	!changed && renderCursor();
@@ -418,7 +599,7 @@ function computeMatches() {
 	const query = byId("find").value;
 	const sensitive = byId("find-case").checked;
 	if (findCache.text === text && findCache.query === query && findCache.sensitive === sensitive) return ui.matches;
-	ui.matches = literalMatches(text, query, sensitive);
+	ui.matches = literalRanges(text, query, sensitive);
 	findCache = { text, query, sensitive };
 	return ui.matches;
 }
@@ -426,7 +607,7 @@ function refreshFindIndex() {
 	if (byId("find-bar").hidden) return;
 	const editor = byId("editor");
 	const matches = ui.matches;
-	const index = matches.indexOf(editor.selectionStart);
+	const index = matches.findIndex((match) => match.start === editor.selectionStart);
 	set("find-count", "textContent", matches.length ? `${index < 0 ? "–" : index + 1}/${matches.length}` : "0",
 		...["find-prev", "find-next", "replace-one", "replace-all"].flatMap((id) => [id, "disabled", !matches.length || editor.disabled]));
 }
@@ -441,13 +622,13 @@ function findNext(/** @type {1 | -1} */ direction) {
 	if (!ui.matches.length) return;
 	const editor = byId("editor");
 	const cursor = editor.selectionStart;
-	let index = ui.matches.indexOf(cursor);
-	index = index >= 0 ? (index + direction + ui.matches.length) % ui.matches.length : direction > 0 ? Math.max(0, ui.matches.findIndex((position) => position >= cursor))
-		: (ui.matches.findLastIndex((position) => position <= cursor) + ui.matches.length) % ui.matches.length;
-	const position = /** @type {number} */ (ui.matches[index]);
+	const exact = ui.matches.findIndex((match) => match.start === cursor);
+	let index = exact >= 0 ? (exact + direction + ui.matches.length) % ui.matches.length : direction > 0 ? Math.max(0, ui.matches.findIndex((match) => match.start >= cursor))
+		: (ui.matches.findLastIndex((match) => match.start <= cursor) + ui.matches.length) % ui.matches.length;
+	const match = /** @type {{ start: number; end: number }} */ (ui.matches[index]);
 	editor.focus();
-	editor.setSelectionRange(position, position + byId("find").value.length);
-	!byId("wrap").checked && (editor.scrollTop = Math.max(0, lineIndexAt(ui.editorText, position) * parseFloat(win.getComputedStyle(editor).lineHeight) - editor.clientHeight / 2));
+	editor.setSelectionRange(match.start, match.end);
+	!byId("wrap").checked && (editor.scrollTop = Math.max(0, lineIndexAt(ui.editorText, match.start) * parseFloat(win.getComputedStyle(editor).lineHeight) - editor.clientHeight / 2));
 	syncGutter();
 	refreshFindIndex();
 	renderCursor();
@@ -458,20 +639,20 @@ function replaceMatch(/** @type {boolean} */ all) {
 	if (!ui.matches.length) return;
 	const editor = byId("editor");
 	const replacement = byId("replace").value;
-	const length = byId("find").value.length;
 	if (all) {
 		/** @type {string[]} */
 		const chunks = [];
 		let last = 0;
-		for (const index of ui.matches) {
-			chunks.push(editor.value.slice(last, index), replacement);
-			last = index + length;
+		for (const match of ui.matches) {
+			if (match.start < last) continue;
+			chunks.push(editor.value.slice(last, match.start), replacement);
+			last = match.end;
 		}
 		chunks.push(editor.value.slice(last));
 		replaceRange(0, editor.value.length, chunks.join(""));
 	} else {
-		const index = ui.matches.find((position) => position >= editor.selectionStart) ?? /** @type {number} */ (ui.matches[0]);
-		replaceRange(index, index + length, replacement);
+		const match = ui.matches.find((item) => item.start >= editor.selectionStart) ?? /** @type {{ start: number; end: number }} */ (ui.matches[0]);
+		replaceRange(match.start, match.end, replacement);
 		findNext(1);
 	}
 }
@@ -507,15 +688,16 @@ function renderCursor() {
 function renderChrome() {
 	const loading = ops.operationIs("Load");
 	const saving = ops.operationIs("Save");
-	const errorText = ops.failure?.message ?? "";
-	const optionsError = ops.failure?.task === "Variable" ? errorText : "";
+	const failure = activeFailure();
+	const errorText = failure?.message ?? "";
+	const optionsError = taskFailures.get("Variable")?.message ?? "";
 	const locked = !model.loaded || saving || model.conflict;
 	const dirty = isDirty();
 	const statusText = errorText || ([ [loading, "Loading…"], [saving, "Saving…"], [model.conflict, "Revision conflict"], [dirty, ops.notice ? `${ops.notice} · Unsaved` : "Unsaved"] ].find(([active]) => active)?.[1] ?? ops.notice);
 	set("controls", "disabled", !model.loaded, "load-gate", "hidden", model.loaded, "load-status", "textContent", errorText || "Loading workspace…",
 		"load-retry", "hidden", !errorText, "load-retry", "disabled", loading, "save", "disabled", locked, "save", "textContent", saving ? "Saving…" : "Apply");
 	set("pi-default", "disabled", locked, "conflict", "hidden", !model.conflict, "options-error", "textContent", optionsError, "options-error", "hidden", !optionsError,
-		"retry", "hidden", !model.loaded || !ops.failure?.retry || model.conflict, "retry", "disabled", ops.operation !== null, "feedback-bar", "hidden", !model.loaded || !statusText);
+		"retry", "hidden", !model.loaded || !failure?.retry || model.conflict, "retry", "disabled", ops.operation !== null, "feedback-bar", "hidden", !model.loaded || !statusText);
 	set("status", "textContent", statusText, "undo", "disabled", !model.loaded || !model.undoStack.length, "redo", "disabled", !model.loaded || !model.redoStack.length,
 		"profile-delete", "disabled", !model.loaded || model.draft.profiles.length <= 1, "keep-draft", "disabled", !model.remote || saving, "reload-remote", "disabled", saving);
 	attrs("app", "aria-busy", String(!model.loaded || saving), "save", "aria-busy", String(saving), "status", "data-tone", errorText ? "error" : dirty || model.conflict ? "dirty" : "");
@@ -526,7 +708,7 @@ function renderChrome() {
 
 function renderProfiles() {
 	renderCached("profile", model.draft.profiles.map(({ id, name }) => [id, name]),
-		() => byId("profile").replaceChildren(...model.draft.profiles.map((profile) => node("option", { value: profile.id }, profile.name))));
+		() => setChildren(byId("profile"), model.draft.profiles.map((profile) => node("option", { value: profile.id }, profile.name))));
 	set("profile", "value", model.draft.active, "profile", "title", model.draft.enabled ? "Custom prompt active" : "Pi default active");
 }
 
@@ -633,7 +815,7 @@ function renderNavigator() {
 	const order = composition.blocks.map((block) => block.id);
 	const sameOrder = order.length === navigatorOrder.length && order.every((id, index) => id === navigatorOrder[index]);
 	if (!sameOrder) {
-		list.replaceChildren(...rows);
+		setChildren(list, rows);
 		navigatorOrder = order;
 		if (list.scrollTop !== scroll) list.scrollTop = scroll;
 		focused && [...list.querySelectorAll("[data-focus]")].map((element) => /** @type {HTMLElement} */ (element)).find((element) => element.dataset.focus === focused)?.focus();
@@ -650,14 +832,16 @@ function renderEditor() {
 	const text = raw ? profile.raw : block?.content ?? "";
 	const editor = byId("editor");
 	setTabs(["mode-blocks", "mode-raw"], raw ? 1 : 0);
-	if (ui.editorKey !== key || editor.value !== text) {
-		const keyChanged = ui.editorKey !== key;
+	const keyChanged = ui.editorKey !== key;
+	if (keyChanged || (text !== ui.editorSource && editor.value !== text)) {
 		editor.value = text;
 		keyChanged && (editor.scrollTop = 0);
 		keyChanged && editor.setSelectionRange(0, 0);
 	}
 	ui.editorKey = key;
-	ui.editorText = text;
+	ui.editorSource = text;
+	ui.editorText = editor.value;
+	const displayText = editor.value;
 	attrs("editor", "aria-label", raw ? "Full raw prompt" : `${block?.name ?? "Block"} content`);
 	if (block) {
 		const state = !block.enabled ? "Excluded" : !block.available && block.live ? "Unavailable" : block.source !== null && !block.live ? "Edited" : "";
@@ -673,15 +857,15 @@ function renderEditor() {
 	const showLines = byId("show-lines").checked && !byId("wrap").checked;
 	set("block-heading", "hidden", raw || !block, "block-controls", "hidden", raw || !block, "raw-heading", "hidden", !raw,
 		"editor-empty", "hidden", raw || Boolean(block), "editor", "disabled", !raw && !block, "interpolate", "checked", profile.interpolate,
-		"gutter", "hidden", !showLines, "editor-size", "textContent", `~${estimateTokens(text).toLocaleString()} tokens · ${text.length.toLocaleString()} chars`,
+		"gutter", "hidden", !showLines, "editor-size", "textContent", `~${estimateTokens(displayText).toLocaleString()} tokens · ${displayText.length.toLocaleString()} chars`,
 		"editor", "wrap", byId("wrap").checked ? "soft" : "off");
-	if (showLines && lineNumbersFor !== text) {
-		const count = lineStartsOf(text).length;
+	if (showLines && lineNumbersFor !== displayText) {
+		const count = lineStartsOf(displayText).length;
 		/** @type {string[]} */
 		const numbers = new Array(count);
 		for (let index = 0; index < count; index++) numbers[index] = String(index + 1);
 		set("line-numbers", "textContent", numbers.join("\n"));
-		lineNumbersFor = text;
+		lineNumbersFor = displayText;
 	}
 	syncGutter();
 	renderCursor();
@@ -691,9 +875,13 @@ function renderEditor() {
 function renderVariables() {
 	const profile = activeProfile();
 	const keys = Object.keys(profile.variables);
-	renderCached("custom-variables", [profile.id, keys], () => byId("custom-variables").replaceChildren(...keys.map((key) => {
+	renderCached("custom-variables", [profile.id, keys], () => setChildren(byId("custom-variables"), keys.map((key) => {
 		const input = node("input", { type: "text", attrs: { "aria-label": `Value of ${key}` },
-			on: { input: () => changeConfig(() => (activeProfile().variables[key] = input.value), `variable:${profile.id}:${key}`) } });
+			on: { input: () => {
+				const value = singleLine(input.value);
+				input.value !== value && (input.value = value);
+				changeConfig(() => (activeProfile().variables[key] = value), `variable:${profile.id}:${key}`);
+			} } });
 		return node("div", { className: "variable-row" }, node("code", {}, key), input,
 			button("×", () => changeConfig(() => delete activeProfile().variables[key]), { className: "danger", attrs: { "aria-label": `Delete variable ${key}` } }));
 	})));
@@ -702,7 +890,7 @@ function renderVariables() {
 		input.value !== (profile.variables[keys[index] ?? ""] ?? "") && (input.value = profile.variables[keys[index] ?? ""] ?? "");
 	}
 	renderCached("variable-chips", [model.snapshot.sources.map(({ id, name }) => [id, name]), keys],
-		() => byId("variable-chips").replaceChildren(.../** @type {[string, string][]} */ ([...["cwd", "model", "provider", "date", "time", "pi"].map((key) => [key, key]),
+		() => setChildren(byId("variable-chips"), /** @type {[string, string][]} */ ([...["cwd", "model", "provider", "date", "time", "pi"].map((key) => [key, key]),
 			...model.snapshot.sources.map((source) => [`section:${source.id}`, source.name]), ...keys.map((key) => [key, key])]).map(([key, label]) =>
 			button(`{{${label}}}`, () => insertVariable(key), { title: `Insert {{${key}}}` }))));
 }
@@ -717,11 +905,11 @@ function renderTools() {
 	}
 	const names = [...new Set([...model.knownTools, ...model.snapshot.tools, ...disabled])];
 	model.knownTools = names;
-	renderCached("disabled-tools", [profile.id, names, [...disabled]], () => byId("disabled-tools").replaceChildren(...(names.length ? names.map((name) =>
+	renderCached("disabled-tools", [profile.id, names, [...disabled]], () => setChildren(byId("disabled-tools"), names.length ? names.map((name) =>
 		node("label", { className: "check-label" }, node("input", { type: "checkbox", checked: disabled.has(name), dataset: { tool: name },
 			attrs: { "aria-label": `Disable ${name}` }, on: { change: (event) => changeConfig(() => Object.assign(activeProfile(), {
 				disabledTools: /** @type {HTMLInputElement} */ (event.target).checked ? [...new Set([...(activeProfile().disabledTools ?? []), name])]
-					: (activeProfile().disabledTools ?? []).filter((tool) => tool !== name), }), `tools:${profile.id}`) } }), name)) : [node("span", { className: "muted" }, "No tools")])));
+					: (activeProfile().disabledTools ?? []).filter((tool) => tool !== name), }), `tools:${profile.id}`) } }), name)) : [node("span", { className: "muted" }, "No tools")]));
 }
 
 /** @param {string} text */
@@ -733,7 +921,7 @@ function countLines(text) {
 }
 
 function renderStats() {
-	const sent = byId("prompt-view").value === "sent";
+	const sent = sentView();
 	const live = !sent && showsComposition();
 	const prompt = sent ? model.applied?.prompt ?? "" : live ? composition.prompt : model.snapshot.defaultPrompt;
 	const tokens = live ? composition.stats.tokens : estimateTokens(prompt);
@@ -752,15 +940,32 @@ function renderStats() {
 }
 
 function renderPreview() {
-	const sent = byId("prompt-view").value === "sent";
+	const sent = sentView();
 	const prompt = displayedPrompt();
 	const warnings = !sent && showsComposition() ? [composition.unresolved.length ? `Unresolved: ${composition.unresolved.map((name) => `{{${name}}}`).join(", ")}` : "",
 		composition.missing.length && activeProfile().mode === "blocks" ? `Missing live sources: ${composition.missing.join(", ")}` : ""].filter(Boolean) : [];
 	set("view-sent", "disabled", !model.applied, "prompt-state", "textContent", sent ? model.applied ? "" : "Not sent" : dirtyState().changed ? "Draft" : model.draft.enabled ? "Saved" : "Pi default",
 		"prompt-state", "title", sent ? model.applied?.at ?? "" : "");
-	renderCached("preview-output", prompt, () => byId("preview-output").replaceChildren(
-		node("pre", { className: "preview-raw", innerHTML: highlight(prompt), attrs: { "aria-label": prompt ? "Complete system prompt" : "Empty system prompt" } })));
+	renderCached("preview-output", prompt, () => setChildren(byId("preview-output"), [
+		node("pre", { className: "preview-raw", innerHTML: highlight(prompt), attrs: { "aria-label": prompt ? "Complete system prompt" : "Empty system prompt" } })]));
 	set("composition-warnings", "hidden", !warnings.length, "composition-warnings", "textContent", warnings.join(" · "));
+}
+
+/** @param {string} before @param {string} after @returns {{ type: "same" | "remove" | "add"; text: string }[]} */
+function fallbackDiff(before, after) {
+	const a = before === "" ? [] : before.split("\n");
+	const b = after === "" ? [] : after.split("\n");
+	let start = 0;
+	while (start < a.length && start < b.length && a[start] === b[start]) start++;
+	let suffix = 0;
+	while (suffix < a.length - start && suffix < b.length - start && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+	/** @type {{ type: "same" | "remove" | "add"; text: string }[]} */
+	const lines = [];
+	for (let index = 0; index < start; index++) lines.push({ type: "same", text: /** @type {string} */ (a[index]) });
+	for (let index = start; index < a.length - suffix; index++) lines.push({ type: "remove", text: /** @type {string} */ (a[index]) });
+	for (let index = start; index < b.length - suffix; index++) lines.push({ type: "add", text: /** @type {string} */ (b[index]) });
+	for (let index = a.length - suffix; index < a.length; index++) lines.push({ type: "same", text: /** @type {string} */ (a[index]) });
+	return lines;
 }
 
 function renderDiff() {
@@ -769,18 +974,31 @@ function renderDiff() {
 	renderCached("diff-output", [base, before, composition.prompt, base === "applied" ? Boolean(model.applied) : false], () => {
 		if (base === "applied" && !model.applied) {
 			set("diff-summary", "textContent", "");
-			byId("diff-output").replaceChildren(node("p", { className: "empty" }, "No prompt has been applied in this session"));
+			setChildren(byId("diff-output"), [node("p", { className: "empty" }, "No prompt has been applied in this session")]);
 			return;
 		}
-		const lines = diffLines(before, composition.prompt);
-		const [additions, removals] = [lines.filter((line) => line.type === "add").length, lines.filter((line) => line.type === "remove").length];
-		byId("diff-summary").replaceChildren(node("span", { className: "diff-added" }, `+${additions}`), win.document.createTextNode(" / "), node("span", { className: "diff-removed" }, `−${removals}`));
-		let [oldLine, newLine] = [0, 0];
-		const rows = lines.map((line) => node("div", { className: `diff-line ${line.type}` }, node("span", { className: "line-number" }, line.type === "add" ? "" : String(++oldLine)),
-			node("span", { className: "line-number" }, line.type === "remove" ? "" : String(++newLine)),
-			node("span", { className: "diff-sign" }, DIFF_SIGN[line.type]), node("span", { className: "diff-text", innerHTML: highlight(line.text) || " " })));
+		/** @type {{ type: "same" | "remove" | "add"; text: string }[]} */
+		let lines;
+		try {
+			lines = diffLines(before, composition.prompt);
+		} catch (error) {
+			if (!(error instanceof RangeError)) throw error;
+			lines = fallbackDiff(before, composition.prompt);
+		}
+		let additions = 0;
+		let removals = 0;
+		let oldLine = 0;
+		let newLine = 0;
+		const rows = lines.map((line) => {
+			if (line.type === "add") additions++;
+			else if (line.type === "remove") removals++;
+			return node("div", { className: `diff-line ${line.type}` }, node("span", { className: "line-number" }, line.type === "add" ? "" : String(++oldLine)),
+				node("span", { className: "line-number" }, line.type === "remove" ? "" : String(++newLine)),
+				node("span", { className: "diff-sign" }, DIFF_SIGN[line.type]), node("span", { className: "diff-text", innerHTML: highlight(line.text) || " " }));
+		});
+		setChildren(byId("diff-summary"), [node("span", { className: "diff-added" }, `+${additions}`), win.document.createTextNode(" / "), node("span", { className: "diff-removed" }, `−${removals}`)]);
 		!additions && !removals && rows.unshift(node("p", { className: "empty" }, "No changes"));
-		byId("diff-output").replaceChildren(...rows);
+		setChildren(byId("diff-output"), rows);
 	});
 }
 
@@ -789,20 +1007,37 @@ const sourceDetail = (key, title, content, paths, openKeys) => node("details", {
 	node("summary", {}, title), ...(paths ? [node("div", { className: "source-path" }, paths)] : []), node("pre", { innerHTML: highlight(content) }));
 
 function renderSources() {
-	renderCached("source-list", model.snapshot, () => {
+	const snapshot = model.snapshot;
+	renderCached("snapshot-meta", [snapshot.model, snapshot.provider, snapshot.cwd, snapshot.capturedAt], () =>
+		setChildren(byId("snapshot-meta"), [node("strong", {}, snapshot.model || "No model"), node("div", {}, snapshot.provider),
+			node("div", {}, snapshot.cwd), node("div", { className: "source-path" }, `Captured ${formatTime(snapshot.capturedAt)}`)]));
+	const key = [
+		snapshot.sources.map((source) => [source.id, source.name, source.kind, source.text, source.paths]),
+		snapshot.files.map((file) => [file.path, file.content]),
+		snapshot.skills.map((skill) => [skill.name, skill.description, skill.filePath]),
+		snapshot.tools,
+	];
+	renderCached("source-list", key, () => {
 		const opened = new Set([...byId("source-list").querySelectorAll("details")].filter((detail) => detail.open).map((detail) => detail.dataset.key));
-		byId("snapshot-meta").replaceChildren(node("strong", {}, model.snapshot.model || "No model"), node("div", {}, model.snapshot.provider),
-			node("div", {}, model.snapshot.cwd), node("div", { className: "source-path" }, `Captured ${formatTime(model.snapshot.capturedAt)}`));
 		/** @type {[string, number, HTMLElement[], string][]} */
 		const groups = [
-			["Native sections", model.snapshot.sources.length,
-				model.snapshot.sources.map((source) => sourceDetail(`source:${source.id}`, `${source.name} · ${source.kind}`, source.text, source.paths.join("\n"), opened)), ""],
-			["Context files", model.snapshot.files.length, model.snapshot.files.map((file) => sourceDetail(`file:${file.path}`, file.path, file.content, "", opened)), "No context files"],
-			["Skills", model.snapshot.skills.length, model.snapshot.skills.map((skill) => sourceDetail(`skill:${skill.filePath}`, skill.name, skill.description, skill.filePath, opened)), "No skills"],
-			["Tools", model.snapshot.tools.length, [node("div", { className: "tool-list" }, ...model.snapshot.tools.map((tool) => node("code", {}, tool)))], ""],
+			["Native sections", snapshot.sources.length,
+				snapshot.sources.map((source) => sourceDetail(`source:${source.id}`, `${source.name} · ${source.kind}`, source.text, source.paths.join("\n"), opened)), ""],
+			["Context files", snapshot.files.length, snapshot.files.map((file) => sourceDetail(`file:${file.path}`, file.path, file.content, "", opened)), "No context files"],
+			["Skills", snapshot.skills.length, snapshot.skills.map((skill) => sourceDetail(`skill:${skill.filePath}`, skill.name, skill.description, skill.filePath, opened)), "No skills"],
+			["Tools", snapshot.tools.length, (() => {
+				const list = node("div", { className: "tool-list" });
+				for (const tool of snapshot.tools) list.append(node("code", {}, tool));
+				return [list];
+			})(), ""],
 		];
-		byId("source-list").replaceChildren(...groups.map(([title, count, rows, empty]) => node("section", { className: "source-group" },
-			node("h3", {}, node("span", {}, title), node("span", { className: "muted" }, count)), ...(rows.length || !empty ? rows : [node("span", { className: "muted" }, empty)]))));
+		const sections = groups.map(([title, count, rows, empty]) => {
+			const section = node("section", { className: "source-group" },
+				node("h3", {}, node("span", {}, title), node("span", { className: "muted" }, count)));
+			for (const row of (rows.length || !empty ? rows : [node("span", { className: "muted" }, empty)])) section.append(row);
+			return section;
+		});
+		setChildren(byId("source-list"), sections);
 	});
 }
 
@@ -817,7 +1052,7 @@ function renderVersions() {
 			button(recovering === entry.id ? "Loading…" : "Recover",
 				() => confirmDirty("Recover saved revision?", "Replace this draft with the saved revision. You can undo this change.", "Recover", () => void ops.recover(entry.id)),
 				{ disabled: Boolean(recovering) || saving })));
-		byId("version-list").replaceChildren(...(rows.length ? rows : [node("p", { className: "empty" }, "No saved revisions yet")]));
+		setChildren(byId("version-list"), rows.length ? rows : [node("p", { className: "empty" }, "No saved revisions yet")]);
 	});
 }
 
@@ -878,19 +1113,32 @@ function download(/** @type {string} */ filename, /** @type {string} */ text, /*
 const filename = (/** @type {string} */ name) => name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim() || "prompt";
 
 const copyPrompt = () => {
-	if (!win.navigator.clipboard?.writeText) return ops.reportFailure("Copy", new Error("clipboard unavailable; export the composed prompt instead"), copyPrompt);
-	return Promise.resolve().then(() => win.navigator.clipboard.writeText(displayedPrompt())).then(() => {
+	const attempt = startAttempt("Copy");
+	if (!win.navigator.clipboard?.writeText) {
+		reportTaskFailure("Copy", new Error("clipboard unavailable; export the composed prompt instead"), copyPrompt);
+		return;
+	}
+	const prompt = displayedPrompt();
+	return Promise.resolve().then(() => win.navigator.clipboard.writeText(prompt)).then(() => {
+		if (!attemptCurrent("Copy", attempt)) return;
+		clearTaskFailure("Copy", false);
 		ops.notice = "Prompt copied";
 		renderChrome();
-	}, (error) => ops.reportFailure("Copy", error, copyPrompt));
+	}, (error) => {
+		if (!attemptCurrent("Copy", attempt)) return;
+		reportTaskFailure("Copy", error, copyPrompt);
+	});
 };
 
 const addBlock = () => ask("Add section", (name) => {
-		const id = win.crypto.randomUUID();
-		changeConfig(() => materialize(activeProfile()).push({ id, name, source: null, enabled: true, text: "" }));
-		ui.selections.set(model.draft.active, id);
-		byId("editor").focus();
-	}, "Untitled section");
+	const id = win.crypto.randomUUID();
+	changeConfig(() => {
+		const profile = activeProfile();
+		materialize(profile).push({ id, name, source: null, enabled: true, text: "" });
+		ui.selections.set(profile.id, id);
+	});
+	byId("editor").focus();
+}, "Untitled section");
 
 const profileAction = (/** @type {ElementId} */ id, /** @type {() => unknown} */ action) => listen(id, "click", whenLoaded(() => {
 	byId("profile-menu").open = false;
@@ -898,20 +1146,45 @@ const profileAction = (/** @type {ElementId} */ id, /** @type {() => unknown} */
 }));
 
 function renameProfile() {
-	const id = model.draft.active;
-	ask("Rename profile", (name) => changeConfig(() => Object.assign(model.draft.profiles.find((item) => item.id === id) ?? {}, { name })), activeProfile().name, "", "Rename");
+	const original = activeProfile();
+	ask("Rename profile", (name) => changeConfig(() => {
+		const profile = model.draft.profiles.find((item) => item.id === model.draft.active);
+		if (profile) profile.name = name;
+	}), original.name, "", "Rename");
 }
-const newProfile = () => ask("New profile from Pi", (name) => changeConfig(() => pushProfile(createProfile(name, model.snapshot))), "New profile");
+const newProfile = () => ask("New profile from Pi", (name) => {
+	if (!model.loaded || !addVariable()) return;
+	changeConfig(() => pushProfile(createProfile(name, model.snapshot)));
+}, "New profile");
 
 function duplicateProfile() {
-	const original = copyValue(activeProfile());
-	ask("Duplicate profile", (name) => changeConfig(() => pushProfile(cloneProfile(original, name))), `${original.name} copy`, "", "Duplicate");
+	const original = activeProfile();
+	const sourceId = original.id;
+	ask("Duplicate profile", (name) => {
+		if (!model.loaded || !addVariable()) return;
+		const profileId = model.draft.profiles.some((profile) => profile.id === sourceId) ? sourceId : model.draft.active;
+		changeConfig(() => {
+			const profile = model.draft.profiles.find((item) => item.id === profileId);
+			if (profile) pushProfile(cloneProfile(profile, name));
+		});
+	}, `${original.name} copy`, "", "Duplicate");
 }
 
-const deleteProfile = () => model.draft.profiles.find((profile) => profile.id !== model.draft.active) && changeConfig(() => Object.assign(model.draft, {
-	profiles: model.draft.profiles.filter((profile) => profile.id !== model.draft.active),
-	active: /** @type {PromptProfile} */ (model.draft.profiles.find((profile) => profile.id !== model.draft.active)).id,
-}));
+function deleteProfile() {
+	if (!model.loaded || model.draft.profiles.length <= 1) return;
+	const activeId = model.draft.active;
+	if (model.hasPendingVariable() && (pendingOwnerId || activeId) === activeId) {
+		model.clearPendingVariable();
+		pendingOwnerId = "";
+		syncPendingInputs();
+	}
+	changeConfig(() => {
+		const remaining = model.draft.profiles.filter((profile) => profile.id !== activeId);
+		const next = remaining[0];
+		if (!next) return;
+		Object.assign(model.draft, { profiles: remaining, active: next.id });
+	});
+}
 const blockLive = () => currentBlock()?.source !== null && changeBlock((block) => Object.assign(block, { text: null, enabled: true }));
 
 function blockEdit() {
@@ -934,7 +1207,16 @@ function duplicateBlock() {
 function deleteBlock() {
 	const block = currentBlock();
 	if (!block || block.source !== null) return;
-	changeConfig(() => Object.assign(activeProfile(), { blocks: materialize(activeProfile()).filter((item) => item.id !== block.id) }));
+	changeConfig(() => {
+		const profile = activeProfile();
+		const blocks = materialize(profile);
+		const index = blocks.findIndex((item) => item.id === block.id);
+		const remaining = blocks.filter((item) => item.id !== block.id);
+		profile.blocks = remaining;
+		const next = remaining[Math.min(Math.max(index, 0), remaining.length - 1)];
+		if (next) ui.selections.set(profile.id, next.id);
+		else ui.selections.delete(profile.id);
+	});
 	closeOptions();
 }
 
@@ -947,12 +1229,25 @@ function editorKeydown(/** @type {KeyboardEvent} */ event) {
 }
 const findKeydown = (/** @type {KeyboardEvent} */ event) => event.key === "Enter" ? intercept(event, () => findNext(event.shiftKey ? -1 : 1)) : event.key === "Escape" && openFind(false);
 const profileChange = () => {
+	if (!model.loaded) return;
 	const next = byId("profile").value;
-	return addVariable() ? changeConfig(() => (model.draft.active = next)) : renderProfiles();
+	if (!addVariable()) return renderProfiles();
+	if (!model.draft.profiles.some((profile) => profile.id === next)) return renderProfiles();
+	changeConfig(() => (model.draft.active = next));
 };
 
 function pendingInput() {
-	model.setPendingVariable(byId("variable-name").value, byId("variable-value").value);
+	const nameInput = byId("variable-name");
+	const valueInput = byId("variable-value");
+	const name = singleLine(nameInput.value);
+	const value = singleLine(valueInput.value);
+	nameInput.value !== name && (nameInput.value = name);
+	valueInput.value !== value && (valueInput.value = value);
+	const hadPending = model.hasPendingVariable();
+	model.setPendingVariable(name, value);
+	if (model.hasPendingVariable()) {
+		if (!hadPending || !model.draft.profiles.some((profile) => profile.id === pendingOwnerId)) pendingOwnerId = model.draft.active;
+	} else pendingOwnerId = "";
 	renderChrome();
 }
 const pendingKeydown = (/** @type {KeyboardEvent} */ event) => event.key === "Enter" && intercept(event, addVariable);
@@ -969,25 +1264,70 @@ function dialogSubmit(/** @type {SubmitEvent} */ event) {
 
 function piDefault() {
 	if (!model.loaded || ops.operationIs("Save") || model.conflict) return;
+	try {
+		validatedConfig({ ...model.draft, enabled: false });
+	} catch (error) {
+		ops.reportFailure("Save", error, piDefault);
+		return;
+	}
 	byId("profile-menu").open = false;
 	changeConfig(() => (model.draft.enabled = false));
 	void ops.save();
 }
 
 function importChange() {
-	const file = byId("import-file").files?.[0];
-	file && void file.text().then((text) => {
+	const input = byId("import-file");
+	const file = input.files?.[0];
+	if (!file) return;
+	const attempt = startAttempt("Import");
+	void (async () => {
 		try {
+			const text = await file.text();
+			if (!model.loaded || !attemptCurrent("Import", attempt)) return;
 			const profiles = importedProfiles(text, file.name, model.snapshot);
+			if (!addVariable()) return;
+			clearTaskFailure("Import", false);
 			changeConfig(() => Object.assign(model.draft, { profiles: [...model.draft.profiles, ...profiles], active: /** @type {PromptProfile} */ (profiles[0]).id }));
-			Object.assign(ops, { failure: null, notice: `Imported ${profiles.length} ${profiles.length === 1 ? "profile" : "profiles"}` });
-		} catch (error) {
-			ops.reportFailure("Import", error, () => byId("import-file").click());
-		} finally {
-			byId("import-file").value = "";
+			ops.notice = `Imported ${profiles.length} ${profiles.length === 1 ? "profile" : "profiles"}`;
 			renderChrome();
+		} catch (error) {
+			if (attemptCurrent("Import", attempt)) reportTaskFailure("Import", error, () => input.click());
+		} finally {
+			input.value = "";
+			attemptCurrent("Import", attempt) && renderChrome();
 		}
-	});
+	})();
+}
+
+function retryFailure() {
+	const failure = activeFailure();
+	const retry = failure?.retry;
+	if (!retry) return;
+	if (failure?.task === "Reload") return confirmDirty("Reload saved configuration?", "Discard this draft and load the latest saved configuration.", "Reload", () => void retry());
+	if (failure?.task === "Recovery") return confirmDirty("Recover saved revision?", "Replace this draft with the saved revision. You can undo this change.", "Recover", () => void retry());
+	void retry();
+}
+
+function exportProfile() {
+	try {
+		validatedConfig(model.draft);
+	} catch (error) {
+		reportTaskFailure("Export", error, exportProfile);
+		return;
+	}
+	clearTaskFailure("Export");
+	download(`${filename(activeProfile().name)}.json`, `${JSON.stringify(activeProfile(), null, 2)}\n`, "application/json");
+}
+
+function exportPrompt() {
+	try {
+		validatedConfig(model.draft);
+	} catch (error) {
+		reportTaskFailure("Export", error, exportPrompt);
+		return;
+	}
+	clearTaskFailure("Export");
+	download(`${filename(activeProfile().name)}.md`, displayedPrompt(), "text/markdown;charset=utf-8");
 }
 
 function syncPaneButtons() {
@@ -1002,11 +1342,18 @@ const intercept = (/** @type {KeyboardEvent} */ event, /** @type {() => unknown}
 	action();
 };
 
+const textInputTypes = new Set(["", "text", "search", "url", "tel", "email", "password", "number"]);
+function isTypingTarget(/** @type {HTMLElement | null} */ target) {
+	if (!target) return false;
+	if (target.isContentEditable || target.tagName === "TEXTAREA") return true;
+	return target.tagName === "INPUT" && textInputTypes.has(/** @type {HTMLInputElement} */ (target).type.toLowerCase());
+}
+
 function documentKeydown(/** @type {KeyboardEvent} */ event) {
 	const modifier = event.ctrlKey || event.metaKey;
 	const key = event.key.toLowerCase();
 	const target = /** @type {HTMLElement | null} */ (event.target ?? win.document.activeElement);
-	const typing = ["TEXTAREA", "INPUT"].includes(target?.tagName ?? "") || Boolean(target?.isContentEditable);
+	const typing = isTypingTarget(target);
 	const undoAction = event.shiftKey || key === "y" ? "Redo" : "Undo";
 	if (modifier && key === "s") return intercept(event, () => void applyDraft());
 	if (!model.loaded) return;
@@ -1060,7 +1407,7 @@ for (const [id, fn] of /** @type {const} */ ([
 	["undo", () => undoModel()], ["redo", () => undoModel(true)],
 	["save", () => void applyDraft()], ["pi-default", piDefault],
 	["copy-prompt", () => void copyPrompt()], ["load-retry", () => void ops.load()],
-	["retry", () => void ops.failure?.retry?.()], ["keep-draft", () => ops.keepDraft()],
+	["retry", retryFailure], ["keep-draft", () => ops.keepDraft()],
 	["reload-remote", () => confirmDirty("Reload saved configuration?", "Discard this draft and load the latest saved configuration.", "Reload", () => void ops.reload())],
 	["dialog-cancel", () => {
 		byId("action-dialog").close();
@@ -1075,7 +1422,13 @@ for (const [id, fn] of /** @type {const} */ ([
 }
 
 for (const [id, event, fn] of /** @type {const} */ ([
-	["block-name", "input", () => changeBlock((block) => Object.assign(block, { name: byId("block-name").value }), `name:${ui.editorKey}`)],
+	["block-name", "input", () => {
+		const input = byId("block-name");
+		const name = singleLine(input.value);
+		if (input.value !== name) input.value = name;
+		if (!name.trim() || controlCharacters.test(name)) return;
+		currentBlock()?.name !== name && changeBlock((block) => Object.assign(block, { name }), `name:${ui.editorKey}`);
+	}],
 	["block-search", "input", () => model.loaded && renderNavigator()],
 	["include-new", "change", () => changeConfig(() => {
 		// retain currently visible sources when changing how future sources are handled.
@@ -1099,8 +1452,8 @@ for (const [id, event, fn] of /** @type {const} */ ([
 for (const [id, action] of /** @type {const} */ ([
 	["profile-rename", renameProfile], ["profile-new", newProfile],
 	["profile-duplicate", duplicateProfile], ["profile-delete", deleteProfile],
-	["profile-export", () => download(`${filename(activeProfile().name)}.json`, `${JSON.stringify(activeProfile(), null, 2)}\n`, "application/json")],
-	["prompt-export", () => download(`${filename(activeProfile().name)}.md`, composition.prompt, "text/markdown;charset=utf-8")],
+	["profile-export", exportProfile],
+	["prompt-export", exportPrompt],
 	["profile-import", () => byId("import-file").click()],
 ])) profileAction(/** @type {ElementId} */ (id), action);
 win.addEventListener("resize", syncPaneButtons);

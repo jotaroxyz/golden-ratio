@@ -304,6 +304,22 @@ test("large line diffs use the bounded path while preserving common prefixes and
   assert.deepEqual(lines.filter((line) => line.type === "add").map((line) => line.text), added);
 });
 
+test("large line diffs above the argument limit append tails, fallbacks, and suffixes", () => {
+  const big = Array.from({ length: 150_000 }, (_, index) => `line ${index}`);
+  const dp = diffLines("a", big.join("\n"));
+  assert.equal(dp.length, big.length + 1);
+  assert.equal(dp[0]!.type, "remove");
+  assert.equal(dp.at(-1)!.text, `line ${big.length - 1}`);
+  const fallback = diffLines(Array.from({ length: 10 }, (_, index) => `small ${index}`).join("\n"), big.join("\n"));
+  assert.equal(fallback.filter((line) => line.type === "remove").length, 10);
+  assert.equal(fallback.filter((line) => line.type === "add").length, big.length);
+  const suffix = diffLines(["a", ...big].join("\n"), ["b", ...big].join("\n"));
+  assert.deepEqual(suffix.filter((line) => line.type === "remove").map((line) => line.text), ["a"]);
+  assert.deepEqual(suffix.filter((line) => line.type === "add").map((line) => line.text), ["b"]);
+  assert.equal(suffix.filter((line) => line.type === "same").length, big.length);
+  assert.equal(suffix.at(-1)!.text, big.at(-1));
+});
+
 test("HTML escaping preserves hostile text as text, including preexisting entities", () => {
   assert.equal(escapeHtml("&<>\"'"), "&amp;&lt;&gt;&quot;&#39;");
   assert.equal(escapeHtml('</textarea><script>alert("x")</script>&lt;svg&gt;&#60;img&#62;'), "&lt;/textarea&gt;&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;lt;svg&amp;gt;&amp;#60;img&amp;#62;");
@@ -318,6 +334,109 @@ test("highlighting marks headings, tags, variables, and code without changing th
     '<span class="syntax-tag">&lt;/tools&gt;</span>', "",
   ].join("\n"));
   assert.equal(highlight(""), "");
+});
+
+test("custom sections with native ids keep their text and interpolation when tools are disabled", () => {
+  const toolsText = "CUSTOM TOOLS\n- keep me";
+  const rulesText = "CUSTOM RULES";
+  const skillsText = "The following skills provide specialized instructions for specific tasks.\nUse bash to load a skill's file when the task matches its description.\n</available_skills>";
+  const current = snapshot({
+    sources: [
+      source("tools", toolsText, { kind: "extension" }),
+      source("rules", rulesText, { kind: "extension" }),
+      source("skills", skillsText, { kind: "extension" }),
+    ],
+    defaultPrompt: [toolsText, rulesText, skillsText].join("\n\n"),
+    tools: ["read", "bash"],
+    toolSnippets: { read: "Read", bash: "Shell" },
+    toolGuidelines: { read: ["Use read."], bash: ["Use bash."] },
+    promptGuidelines: [],
+  });
+  const saved = profile({ blocks: [block("tools"), block("rules"), block("skills")], disabledTools: ["bash"] });
+  const result = compose(saved, current);
+  assert.equal(result.prompt, current.defaultPrompt);
+  assert.deepEqual(result.tools, ["read"]);
+  assert.deepEqual(result.blocks.map((item) => item.content), [toolsText, rulesText, skillsText]);
+  assert.deepEqual(result.blocks.map((item) => item.kind), ["extension", "extension", "extension"]);
+  const interpolated = compose(profile({
+    mode: "raw", raw: "{{section:tools}}|{{pi}}", blocks: [], interpolate: true, disabledTools: ["bash"],
+  }), current);
+  assert.equal(interpolated.prompt, `${toolsText}|${current.defaultPrompt}`);
+});
+
+test("disabled profile tools are removed from previewed persona capabilities", () => {
+  const persona = "<golden_ratio_persona>\nPERSONA\n\nallowed tools: read, bash, delegate.\nbash accepts only these vetted commands: echo, ls.\n</golden_ratio_persona>";
+  const current = snapshot({
+    sources: [source("golden_ratio_persona", persona, { kind: "extension" }), source("golden_ratio_subagents", "<golden_ratio_subagents>\nchild: helper\n</golden_ratio_subagents>")],
+    defaultPrompt: persona + "\n\n<golden_ratio_subagents>\nchild: helper\n</golden_ratio_subagents>",
+    tools: ["read", "bash", "delegate"],
+  });
+  const active = profile({ blocks: [block("golden_ratio_persona"), block("golden_ratio_subagents")], disabledTools: ["bash", "delegate"] });
+  const composed = compose(active, current);
+  assert.deepEqual(composed.tools, ["read"]);
+  assert.equal(composed.prompt, "<golden_ratio_persona>\nPERSONA\n\nallowed tools: read.\n</golden_ratio_persona>");
+  const none = compose(profile({ blocks: [block("golden_ratio_persona")], disabledTools: ["read", "bash", "delegate"] }), snapshot({
+    sources: [source("golden_ratio_persona", persona, { kind: "extension" })], defaultPrompt: persona, tools: ["read", "bash", "delegate"],
+  }));
+  assert.equal(none.prompt, "<golden_ratio_persona>\nPERSONA\n\nno tools are allowed.\n</golden_ratio_persona>");
+});
+
+test("legacy snapshots without kind rewrite only canonical generated section shapes", () => {
+  const canonicalTools = "<tools>\n- read: Read\n- bash: Shell\n\nAdditional tools may be available.\n</tools>";
+  const legacy = snapshot({
+    sources: [{ id: "tools", name: "tools", text: canonicalTools, paths: [] } as unknown as PromptSource],
+    defaultPrompt: canonicalTools,
+    tools: ["read", "bash"],
+  });
+  const native = compose(profile({ blocks: [block("tools")], disabledTools: ["bash"] }), legacy);
+  assert.equal(native.prompt, "<tools>\n- read: Read\n\nAdditional tools may be available.\n</tools>");
+  const custom = snapshot({
+    sources: [{ id: "tools", name: "tools", text: "- read: custom\n- bash: custom", paths: [] } as unknown as PromptSource],
+    defaultPrompt: "- read: custom\n- bash: custom",
+    tools: ["read", "bash"],
+  });
+  assert.equal(compose(profile({ blocks: [block("tools")], disabledTools: ["bash"] }), custom).prompt,
+    "- read: custom\n- bash: custom");
+});
+
+test("disabling delegate suppresses the subagent section without reporting its saved block missing", () => {
+  const subagents = "<golden_ratio_subagents>\nchild: helper\n</golden_ratio_subagents>";
+  const current = snapshot({
+    sources: [source("golden_ratio_subagents", subagents, { kind: "extension" })],
+    defaultPrompt: subagents,
+    tools: ["read", "bash", "delegate"],
+  });
+  const saved = profile({ blocks: [block("golden_ratio_subagents", { name: "Subagents" })], disabledTools: ["delegate"] });
+  const result = compose(saved, current);
+  assert.equal(result.prompt, "");
+  assert.deepEqual(result.missing, []);
+  assert.equal(result.blocks[0]!.available, true);
+  assert.equal(result.blocks[0]!.suppressed, true);
+  assert.equal(result.blocks[0]!.suppressedBy, "disabled-tool:delegate");
+  assert.equal(result.blocks[0]!.rendered, "");
+  const resolved = resolveBlocks(saved, current);
+  assert.equal(resolved[0]!.available, true);
+  assert.equal(resolved[0]!.suppressed, true);
+  assert.equal(compose(profile({ blocks: [], includeNew: true, disabledTools: ["delegate"] }), current).blocks.length, 0);
+
+  saved.disabledTools = [];
+  const restored = compose(saved, current);
+  assert.equal(restored.prompt, subagents);
+  assert.deepEqual(restored.missing, []);
+  assert.equal(restored.blocks[0]!.suppressed, false);
+  assert.equal(restored.blocks[0]!.rendered, subagents);
+});
+
+test("highlighting attributes escaped entities in opening tags as single tokens", () => {
+  const line = '<project_instructions path="/workspace/AGENTS.md">text</project_instructions>';
+  assert.equal(highlight(line), [
+    '<span class="syntax-tag">&lt;project_instructions path=&quot;/workspace/AGENTS.md&quot;&gt;</span>',
+    'text',
+    '<span class="syntax-tag">&lt;/project_instructions&gt;</span>',
+  ].join(""));
+  const mixed = highlight('<tag a="1 &amp; 2" b=\'x\' disabled>{{cwd}}</tag>');
+  assert.equal(mixed.replace(/<span class="syntax-(?:heading|tag|variable|code)">|<\/span>/g, ""), escapeHtml('<tag a="1 &amp; 2" b=\'x\' disabled>{{cwd}}</tag>'));
+  assert.match(mixed, /<span class="syntax-tag">&lt;tag a=&quot;1 &amp;amp; 2&quot; b=&#39;x&#39; disabled&gt;<\/span><span class="syntax-variable">\{\{cwd\}\}<\/span><span class="syntax-tag">&lt;\/tag&gt;<\/span>/);
 });
 
 test("highlighting hostile HTML emits only safe syntax spans and escaped source text", () => {

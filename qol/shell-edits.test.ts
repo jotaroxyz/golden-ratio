@@ -130,6 +130,12 @@ test("shell literal writes and both heredoc redirect orders count only supplied 
     [String.raw`printf 'first\nsecond\n' > a.txt`, { path: "a.txt", added: 2 }],
     [String.raw`printf '%s\n' 'first' 'second' >> a.txt`, { path: "a.txt", added: 2 }],
     [`printf '%s' '' > a.txt`, { path: "a.txt", added: 0 }],
+    [`echo -e '\\12' > a.txt`, { path: "a.txt", added: 1 }],
+    [`echo -e '\\012' > a.txt`, { path: "a.txt", added: 2 }],
+    [`echo -e '\\0123' > a.txt`, { path: "a.txt", added: 1 }],
+    [`printf '\\0123' > a.txt`, { path: "a.txt", added: 2 }],
+    [`printf '%b' '\\0123' > a.txt`, { path: "a.txt", added: 1 }],
+    [`cat <<EOF > a.txt\n$((1 + 1))\nEOF`, { path: "a.txt", added: 1 }],
   ] as const) assert.deepEqual(summarizeShellEdit(command), expected, command);
 });
 
@@ -147,9 +153,10 @@ test("in-place sed and perl substitutions count literals once and omit unsupport
     [`sed -i 's/old/new/; s/first/second/' a.txt`, { path: "a.txt", added: 2, removed: 2 }],
     [`perl -pi -e 's/old/new/g' a.txt`, { path: "a.txt", added: 1, removed: 1 }],
     [`perl -i -pe "s/a/b/" f`, { path: "f", added: 1, removed: 1 }],
-    [`perl -pie 's/a/b/' f`, { path: "f", added: 1, removed: 1 }],
     [`perl -i -pes/a/b/ f`, { path: "f", added: 1, removed: 1 }],
-    [`perl -i -E 's/a/b/' f`, { path: "f", added: 1, removed: 1 }],
+    [`perl -0pi -e 's/a/b/' f`, { path: "f", added: 1, removed: 1 }],
+    [`perl -0777pi -e 's/a/b/' f`, { path: "f", added: 1, removed: 1 }],
+    [`perl -i.bak -pe 's/a/b/' f`, { path: "f", added: 1, removed: 1 }],
     [`sed -i 's/old.*$/new/g' a.txt`, { path: "a.txt", added: 1 }],
     [`sed -i 'd' a.txt`, { path: "a.txt" }],
     [`perl -pi -e 'transform($_)' a.txt`, { path: "a.txt" }],
@@ -205,6 +212,9 @@ test("read-only commands, replacement previews, comments, and embedded mutation 
   for (const command of [
     "", "rg -n 'replace' src", "git diff --stat", "npm run build", "cat a.txt",
     "rg pattern src 2>/dev/null", "sed 's/old/new/g' a.txt", "perl -pe 's/old/new/g' a.txt",
+    "perl -pie 's/a/b/' f", "perl -i -E 's/a/b/' f", "perl -i -e 's/a/b/' f",
+    "perl -pi 's/a/b/' f", "perl -pi -e 's/a/b/'", "perl -pi -e 's/a/b/r' f",
+    "perl -E -pi -e 's/a/b/' f", "sed -i 's//X/' f",
     `echo "Path('a').write_text('content')"`,
     `python -c "print('old'.replace('old', 'new'))"`,
     python(`path = Path('a.py')\ntext = path.read_text()\nprint(text.replace('old', 'new'))`),
@@ -243,4 +253,73 @@ EOF`), { path: "a.txt", added: 2 });
   assert.deepEqual(summarizeShellEdit(`cat <<'EOF' > script.sh &
 echo fake > b.txt
 EOF`), { path: "script.sh", added: 1 });
+});
+
+test("heredoc bodies, stdin precedence, and redirect order stay attached to real commands", () => {
+  for (const [command, expected] of [
+    [`python3 app.py <<'EOF'\nPath('fake.py').write_text('fake')\nEOF`, undefined],
+    [`python3 -c "Path('real.py').write_text('real')" <<'EOF'\nPath('fake.py').write_text('fake')\nEOF`, { path: "real.py", added: 1 }],
+    [`python3 <<'EOF' < real.py\nPath('fake.py').write_text('fake')\nEOF`, undefined],
+    [`cat <<'EOF' < real.txt > out.txt\nignored\nEOF`, { path: "out.txt" }],
+    [`cat < real.txt <<'EOF' > out.txt\nsecret\nEOF`, { path: "out.txt", added: 1 }],
+    [`cat 0<<'EOF' > a.txt\nsecret\nEOF`, { path: "a.txt", added: 1 }],
+    [`cat <<* > a.txt\nsecret\n*`, { path: "a.txt", added: 1 }],
+    [`cat <<'EOF' > a.txt\necho one > b.txt\nEOF`, { path: "a.txt", added: 1 }],
+    [`cat <<EOF > a.txt\n$(printf 'one\ntwo\n')\nEOF`, { path: "a.txt", added: 2 }],
+    [`cat <<E"O"F > a.txt\n$x\nEOF`, { path: "a.txt", added: 1 }],
+    [`cat <<EOF > outer\n$(sed -i 's/a/b/' target)\nEOF`, { added: 2, removed: 1 }],
+  ] as const) assert.deepEqual(summarizeShellEdit(command), expected, command);
+});
+
+test("arithmetic, conditional, command, and process-substitution contexts do not fabricate redirects", () => {
+  for (const [command, expected] of [
+    [`(( count > 0 ))`, undefined],
+    [`(( a >= b ))`, undefined],
+    [`[[ a > b ]]`, undefined],
+    [`(( x = 1 << 8 ))\necho hi > out.txt`, { path: "out.txt", added: 1 }],
+    [`if (( 1 > 0 )); then echo hi > out.txt; fi`, { path: "out.txt", added: 1 }],
+    [`echo 'a > b' > f`, { path: "f", added: 1 }],
+    [`echo "$(echo '> not redirect')" > f`, { path: "f", added: 1 }],
+    [`echo "$(sed -i 's/a/b/' f)" > out`, { added: 2, removed: 1 }],
+    [`x=$(sed -i 's/a/b/' f)`, { path: "f", added: 1, removed: 1 }],
+    [`echo hi 01>f`, { path: "f", added: 1 }],
+    [`echo hi 2>&1>out`, { path: "out", added: 1 }],
+    [`echo hi > /dev/null`, undefined],
+    [`echo hi > /dev/stdout`, undefined],
+    [`echo hi > /dev/fd/1`, undefined],
+    [`python3 <(printf "Path('a').write_text('x')\\n")`, { path: "a", added: 1 }],
+    [`cat < <(printf 'a\\nb\\n') > out`, { path: "out", added: 2 }],
+  ] as const) assert.deepEqual(summarizeShellEdit(command), expected, command);
+});
+
+test("Python and Node parsing handles escapes, f-strings, regex literals, and repeated CLI programs", () => {
+  for (const [command, expected] of [
+    [python(`if (x := Path('a')):\n    x.write_text('one')`), { path: "a", added: 1 }],
+    [python(String.raw`Path('a').write_text(f'line{{x}}\nnext')`), { path: "a", added: 2 }],
+    [python(String.raw`Path('a').write_text('one\n' 'two')`), { path: "a", added: 2 }],
+    [python(String.raw`Path('a').write_text(data='one\ntwo')`), { path: "a", added: 2 }],
+    [python(String.raw`Path('a').write_text('\x41\u0042\103')`), { path: "a", added: 1 }],
+    [node("fs.writeFileSync('a', String.raw`first\\nsecond`);"), { path: "a", added: 1 }],
+    [python(`open('a').write('x')`), undefined],
+    [python(`(Path('dir') / 'a.txt').write_text('x')`), { path: "dir/a.txt", added: 1 }],
+    [python(`import os\nPath(os.path.join('dir', 'a.txt')).write_text('x')`), { path: "dir/a.txt", added: 1 }],
+    [node(String.raw`import path from 'node:path';\nfs.writeFileSync(path.join('dir', 'a.txt'), 'x');`), { path: "dir/a.txt", added: 1 }],
+    [node(String.raw`fs.writeFileSync('a', 'x'.replace(/old/g, 'new'));`), { path: "a", added: 1, removed: 1 }],
+    [node(String.raw`fs.writeFileSync('a', 'x'.replace(/a.b/g, 'new'));`), { path: "a", added: 1 }],
+    [`node -e 'fs.writeFileSync("a","x")' -e 'fs.writeFileSync("b","y")'`, { path: "b", added: 1 }],
+    [`node -r ./hook -e 'fs.writeFileSync("a","x")'`, { path: "a", added: 1 }],
+    [`node -r./hook -e 'fs.writeFileSync("a","x")'`, undefined],
+    [`node --eval='fs.writeFileSync("a","x")'`, { path: "a", added: 1 }],
+  ] as const) assert.deepEqual(summarizeShellEdit(command), expected, command);
+});
+
+test("sed and perl parse carried regexes, delimiters, and escaped replacement backreferences", () => {
+  for (const [command, expected] of [
+    [`sed -i '1~2s/a/b/' f`, { path: "f", added: 1, removed: 1 }],
+    [`sed -i 's/a/Y/; s//Z/' f`, { path: "f", added: 2, removed: 2 }],
+    [`perl -pi -e 's//X/' f`, { path: "f", added: 1, removed: 0 }],
+    [String.raw`perl -pi -e 's/a/\1/' f`, { path: "f", removed: 1 }],
+    [String.raw`perl -pi -e 's/a/\\1/' f`, { path: "f", added: 1, removed: 1 }],
+    [`perl -pi -e 's/a/@x/' f`, { path: "f", removed: 1 }],
+  ] as const) assert.deepEqual(summarizeShellEdit(command), expected, command);
 });

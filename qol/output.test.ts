@@ -73,3 +73,29 @@ test("idle flush releases incomplete and held lines without waiting for command 
   stream.flush();
   assert.equal(output, "[2x] WARN\n");
 });
+
+
+test("idle flush never finalizes a carriage-return progress line", async () => {
+  let output = "";
+  const stream = createShellOutput((data) => { output += data.toString("utf8"); }, { idleMs: 15 });
+  stream.push("Downloading 10%\r");
+  await new Promise((resolve) => { setTimeout(resolve, 50); });
+  assert.equal(output, "");
+  stream.push("Downloading 100%\n");
+  stream.flush();
+  assert.equal(output, "Downloading 100%\n");
+});
+
+test("the idle timer debounces an active progress stream", async () => {
+  let output = "";
+  const stream = createShellOutput((data) => { output += data.toString("utf8"); }, { idleMs: 20 });
+  stream.push("Downloading 10%\r");
+  await new Promise((resolve) => { setTimeout(resolve, 12); });
+  stream.push("Downloading 50%\r");
+  await new Promise((resolve) => { setTimeout(resolve, 12); });
+  stream.push("Downloading 100%\nDone\n");
+  await new Promise((resolve) => { setTimeout(resolve, 40); });
+  assert.equal(output, "Downloading 100%\nDone\n");
+  stream.flush();
+  assert.equal(output, "Downloading 100%\nDone\n");
+});

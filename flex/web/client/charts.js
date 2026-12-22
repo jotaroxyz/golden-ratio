@@ -784,6 +784,9 @@ export function createUsagePage(ctx) {
 			models.renderSession();
 			models.renderSource();
 		},
+		tick() {
+			models.tickSession();
+		},
 		bind() {
 			ui.onSeg(ui.chartTypeRadios, (radio) => {
 				store.chartType = /** @type {ChartType} */ (radio.value);

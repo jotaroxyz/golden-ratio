@@ -292,3 +292,206 @@ test("foreground pipelines are killed as a group while background jobs with defa
   assert.ok(survivors[0]!.members.some((member) => member.pid === bgLeader));
   assert.doesNotThrow(() => { process.kill(bgLeader, 0); }, "the background job survives");
 });
+
+
+test("a shell that exits inside the output grace before timeout succeeds", { skip: !linux }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-exit-grace-"));
+  const pidFile = join(dir, "bg.pid");
+  const survivors: BackgroundJob[] = [];
+  t.after(() => {
+    for (const job of survivors) {
+      try { process.kill(-job.pgid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    if (existsSync(pidFile)) killQuietly(readPid(pidFile));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ops = createBashqolOperations({ onSurvivors: (job) => { survivors.push(job); } });
+  let output = "";
+  // Wall-clock target keeps the shell exit independent of spawn/startup latency; it lands 50ms before the
+  // 1.5s timeout, so the 100ms output grace is still pending when the timeout would otherwise fire.
+  const targetMs = Date.now() + 1450;
+  const result = await ops.exec(
+    `while [ "$(date +%s%3N)" -lt ${targetMs} ]; do sleep 0.01; done; sleep 300 & echo $! > '${pidFile}'; echo done`,
+    process.cwd(),
+    { onData: (data) => { output += data.toString("utf8"); }, timeout: 1.5 },
+  );
+  assert.deepEqual(result, { exitCode: 0 });
+  assert.match(output, /done/);
+  await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0);
+  const pid = readPid(pidFile);
+  assert.ok(survivors.some((job) => job.members.some((member) => member.pid === pid)));
+  assert.equal(existsSync(`/proc/${pid}`), true);
+});
+
+test("a background job in the shell's own process group is reported as a survivor", { skip: !linux }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-set-plus-m-"));
+  const pidFile = join(dir, "bg.pid");
+  const survivors: BackgroundJob[] = [];
+  t.after(() => {
+    for (const job of survivors) {
+      try { process.kill(-job.pgid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    if (existsSync(pidFile)) killQuietly(readPid(pidFile));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ops = createBashqolOperations({ onSurvivors: (job) => { survivors.push(job); } });
+  const result = await ops.exec(
+    `set +m; (trap '' HUP; exec sleep 300) & echo $! > '${pidFile}'; sleep 0.05; echo done`,
+    process.cwd(),
+    { onData: () => {}, timeout: 5 },
+  );
+  assert.deepEqual(result, { exitCode: 0 });
+  await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0);
+  const pid = readPid(pidFile);
+  assert.ok(survivors.some((job) => job.members.some((member) => member.pid === pid)));
+  assert.equal(existsSync(`/proc/${pid}`), true);
+});
+
+test("a setsid background job is discovered through the exec marker", { skip: !linux }, async (t) => {
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find((path) => existsSync(path));
+  if (!setsid) return t.skip("setsid is not installed");
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-setsid-"));
+  const pidFile = join(dir, "bg.pid");
+  const survivors: BackgroundJob[] = [];
+  t.after(() => {
+    for (const job of survivors) {
+      try { process.kill(-job.pgid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    if (existsSync(pidFile)) killQuietly(readPid(pidFile));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ops = createBashqolOperations({ onSurvivors: (job) => { survivors.push(job); } });
+  const result = await ops.exec(
+    `${setsid} /bin/sh -c 'echo $$ > '${pidFile}'; exec /bin/sleep 300' & while [ ! -s '${pidFile}' ]; do /bin/sleep 0.01; done; echo done`,
+    process.cwd(),
+    { onData: () => {}, timeout: 5 },
+  );
+  assert.deepEqual(result, { exitCode: 0 });
+  const pid = readPid(pidFile);
+  assert.ok(survivors.some((job) => job.members.some((member) => member.pid === pid)));
+  assert.equal(existsSync(`/proc/${pid}`), true);
+});
+
+test("the job-control wrapper does not depend on the command environment PATH", { skip: !linux }, async () => {
+  const ops = createBashqolOperations();
+  let output = "";
+  const result = await ops.exec("/bin/echo path-ok", process.cwd(), {
+    onData: (data) => { output += data.toString("utf8"); },
+    env: { PATH: "/nonexistent", HOME: process.env.HOME ?? "/tmp", SHELL: "/bin/sh" },
+  });
+  assert.deepEqual(result, { exitCode: 0 });
+  assert.equal(output.trim(), "path-ok");
+});
+
+test("a failed job-control probe is not cached across commands", { skip: !linux }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-probe-cache-"));
+  const pidFile = join(dir, "bg.pid");
+  const survivors: BackgroundJob[] = [];
+  t.after(() => {
+    if (existsSync(pidFile)) {
+      const pid = readPid(pidFile);
+      killQuietly(pid);
+      try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const moduleUrl = `${pathToFileURL(join(process.cwd(), "qol/bash-process.ts")).href}?probe=${Date.now()}-${Math.random()}`;
+  const fresh = await import(moduleUrl) as typeof import("./bash-process.ts");
+  const ops = fresh.createBashqolOperations({ shellPath: "/bin/bash", onSurvivors: (job) => { survivors.push(job); } });
+  const originalPath = process.env.PATH;
+  let directResult: { exitCode: number | null };
+  try {
+    process.env.PATH = "/nonexistent";
+    directResult = await ops.exec(`/bin/sleep 300 & echo $! > '${pidFile}'; echo done`, process.cwd(), {
+      onData: () => {},
+      timeout: 5,
+    });
+  } finally {
+    process.env.PATH = originalPath;
+  }
+  assert.deepEqual(directResult, { exitCode: 0 });
+  await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0);
+  const pid = readPid(pidFile);
+  assert.ok(survivors.some((job) => job.members.some((member) => member.pid === pid)));
+  assert.equal(existsSync(`/proc/${pid}`), true);
+  // Restoring PATH must trigger a fresh positive probe: the next command runs inside the job-control script wrapper.
+  let parentName = "";
+  const parentResult = await ops.exec("/bin/cat /proc/$PPID/comm", process.cwd(), {
+    onData: (data) => { parentName += data.toString("utf8"); },
+    timeout: 5,
+  });
+  assert.deepEqual(parentResult, { exitCode: 0 });
+  assert.equal(parentName.trim(), "script");
+});
+
+test("an early abort before the shell pid handshake does not start the command", { skip: !linux }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-early-abort-"));
+  const pidFile = join(dir, "cmd.pid");
+  t.after(() => {
+    if (existsSync(pidFile)) killQuietly(readPid(pidFile));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ops = createBashqolOperations();
+  const controller = new AbortController();
+  const promise = ops.exec(`trap '' HUP; echo $$ > '${pidFile}'; sleep 300`, process.cwd(), {
+    onData: () => {},
+    signal: controller.signal,
+    timeout: 5,
+  });
+  controller.abort();
+  await assert.rejects(promise, /aborted/);
+  await new Promise((resolve) => { setTimeout(resolve, 150); });
+  assert.equal(existsSync(pidFile), false);
+});
+
+
+test("host shutdown kills HUP-immune foreground groups from the inner session", { skip: !linux }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-host-hup-"));
+  const pidFile = join(dir, "fg.pid");
+  t.after(() => {
+    if (existsSync(pidFile)) killQuietly(readPid(pidFile));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ops = createBashqolOperations();
+  const running = ops.exec(`trap '' HUP; echo $$ > '${pidFile}'; sleep 300`, process.cwd(), {
+    onData: () => {},
+    timeout: 10,
+  });
+  await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0);
+  const pid = readPid(pidFile);
+  await new Promise((resolve) => { setTimeout(resolve, 80); });
+  const tracking = await hostShellTracking();
+  tracking.killTrackedDetachedChildren();
+  const result = await running;
+  assert.equal(result.exitCode, 137);
+  await waitFor(() => !existsSync(`/proc/${pid}`), 3000);
+  assert.equal(existsSync(`/proc/${pid}`), false);
+});
+
+test("aborting kills the whole session including HUP-immune background jobs", { skip: !linux }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-abort-session-"));
+  const fgFile = join(dir, "fg.pid");
+  const bgFile = join(dir, "bg.pid");
+  t.after(() => {
+    for (const file of [fgFile, bgFile]) if (existsSync(file)) killQuietly(readPid(file));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const controller = new AbortController();
+  const ops = createBashqolOperations();
+  const running = ops.exec(
+    `trap '' HUP; (trap '' HUP INT TERM; exec sleep 300) & echo $! > '${bgFile}'; echo $$ > '${fgFile}'; wait`,
+    process.cwd(),
+    { onData: () => {}, signal: controller.signal, timeout: 30 },
+  );
+  await waitFor(() =>
+    existsSync(fgFile) && readFileSync(fgFile, "utf8").trim().length > 0
+    && existsSync(bgFile) && readFileSync(bgFile, "utf8").trim().length > 0);
+  const fgPid = readPid(fgFile);
+  const bgPid = readPid(bgFile);
+  controller.abort();
+  await assert.rejects(running, /aborted/);
+  for (const pid of [fgPid, bgPid]) {
+    await waitFor(() => !existsSync(`/proc/${pid}`), 3000);
+    assert.equal(existsSync(`/proc/${pid}`), false);
+  }
+});

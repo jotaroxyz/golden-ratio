@@ -1,16 +1,34 @@
-import type { Dirent } from "node:fs";
+import type { Dirent, Stats } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 export { projectKey, projectLabel } from "../paths.ts";
 
 export const READ_CONCURRENCY = 16;
 
-export type SessionRevision = { size: number; mtimeMs: number };
+export type SessionRevision = {
+	size: number;
+	mtimeMs: number;
+	ctimeMs?: number;
+	dev?: number;
+	ino?: number;
+};
 export type SessionFile = SessionRevision & { path: string };
 
+export const revisionOf = (info: Stats): SessionRevision => ({
+	size: info.size,
+	mtimeMs: info.mtimeMs,
+	...(Number.isFinite(info.ctimeMs) ? { ctimeMs: info.ctimeMs } : {}),
+	...(Number.isFinite(info.dev) ? { dev: info.dev } : {}),
+	...(Number.isFinite(info.ino) ? { ino: info.ino } : {}),
+});
+
 export const sameSessionRevision = (a: SessionRevision, b: SessionRevision): boolean =>
-	a.size === b.size && a.mtimeMs === b.mtimeMs;
+	a.size === b.size
+	&& a.mtimeMs === b.mtimeMs
+	&& a.ctimeMs === b.ctimeMs
+	&& a.dev === b.dev
+	&& a.ino === b.ino;
 
 export async function mapConcurrent<T, R>(items: readonly T[], concurrency: number, map: (item: T, index: number) => Promise<R>): Promise<R[]> {
 	const results = new Array<R>(items.length);
@@ -30,7 +48,8 @@ export async function listSessionFiles(dirs: readonly string[]): Promise<Session
 			const canonical = await realpath(rawPath);
 			const info = await stat(canonical);
 			if (info.isFile()) {
-				if (canonical.endsWith(".jsonl")) files.set(canonical, { path: canonical, size: info.size, mtimeMs: info.mtimeMs });
+				if (!basename(rawPath).endsWith(".jsonl")) return;
+				files.set(canonical, { path: canonical, ...revisionOf(info) });
 				return;
 			}
 			if (info.isDirectory()) await walkDirectory(canonical);
@@ -57,7 +76,7 @@ export async function listSessionFiles(dirs: readonly string[]): Promise<Session
 				if (!entry.name.endsWith(".jsonl")) return;
 				try {
 					const info = await stat(path);
-					if (info.isFile()) files.set(path, { path, size: info.size, mtimeMs: info.mtimeMs });
+					if (info.isFile()) files.set(path, { path, ...revisionOf(info) });
 				} catch {
 					// sessions can disappear during a scan.
 				}

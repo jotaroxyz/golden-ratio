@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { parseConfig } from "./engine.js";
 import type { EditorState, PromptConfig } from "./model.ts";
 
 const html = readFileSync(new URL("./page.html", import.meta.url), "utf8");
@@ -186,7 +187,7 @@ async function browser(width = 1400) {
 		requests.push({ url: new URL(url), method: options.method ?? "GET", body: options.body ? JSON.parse(options.body) : undefined, options });
 		return new Promise<Reply>((resolve, reject) => pending.push({ resolve, reject }));
 	};
-	Object.assign(window, {
+	const mockWindow = Object.assign(window, {
 		fetch,
 		structuredClone,
 		URL: BrowserURL,
@@ -202,9 +203,10 @@ async function browser(width = 1400) {
 		composition: { prompt: string; blocks: { id: string; live: boolean }[] };
 		isDirty(): boolean; indentationEdit(text: string, start: number, end: number, outdent: boolean): { start: number; end: number; text: string; anchor: number; focus: number };
 		literalMatches(text: string, query: string, sensitive: boolean): number[];
+		literalRanges(text: string, query: string, sensitive: boolean): { start: number; end: number }[];
 	};
 	const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-	Object.defineProperty(globalThis, "window", { value: window, configurable: true, writable: true });
+	Object.defineProperty(globalThis, "window", { value: mockWindow, configurable: true, writable: true });
 	let loaded: Loaded;
 	try {
 		loaded = await import(new URL(`./client.js?browser=${++browserCount}`, import.meta.url).href) as Loaded;
@@ -216,10 +218,10 @@ async function browser(width = 1400) {
 		get draft() { return loaded.model.draft; },
 		get revision() { return loaded.model.revision; },
 		get composition() { return loaded.composition; },
-		isDirty: loaded.isDirty, indentationEdit: loaded.indentationEdit, literalMatches: loaded.literalMatches,
+		isDirty: loaded.isDirty, indentationEdit: loaded.indentationEdit, literalMatches: loaded.literalMatches, literalRanges: loaded.literalRanges,
 	};
 	return {
-		element, document, window, replaced, requests, intervals, downloads, clipboard, probe,
+		element, document, window: mockWindow, replaced, requests, intervals, downloads, clipboard, probe,
 		async reply(body: unknown, status = 200, index = 0) { const next = pending.splice(index, 1)[0]; assert.ok(next, "expected pending request"); next.resolve({ ok: status >= 200 && status < 300, status, json: async () => body }); await flush(); },
 		async fail(index = 0) { const next = pending.splice(index, 1)[0]; assert.ok(next); next.reject(new Error(`network at ${origin}/api/config?token=${token}`)); await flush(); },
 		type(id: string, value: string) { const input = element(id); input.focus(); input.value = value; input.setSelectionRange(value.length, value.length); input.emit("input"); },
@@ -228,7 +230,7 @@ async function browser(width = 1400) {
 		confirm(name?: string) { if (name !== undefined) element("dialog-name").value = name; element("dialog-form").emit("submit"); },
 		key(key: string, fields: Partial<BrowserEvent> = {}) { return document.emit("keydown", { key, target: document.activeElement ?? document, ...fields }); },
 		tick() { intervals[0]!.handler(); },
-		guarded: () => window.emit("beforeunload").defaultPrevented,
+		guarded: () => mockWindow.emit("beforeunload").defaultPrevented,
 		row(id: string) { const row = element("block-list").children.find((item) => item.dataset.block === id); assert.ok(row); return row; },
 		post() { const request = requests.at(-1)!; assert.equal(request.method, "POST"); return request.body; },
 	};
@@ -750,4 +752,294 @@ test("local find/replace, indentation, variable chips, accessible tabs, and mode
 	assert.equal(ui.element("panel-preview").hidden, false);
 	assert.deepEqual(plain(ui.probe.literalMatches("a.* A.*", ".*", false)), [1, 5]);
 	assert.deepEqual(plain(ui.probe.indentationEdit("\nlast", 0, 0, false)), { start: 0, end: 0, text: "  ", anchor: 2, focus: 2 });
+});
+
+test("adding and deleting sections keeps selection, heading, and editor in one transaction", async () => {
+	const ui = await browser(); await ui.reply(state());
+	ui.element("add-block").click(); ui.confirm("Instructions");
+	const added = ui.probe.draft.profiles[0]!.blocks.at(-1)!;
+	assert.equal(ui.element("editor").value, "");
+	assert.equal(ui.element("block-name").value, "Instructions");
+	assert.equal(ui.row(added.id).querySelector("button")!.getAttribute("aria-pressed"), "true");
+	ui.type("editor", "fresh text");
+	assert.equal(ui.probe.draft.profiles[0]!.blocks[0]!.text, null);
+	assert.equal(ui.probe.draft.profiles[0]!.blocks.at(-1)!.text, "fresh text");
+	ui.element("delete-block").click();
+	const remaining = ui.probe.draft.profiles[0]!.blocks;
+	assert.equal(remaining.some((block) => block.id === added.id), false);
+	assert.equal(ui.element("block-name").value, remaining.at(-1)!.name);
+});
+
+test("case-insensitive find uses original-coordinate spans and never corrupts Unicode text", async () => {
+	const ui = await browser(); await ui.reply(state());
+	assert.deepEqual(plain(ui.probe.literalMatches("İabc", "abc", false)), [1]);
+	assert.deepEqual(plain(ui.probe.literalRanges("İabc", "abc", false)), [{ start: 1, end: 4 }]);
+	assert.deepEqual(plain(ui.probe.literalRanges("İabc", "i\u0307", false)), [{ start: 0, end: 1 }]);
+	ui.type("editor", "İabc"); ui.element("find-toggle").click();
+	ui.type("find", "abc"); ui.type("replace", "X");
+	ui.element("replace-all").click();
+	assert.equal(ui.element("editor").value, "İX");
+	ui.type("editor", "İabc"); ui.type("find", "i\u0307"); ui.type("replace", "Y");
+	ui.element("replace-all").click();
+	assert.equal(ui.element("editor").value, "Yabc");
+	ui.type("editor", "İabc"); ui.type("find", "abc");
+	ui.element("find-next").click();
+	assert.deepEqual([ui.element("editor").selectionStart, ui.element("editor").selectionEnd], [1, 4]);
+});
+
+test("pending variables stay owned by their profile across new, duplicate, import, delete, undo, and stale-status cases", async () => {
+	{
+		const ui = await browser(); await ui.reply(state());
+		ui.type("variable-name", "pending"); ui.type("variable-value", "value");
+		ui.element("profile-new").click(); ui.confirm("Experiment");
+		assert.equal(ui.probe.draft.profiles[0]!.variables.pending, "value");
+		assert.equal(ui.probe.draft.profiles[1]!.variables.pending, undefined);
+		assert.deepEqual([ui.element("variable-name").value, ui.element("variable-value").value], ["", ""]);
+	}
+	{
+		const ui = await browser(); await ui.reply(state());
+		ui.type("variable-name", "pending"); ui.type("variable-value", "v");
+		ui.element("profile-duplicate").click(); ui.confirm("Copy");
+		assert.equal(ui.probe.draft.profiles[0]!.variables.pending, "v");
+		assert.equal(ui.probe.draft.profiles.at(-1)!.variables.pending, "v");
+	}
+	{
+		const ui = await browser(); await ui.reply(state());
+		ui.type("variable-name", "pending"); ui.type("variable-value", "v");
+		ui.element("import-file").files = [{ name: "Imported.md", text: async () => "hello" }];
+		ui.element("import-file").emit("change"); await flush();
+		assert.equal(ui.probe.draft.profiles[0]!.variables.pending, "v");
+		assert.equal(ui.probe.draft.profiles.at(-1)!.variables.pending, undefined);
+	}
+	{
+		const ui = await browser();
+		const initial = state();
+		initial.config.profiles.push({ ...structuredClone(initial.config.profiles[0]!), id: "profile-two", name: "Second", blocks: [] });
+		await ui.reply(initial);
+		ui.choose("profile", "profile-two");
+		ui.type("variable-name", "leak"); ui.type("variable-value", "x");
+		ui.element("profile-delete").click();
+		assert.equal(ui.probe.draft.profiles.length, 1);
+		assert.equal(ui.probe.draft.profiles[0]!.variables.leak, undefined);
+		assert.deepEqual([ui.element("variable-name").value, ui.element("variable-value").value], ["", ""]);
+	}
+	{
+		const ui = await browser();
+		const initial = state();
+		initial.config.profiles.push({ ...structuredClone(initial.config.profiles[0]!), id: "profile-two", name: "Second", blocks: [] });
+		await ui.reply(initial);
+		ui.choose("profile", "profile-two");
+		ui.type("variable-name", "leak"); ui.type("variable-value", "y");
+		ui.element("undo").click();
+		assert.equal(ui.probe.draft.active, initial.config.active);
+		assert.equal(ui.probe.draft.profiles.find((profile) => profile.id === initial.config.active)!.variables.leak, undefined);
+		assert.equal(ui.probe.draft.profiles.find((profile) => profile.id === "profile-two")!.variables.leak, "y");
+		assert.deepEqual([ui.element("variable-name").value, ui.element("variable-value").value], ["", ""]);
+	}
+	{
+		const ui = await browser();
+		const initial = state(); initial.config.profiles[0]!.variables.existing = "same";
+		await ui.reply(initial);
+		ui.type("variable-name", "existing"); ui.type("variable-value", "same");
+		assert.match(ui.element("status").textContent, /Unsaved/);
+		ui.element("variable-add").click();
+		assert.equal(ui.probe.isDirty(), false);
+		assert.doesNotMatch(ui.element("status").textContent, /Unsaved/);
+	}
+});
+
+test("retrying failed reload and recovery requires fresh confirmation and preserves unconfirmed drafts", async () => {
+	{
+		const ui = await browser(); await ui.reply(state());
+		ui.type("editor", "first dirty");
+		ui.element("reload-remote").click(); ui.confirm();
+		ui.type("editor", "newer dirty");
+		await ui.fail();
+		assert.match(ui.element("status").textContent, /Reload failed/);
+		const requests = ui.requests.length;
+		ui.element("retry").click();
+		assert.equal(ui.element("action-dialog").open, true);
+		ui.element("dialog-cancel").click();
+		assert.equal(ui.requests.length, requests);
+		assert.equal(ui.element("editor").value, "newer dirty");
+		ui.element("retry").click(); ui.confirm();
+		assert.equal(ui.requests.length, requests + 1);
+		await ui.reply(state());
+		assert.equal(ui.element("editor").value, state().snapshot.sources[0]!.text);
+	}
+	{
+		const ui = await browser(); await ui.reply(state());
+		ui.type("editor", "first dirty");
+		ui.element("tab-versions").click();
+		ui.element("version-list").querySelector("button")!.click(); ui.confirm();
+		ui.type("editor", "newer dirty");
+		const oldConfig = state().config; oldConfig.profiles[0]!.blocks[0]!.text = "historical";
+		await ui.reply({ config: oldConfig });
+		assert.match(ui.element("status").textContent, /Recovery failed/);
+		assert.equal(ui.element("editor").value, "newer dirty");
+		ui.element("retry").click();
+		assert.equal(ui.element("action-dialog").open, true);
+		ui.confirm();
+		await ui.reply({ config: oldConfig });
+		assert.equal(ui.element("editor").value, "historical");
+	}
+});
+
+test("CRLF content is canonicalized at boundaries without polling resets", async () => {
+	const ui = await browser(); await ui.reply(state());
+	const editor = ui.element("editor");
+	let stored = editor.value.replace(/\r\n?/g, "\n");
+	Object.defineProperty(editor, "value", {
+		configurable: true,
+		get() { return stored; },
+		set(value: string) { stored = value.replace(/\r\n?/g, "\n"); editor.selectionStart = editor.selectionEnd = stored.length; },
+	});
+	const update = state(); update.snapshot.sources[0]!.text = "line1\r\nline2\r\nline3";
+	ui.tick(); await ui.reply(update);
+	assert.equal(editor.value, "line1\nline2\nline3");
+	editor.setSelectionRange(1, 1);
+	ui.tick(); await ui.reply(update);
+	assert.equal(editor.selectionStart, 1);
+	assert.equal(editor.value, "line1\nline2\nline3");
+
+	const imported = await browser(); await imported.reply(state());
+	imported.element("import-file").files = [{ name: "win.md", text: async () => "a\r\nb\rc" }];
+	imported.element("import-file").emit("change"); await flush();
+	assert.equal(imported.element("editor").value, "a\nb\nc");
+	imported.element("save").click();
+	const posted = imported.post();
+	assert.equal(posted.config.profiles.at(-1)!.raw, "a\nb\nc");
+	await imported.reply({ config: posted.config, revision: "r2", history: [] });
+});
+
+test("draft validation rejects invalid names and file-read failures without unhandled rejections", async () => {
+	const ui = await browser(); await ui.reply(state());
+	ui.type("block-name", "");
+	ui.element("save").click();
+	const posted = ui.post();
+	assert.doesNotThrow(() => parseConfig(posted.config));
+	assert.equal(posted.config.profiles[0]!.blocks[0]!.name, "Pi core");
+	await ui.reply({ config: posted.config, revision: "r2", history: [] });
+	ui.element("profile-export").click();
+	const payload = await ui.downloads[0]!.text();
+	ui.element("import-file").files = [{ name: "saved.json", text: async () => payload }];
+	ui.element("import-file").emit("change"); await flush();
+	assert.doesNotMatch(ui.element("status").textContent, /Import failed/);
+
+	const count = ui.probe.draft.profiles.length;
+	ui.element("import-file").files = [{ name: ".md", text: async () => "content" }];
+	ui.element("import-file").emit("change"); await flush();
+	assert.match(ui.element("status").textContent, /Import failed.*nonempty profile name/);
+	assert.equal(ui.probe.draft.profiles.length, count);
+
+	ui.element("import-file").files = [{ name: "unreadable.md", text: async () => { throw new Error("read failed"); } }];
+	ui.element("import-file").emit("change"); await flush();
+	assert.match(ui.element("status").textContent, /Import failed.*read failed/);
+	assert.equal(ui.element("import-file").value, "");
+	assert.equal(ui.probe.draft.profiles.length, count);
+});
+
+test("unchanged source snapshots keep DOM identity while metadata updates", async () => {
+	const ui = await browser(); await ui.reply(state());
+	ui.element("tab-sources").click();
+	const before = ui.element("source-list").children[0];
+	const metaBefore = ui.element("snapshot-meta").children[0];
+	const update = state();
+	update.snapshot = structuredClone(update.snapshot);
+	update.snapshot.capturedAt = "2026-01-01T12:00:05Z";
+	ui.tick(); await ui.reply(update);
+	assert.equal(ui.element("source-list").children[0], before);
+	assert.notEqual(ui.element("snapshot-meta").children[0], metaBefore);
+});
+
+test("task failures are cleared only by their own success and stale variable errors clear with pending input", async () => {
+	const ui = await browser(); await ui.reply(state());
+	let fail = true;
+	ui.window.navigator.clipboard.writeText = async () => { if (fail) throw new Error("denied"); };
+	ui.element("copy-prompt").click(); await flush();
+	assert.match(ui.element("status").textContent, /Copy failed/);
+	ui.element("import-file").files = [{ name: "ok.md", text: async () => "hello" }];
+	ui.element("import-file").emit("change"); await flush();
+	assert.match(ui.element("status").textContent, /Copy failed/);
+	ui.element("save").click();
+	assert.match(ui.element("status").textContent, /Copy failed/);
+	await ui.reply({ config: ui.post().config, revision: "r2", history: [] });
+	assert.match(ui.element("status").textContent, /Copy failed/);
+	fail = false;
+	ui.element("retry").click(); await flush();
+	assert.doesNotMatch(ui.element("status").textContent, /Copy failed/);
+	assert.equal(ui.element("status").textContent, "Prompt copied");
+
+	const variable = await browser(); await variable.reply(state());
+	variable.type("variable-name", "bad name"); variable.type("variable-value", "value");
+	variable.element("variable-add").click();
+	assert.equal(variable.element("options-error").hidden, false);
+	variable.type("variable-name", ""); variable.type("variable-value", "");
+	variable.element("variable-add").click();
+	assert.equal(variable.element("options-error").hidden, true);
+});
+
+test("keyboard undo works from non-text controls, stale dialogs resolve against current profiles, and exports follow the displayed prompt", async () => {
+	const ui = await browser(); await ui.reply(state());
+	ui.type("editor", "changed");
+	ui.element("find-case").focus();
+	const event = ui.key("z", { ctrlKey: true });
+	assert.equal(event.defaultPrevented, true);
+	assert.equal(ui.element("editor").value, state().snapshot.sources[0]!.text);
+	ui.type("editor", "changed again");
+	ui.row("core").querySelector("input")!.focus();
+	ui.key("z", { ctrlKey: true });
+	assert.equal(ui.element("editor").value, state().snapshot.sources[0]!.text);
+
+	const rename = await browser(); await rename.reply(state());
+	rename.element("profile-rename").click();
+	const next = state();
+	next.revision = "r2";
+	next.config.profiles = [{ ...structuredClone(next.config.profiles[0]!), id: "other", name: "Other", blocks: [] }];
+	next.config.active = "other";
+	rename.tick(); await rename.reply(next);
+	rename.confirm("Renamed");
+	assert.equal(rename.probe.draft.profiles[0]!.name, "Renamed");
+
+	const duplicate = await browser(); await duplicate.reply(state());
+	duplicate.element("profile-duplicate").click();
+	const remote = state();
+	remote.revision = "r2";
+	remote.config.profiles = [{ ...structuredClone(remote.config.profiles[0]!), id: "other", name: "Other", raw: "NEW_RAW", blocks: [] }];
+	remote.config.active = "other";
+	duplicate.tick(); await duplicate.reply(remote);
+	duplicate.confirm("Copy");
+	assert.equal(duplicate.probe.draft.profiles.at(-1)!.raw, "NEW_RAW");
+
+	const exported = await browser(); await exported.reply(state());
+	exported.element("pi-default").click();
+	await exported.reply({ config: exported.post().config, revision: "r2", history: [] });
+	exported.element("prompt-export").click();
+	assert.equal(await exported.downloads[0]!.text(), state().snapshot.defaultPrompt);
+	const sentState = state();
+	sentState.applied = { at: "now", profile: "p", prompt: "OLD SENT" };
+	const sent = await browser(); await sent.reply(sentState);
+	sent.choose("prompt-view", "sent");
+	sent.element("prompt-export").click();
+	assert.equal(await sent.downloads[0]!.text(), "OLD SENT");
+});
+
+test("draft validation blocks direct invalid model mutations and sent-view fallback updates metrics", async () => {
+	const invalid = await browser(); await invalid.reply(state());
+	invalid.probe.draft.profiles[0]!.blocks[0]!.name = "";
+	invalid.element("save").click();
+	assert.equal(invalid.requests.length, 1);
+	assert.match(invalid.element("status").textContent, /Save failed/);
+	invalid.probe.draft.profiles[0]!.blocks[0]!.name = "bad\tname";
+	invalid.element("save").click();
+	assert.equal(invalid.requests.length, 1);
+	assert.match(invalid.element("status").textContent, /control characters/);
+
+	const ui = await browser(); await ui.reply(state());
+	ui.choose("prompt-view", "sent");
+	const next = state(); next.applied = null;
+	ui.tick(); await ui.reply(next);
+	assert.equal(ui.element("prompt-view").value, "live");
+	assert.match(ui.element("token-total").textContent, /~\d[\d,]* tokens/);
+	assert.match(ui.element("preview-output").textContent, /Keep \{\{literal\}\}/);
 });

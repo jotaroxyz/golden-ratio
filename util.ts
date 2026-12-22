@@ -4,8 +4,14 @@ export const isRecord = (value: unknown): value is Record<string, unknown> =>
 export const isRecordOf = <T>(value: unknown, check: (item: unknown) => item is T): value is Record<string, T> =>
   isRecord(value) && Object.values(value).every(check);
 
-export const sameTools = (left: readonly string[], right: readonly string[]): boolean =>
-  left.length === right.length && left.every((name, index) => name === right[index]);
+/** The host models active tools as a deduplicated set; order and duplicate spellings are not changes. */
+export const sameTools = (left: readonly string[], right: readonly string[]): boolean => {
+  const expected = new Set(left);
+  const actual = new Set(right);
+  if (expected.size !== actual.size) return false;
+  for (const name of expected) if (!actual.has(name)) return false;
+  return true;
+};
 
 /** One deduped error sink: identical repeated errors stay quiet until cleared or replaced. */
 export class ErrorReporter {

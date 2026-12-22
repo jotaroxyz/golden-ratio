@@ -74,6 +74,7 @@ export function boot(env) {
 		}
 		if (request !== loadSequence) return;
 		store.panel = panel;
+		ui.renderChrome(panel);
 		if (!keepForm && store.editGeneration === generation) {
 			for (const page of pages) page.writeConfig?.(panel);
 			store.dirtyFields.clear();

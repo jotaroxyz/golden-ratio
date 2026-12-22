@@ -66,23 +66,31 @@ export interface SessionGuard {
 }
 
 const managerTokens = new WeakMap<object, number>();
-const contextTokens = new WeakMap<object, number>();
 let nextManagerToken = 1;
-let nextContextToken = 1;
 
-/** Derive a stable session key from the session manager (or its session id), falling back to the context itself. */
+/** Derive a stable session key from the session manager/id; managerless contexts share one lifecycle key, never wrapper identity. */
 export function sessionKey(ctx: ExtensionContext): string {
   const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
-  if (!manager || typeof manager !== "object") {
-    const token = contextTokens.get(ctx) ?? nextContextToken++;
-    contextTokens.set(ctx, token);
-    return `context:${token}`;
-  }
+  if (!manager || typeof manager !== "object") return "context";
   const id = typeof manager.getSessionId === "function" ? manager.getSessionId() : undefined;
   if (typeof id === "string" && id) return `id:${id}`;
   const token = managerTokens.get(manager) ?? nextManagerToken++;
   managerTokens.set(manager, token);
   return `manager:${token}`;
+}
+
+type SessionManagerEntrySource = {
+  getEntries?: () => readonly unknown[];
+  getHeader?: () => unknown;
+};
+
+/** One live metrics scope: all session entries (all branches) with the fork header attached for copied-history exclusion. */
+function liveMetricEntries(ctx: ExtensionContext): readonly unknown[] {
+  const manager = ctx.sessionManager as SessionManagerEntrySource | undefined;
+  if (!manager || typeof manager.getEntries !== "function") return [];
+  const entries = manager.getEntries();
+  const header = typeof manager.getHeader === "function" ? manager.getHeader() : undefined;
+  return header ? [header, ...entries] : entries;
 }
 
 function listenerError(failures: unknown[]): AggregateError {
@@ -127,9 +135,7 @@ export class SessionFacts implements SessionGuard {
         this.syncContext(ctx);
         this.model = ctx.model;
         this.thinking = ctx.thinkingLevel ?? this.pi.getThinkingLevel();
-        const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
-        const entries = manager && typeof manager.getEntries === "function" ? manager.getEntries() : [];
-        const metrics = sessionMetrics(entries);
+        const metrics = sessionMetrics(liveMetricEntries(ctx));
         this.elapsed = metrics.elapsed;
         this.turns = metrics.turns;
         return this.emit("session_start", { ctx });
@@ -198,13 +204,9 @@ export class SessionFacts implements SessionGuard {
         this.syncContext(ctx);
         if (this.sessionGeneration === generation) this.sessionGeneration++;
         this.failed = false;
-        this.runStarted = undefined;
         this.model = ctx.model ?? this.model;
         this.thinking = ctx.thinkingLevel ?? this.pi.getThinkingLevel();
-        const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
-        const entries = manager && typeof manager.getBranch === "function" ? manager.getBranch()
-          : manager && typeof manager.getEntries === "function" ? manager.getEntries() : [];
-        const metrics = sessionMetrics(entries);
+        const metrics = sessionMetrics(liveMetricEntries(ctx));
         this.elapsed = metrics.elapsed;
         this.turns = metrics.turns;
         return this.emitBranch({
@@ -278,16 +280,16 @@ export class SessionFacts implements SessionGuard {
   private syncContext(ctx: ExtensionContext): this {
     if (ctx === this.currentContext && this.active) return this;
     const key = this.active ? sessionKey(ctx) : this.sessionKeyValue;
-    this.sessionGeneration += key === this.sessionKeyValue ? 0 : 1;
+    if (key !== this.sessionKeyValue) this.sessionGeneration++;
     this.sessionKeyValue = key;
     const manager = ctx.sessionManager as Partial<ExtensionContext["sessionManager"]> | undefined;
     this.currentContext = ctx;
     this.cwd = ctx.cwd;
     this.mode = ctx.mode;
-    this.sessionId = manager && typeof manager.getSessionId === "function" ? manager.getSessionId() : this.sessionId;
-    this.sessionName = manager && typeof manager.getSessionName === "function" ? manager.getSessionName() ?? "" : this.sessionName;
-    this.sessionFile = manager && typeof manager.getSessionFile === "function" ? manager.getSessionFile() : this.sessionFile;
-    this.sessionDir = manager && typeof manager.getSessionDir === "function" ? manager.getSessionDir() : this.sessionDir;
+    this.sessionId = manager && typeof manager.getSessionId === "function" ? manager.getSessionId() : "";
+    this.sessionName = manager && typeof manager.getSessionName === "function" ? manager.getSessionName() ?? "" : "";
+    this.sessionFile = manager && typeof manager.getSessionFile === "function" ? manager.getSessionFile() : undefined;
+    this.sessionDir = manager && typeof manager.getSessionDir === "function" ? manager.getSessionDir() : "";
     return this;
   }
 
@@ -363,9 +365,15 @@ export class RuntimeScope {
   dispose(): Promise<void> {
     if (this.disposing) return this.disposing;
     this.disposed = true;
-    const pending = [...this.disposers.values()];
+    const pending = [...this.disposers.values()].reverse();
     this.disposers.clear();
-    this.disposing = Promise.allSettled(pending.reverse().map((disposer) => Promise.resolve().then(disposer))).then(() => undefined);
+    this.disposing = (async () => {
+      for (const disposer of pending) {
+        try {
+          await disposer();
+        } catch {}
+      }
+    })();
     return this.disposing;
   }
 }
@@ -381,31 +389,36 @@ export interface PluginRuntime extends SessionRuntime {
   readonly prompt: PromptPipeline;
 }
 
-function shutdownReason(event: unknown): string | undefined {
-  if (typeof event !== "object" || event === null || !("reason" in event)) return undefined;
-  const reason = (event as { reason?: unknown }).reason;
-  return typeof reason === "string" ? reason : undefined;
-}
+const runtimeSealers = new WeakMap<RuntimeScope, () => void>();
 
-/** Register host teardown after domain handlers: late registration on session_start runs after every factory handler. */
+/**
+ * Register teardown after domain handlers. `sealRuntime` gives the composition root a handler after every subsystem
+ * factory; standalone runtimes also register one on first session_start. Every shutdown disposes the scope regardless
+ * of payload shape.
+ */
 function wireRuntimeTeardown(pi: ExtensionAPI, scope: RuntimeScope): void {
   const offs: (() => void)[] = [];
   const track = (off: unknown): void => { if (typeof off === "function") offs.push(off as () => void); };
-  const dispose = (event: unknown): Promise<void> | undefined =>
-    event === undefined || shutdownReason(event) !== undefined ? scope.dispose() : undefined;
-  let started = false;
-  track(pi.on("session_start", () => {
-    if (started) return;
-    started = true;
-    track(pi.on("session_shutdown", (event) => dispose(event)));
-  }));
-  track(pi.on("session_shutdown", (event) => {
-    if (started) return;
-    return dispose(event);
+  let registered = false;
+  const register = (): void => {
+    if (registered) return;
+    registered = true;
+    track(pi.on("session_shutdown", () => scope.dispose()));
+  };
+  track(pi.on("session_start", register));
+  track(pi.on("session_shutdown", () => {
+    if (registered) return;
+    return scope.dispose();
   }));
   scope.onDispose(() => {
     for (const off of offs.splice(0).reverse()) off();
   });
+  runtimeSealers.set(scope, register);
+}
+
+/** Place the runtime teardown after all domain session_shutdown handlers registered by subsystem factories. */
+export function sealRuntime(runtime: SessionRuntime): void {
+  runtimeSealers.get(runtime.scope)?.();
 }
 
 /** Construct the session-scoped capabilities for one runtime without shared discovery. */

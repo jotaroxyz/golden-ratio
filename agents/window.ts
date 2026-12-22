@@ -8,7 +8,7 @@ import {
 import { type Child, elapsedTime, Subagents } from "./subagents.ts";
 import { borderText, frameRow } from "../tui/chrome.ts";
 import { formatDuration } from "../format.ts";
-import { branchMessages, TranscriptRenderer, type TranscriptMessage } from "../tui/transcript.ts";
+import { branchMessages, sessionTranscriptContext, TranscriptRenderer, type TranscriptMessage } from "../tui/transcript.ts";
 import { ASSISTANT_ROLE, TOOL_RESULT_ROLE } from "../session.ts";
 import { isRecord } from "../util.ts";
 
@@ -30,8 +30,6 @@ interface TranscriptGroup {
   unresolved: Set<string>;
   lines?: readonly string[];
   width?: number;
-  estimateLines?: number;
-  estimateWidth?: number;
   dirty: boolean;
 }
 
@@ -41,6 +39,8 @@ interface ChildTranscript {
   session?: Child["session"];
   revision: number;
   entryCount: number;
+  leafId?: string | null;
+  lastEntryId?: string;
   branchLength: number;
   groups: TranscriptGroup[];
   pending?: TranscriptGroup;
@@ -296,7 +296,8 @@ export class SubagentsWindow implements Component {
 
   private createTranscript(child: Child): ChildTranscript {
     return {
-      child, manager: child.manager, session: child.session, revision: -1, entryCount: -1, branchLength: 0,
+      child, manager: child.manager, session: child.session, revision: -1, entryCount: -1,
+      leafId: undefined, lastEntryId: undefined, branchLength: 0,
       groups: [], pending: undefined,
       streamingRenderer: this.newRenderer(), streamingContainer: new Container(),
       streamingSource: undefined, streamingDirty: false, errorText: new Text("", 1, 0),
@@ -321,7 +322,6 @@ export class SubagentsWindow implements Component {
       const group = this.startGroup(cache);
       group.messages.push(message);
       group.dirty = true;
-      group.estimateLines = undefined;
       const content = (message as { content?: unknown }).content;
       if (Array.isArray(content)) {
         for (const part of content) {
@@ -340,7 +340,6 @@ export class SubagentsWindow implements Component {
       }
       group.messages.push(message);
       group.dirty = true;
-      group.estimateLines = undefined;
       if (typeof id === "string") group.unresolved.delete(id);
       if (group.unresolved.size === 0) this.commitGroup(cache);
       return;
@@ -351,30 +350,6 @@ export class SubagentsWindow implements Component {
     this.commitGroup(cache);
   }
 
-  private estimateMessageLines(message: TranscriptMessage, width: number): number {
-    const content = (message as { content?: unknown }).content;
-    const columns = Math.max(20, width);
-    if (typeof content === "string") return Math.min(40, Math.max(1, Math.ceil(content.length / columns))) + 1;
-    if (!Array.isArray(content)) return 1;
-    let chars = 0;
-    for (const part of content) {
-      if (!isRecord(part)) continue;
-      if (typeof part.text === "string") chars += part.text.length;
-      else if (typeof part.thinking === "string") chars += part.thinking.length;
-    }
-    return Math.min(40, Math.max(1, Math.ceil(chars / columns))) + 1;
-  }
-
-  private estimateGroupLines(group: TranscriptGroup, width: number): number {
-    if (group.estimateLines !== undefined && group.estimateWidth === width) return group.estimateLines;
-    let lines = 0;
-    for (const message of group.messages) lines += this.estimateMessageLines(message, width);
-    const total = Math.max(1, lines);
-    group.estimateLines = total;
-    group.estimateWidth = width;
-    return total;
-  }
-
   private renderGroupLines(cache: ChildTranscript, group: TranscriptGroup, width: number): readonly string[] {
     if (!group.dirty && group.lines && group.width === width) return group.lines;
     group.renderer ??= this.newRenderer();
@@ -382,7 +357,7 @@ export class SubagentsWindow implements Component {
     group.container.clear();
     group.renderer.render(group.container, group.messages, {
       cwd: cache.child.manager.getCwd(),
-      resolveTool: cache.session?.getToolDefinition.bind(cache.session),
+      ...sessionTranscriptContext(cache.session),
     });
     const lines = group.container.render(width);
     group.lines = lines;
@@ -413,7 +388,7 @@ export class SubagentsWindow implements Component {
     cache.streamingRenderer.render(cache.streamingContainer, [child.streaming], {
       cwd: child.manager.getCwd(),
       streaming: child.streaming,
-      resolveTool: cache.session?.getToolDefinition.bind(cache.session),
+      ...sessionTranscriptContext(cache.session),
     });
     const lines = cache.streamingContainer.render(width);
     cache.streamingLines = lines;
@@ -446,11 +421,14 @@ export class SubagentsWindow implements Component {
       for (const group of cache.groups) group.dirty = true;
       cache.streamingDirty = true;
     }
-    if (child.revision !== cache.revision || cache.entryCount === -1) {
+    const leafId = child.manager.getLeafId();
+    if (child.revision !== cache.revision || cache.entryCount === -1 || leafId !== cache.leafId) {
       const entryCount = child.manager.getEntryCount();
-      if (entryCount !== cache.entryCount) {
+      if (entryCount !== cache.entryCount || leafId !== cache.leafId) {
         const branch = child.manager.getBranch();
-        if (branch.length < cache.branchLength) {
+        const prefixMatches = cache.branchLength === 0
+          || (branch.length >= cache.branchLength && branch[cache.branchLength - 1]?.id === cache.lastEntryId);
+        if (branch.length < cache.branchLength || !prefixMatches) {
           cache = this.createTranscript(child);
           this.transcripts.set(child.id, cache);
           this.resetView();
@@ -461,6 +439,8 @@ export class SubagentsWindow implements Component {
           for (const message of messages) this.pushMessage(cache, message);
         }
         cache.entryCount = entryCount;
+        cache.leafId = leafId;
+        cache.lastEntryId = branch.at(-1)?.id;
       }
       cache.revision = child.revision;
       if (child.streaming) {
@@ -489,118 +469,110 @@ export class SubagentsWindow implements Component {
     return cache.errorText.render(width);
   }
 
-  private segmentEstimate(cache: ChildTranscript, child: Child, index: number, width: number): number {
-    if (index < cache.groups.length) {
-      const group = cache.groups[index]!;
-      if (!group.dirty && group.lines && group.width === width) return group.lines.length;
-      return this.estimateGroupLines(group, width);
-    }
-    if (index === cache.groups.length) {
-      if (!child.streaming) return 0;
-      if (cache.streamingLines && cache.streamingWidth === width) return cache.streamingLines.length;
-      return this.estimateMessageLines(child.streaming, width);
-    }
-    return cache.errorText.render(width).length;
-  }
-
-  private estimatedTotal(cache: ChildTranscript, child: Child, width: number): number {
+  private totalLines(cache: ChildTranscript, child: Child, width: number): number {
     let total = 0;
-    for (const group of cache.groups) {
-      if (!group.dirty && group.lines && group.width === width) total += group.lines.length;
-      else if (group.estimateLines !== undefined && group.estimateWidth === width) total += group.estimateLines;
-      else total += this.estimateGroupLines(group, width);
+    for (let segment = 0; segment < cache.groups.length + 2; segment++) {
+      total += this.segmentLines(cache, child, segment, width).length;
     }
-    total += this.segmentEstimate(cache, child, cache.groups.length, width);
-    total += cache.errorText.render(width).length;
     return total;
   }
 
-  private anchorPosition(cache: ChildTranscript, child: Child, width: number, anchor: ViewAnchor): number {
-    let position = 0;
+  private normalizeAnchor(cache: ChildTranscript, child: Child, width: number, anchor: ViewAnchor): ViewAnchor | undefined {
     const segments = cache.groups.length + 2;
-    for (let index = 0; index < anchor.segment && index < segments; index++) {
-      position += this.segmentEstimate(cache, child, index, width);
+    if (anchor.segment >= segments) return undefined;
+    let segment = Math.max(0, anchor.segment);
+    let offset = Math.max(0, anchor.offset);
+    while (segment < segments) {
+      const lines = this.segmentLines(cache, child, segment, width);
+      if (offset < lines.length) return { segment, offset };
+      offset = Math.max(0, offset - lines.length);
+      segment++;
+    }
+    return undefined;
+  }
+
+  private positionOfAnchor(cache: ChildTranscript, child: Child, width: number, anchor: ViewAnchor): number {
+    let position = 0;
+    for (let segment = 0; segment < anchor.segment; segment++) {
+      position += this.segmentLines(cache, child, segment, width).length;
     }
     return position + anchor.offset;
   }
 
-  private bottomAnchor(cache: ChildTranscript, child: Child, width: number, pageSize: number): ViewAnchor {
-    if (pageSize <= 0) return { segment: 0, offset: 0 };
-    let needed = pageSize;
-    for (let segment = cache.groups.length + 1; segment >= 0; segment--) {
+  private anchorAtLine(cache: ChildTranscript, child: Child, width: number, position: number): ViewAnchor | undefined {
+    let remaining = Math.max(0, position);
+    for (let segment = 0; segment < cache.groups.length + 2; segment++) {
       const length = this.segmentLines(cache, child, segment, width).length;
-      if (length <= 0) continue;
-      if (length >= needed) return { segment, offset: length - needed };
-      needed -= length;
+      if (remaining < length) return { segment, offset: remaining };
+      remaining -= length;
     }
-    return { segment: 0, offset: 0 };
+    return undefined;
   }
 
-  private moveAnchorBackward(cache: ChildTranscript, child: Child, width: number, anchor: ViewAnchor, distance: number): ViewAnchor {
-    let segment = Math.max(0, Math.min(anchor.segment, cache.groups.length + 1));
-    let offset = Math.max(0, anchor.offset);
-    let remaining = distance;
-    while (remaining > 0) {
-      const lines = this.segmentLines(cache, child, segment, width);
-      if (offset > lines.length) offset = lines.length;
-      if (offset >= remaining) {
-        offset -= remaining;
-        break;
-      }
-      remaining -= offset;
-      if (segment === 0) {
-        offset = 0;
-        break;
-      }
-      segment--;
-      offset = this.segmentLines(cache, child, segment, width).length;
-    }
-    return { segment, offset };
-  }
-
-  private moveAnchorForward(cache: ChildTranscript, child: Child, width: number, anchor: ViewAnchor, distance: number): ViewAnchor | undefined {
-    const segments = cache.groups.length + 2;
+  private linesFromAnchor(
+    cache: ChildTranscript, child: Child, width: number, anchor: ViewAnchor, pageSize: number,
+  ): string[] {
+    const visible: string[] = [];
     let segment = anchor.segment;
-    let offset = Math.max(0, anchor.offset);
-    let remaining = distance;
-    if (segment >= segments) return undefined;
-    while (remaining > 0) {
+    let offset = anchor.offset;
+    while (segment < cache.groups.length + 2 && visible.length < pageSize) {
       const lines = this.segmentLines(cache, child, segment, width);
-      if (offset < lines.length) {
-        const available = lines.length - offset;
-        if (available > remaining) return { segment, offset: offset + remaining };
-        remaining -= available;
-        offset = 0;
+      if (offset >= lines.length) {
+        offset = Math.max(0, offset - lines.length);
         segment++;
-      } else {
-        offset -= lines.length;
-        segment++;
+        continue;
       }
-      if (segment >= segments) return undefined;
+      const end = Math.min(lines.length, offset + (pageSize - visible.length));
+      for (let index = offset; index < end; index++) visible.push(lines[index]!);
+      if (end < lines.length) break;
+      offset = 0;
+      segment++;
     }
-    return { segment, offset };
+    return visible;
   }
 
-  private applyScroll(cache: ChildTranscript, child: Child, width: number, pageSize: number): void {
+  private applyScroll(
+    cache: ChildTranscript, child: Child, width: number, pageSize: number, total: number,
+  ): void {
+    const maximum = Math.max(0, total - pageSize);
     const delta = this.pendingScroll;
     this.pendingScroll = 0;
     if (delta === 0) return;
-    if (this.follow) {
-      if (delta > 0) return;
-      this.anchor = this.bottomAnchor(cache, child, width, pageSize);
-      this.follow = false;
-    }
-    const start = this.anchor ?? { segment: 0, offset: 0 };
-    if (delta < 0) {
-      this.anchor = this.moveAnchorBackward(cache, child, width, start, -delta);
+    if (maximum <= 0) {
+      this.anchor = this.follow ? undefined : this.anchorAtLine(cache, child, width, 0);
+      this.scroll = 0;
       return;
     }
-    const next = this.moveAnchorForward(cache, child, width, start, delta);
-    if (next) this.anchor = next;
-    else {
+    if (this.follow) {
+      if (delta > 0) {
+        this.scroll = maximum;
+        return;
+      }
+      const target = Math.max(0, maximum + delta);
+      this.follow = false;
+      this.anchor = this.anchorAtLine(cache, child, width, target);
+      this.scroll = target;
+      return;
+    }
+    const normalized = this.anchor ? this.normalizeAnchor(cache, child, width, this.anchor) : undefined;
+    const position = normalized
+      ? Math.min(maximum, this.positionOfAnchor(cache, child, width, normalized))
+      : maximum;
+    const target = Math.max(0, Math.min(maximum, position + delta));
+    if (delta > 0 && target >= maximum) {
       this.follow = true;
       this.anchor = undefined;
+      this.scroll = maximum;
+      return;
     }
+    this.anchor = this.anchorAtLine(cache, child, width, target);
+    if (!this.anchor) {
+      this.follow = true;
+      this.scroll = maximum;
+      return;
+    }
+    this.follow = false;
+    this.scroll = target;
   }
 
   private tailLines(cache: ChildTranscript, child: Child, width: number, pageSize: number): string[] {
@@ -628,60 +600,44 @@ export class SubagentsWindow implements Component {
   private renderViewport(
     cache: ChildTranscript, child: Child, width: number, pageSize: number,
   ): { lines: string[]; total: number; maximum: number } {
-    this.applyScroll(cache, child, width, pageSize);
-    const segments = cache.groups.length + 2;
-    if (!this.follow && this.anchor && this.anchor.segment >= segments) {
-      this.follow = true;
-      this.anchor = undefined;
+    const total = this.totalLines(cache, child, width);
+    if (pageSize <= 0) {
+      this.pendingScroll = 0;
+      this.scroll = 0;
+      return { lines: [], total, maximum: 0 };
     }
-    if (this.follow) {
-      const total = this.estimatedTotal(cache, child, width);
-      const lines = this.tailLines(cache, child, width, pageSize);
-      const maximum = Math.max(0, total - pageSize);
-      this.scroll = maximum;
-      return { lines, total, maximum };
-    }
-    let segment = this.anchor?.segment ?? 0;
-    let offset = this.anchor?.offset ?? 0;
-    if (offset < 0) offset = 0;
-    while (segment < segments) {
-      const lines = this.segmentLines(cache, child, segment, width);
-      if (offset < lines.length) break;
-      offset -= lines.length;
-      segment++;
-    }
-    if (segment >= segments) {
-      this.follow = true;
-      this.anchor = undefined;
-      const total = this.estimatedTotal(cache, child, width);
-      const lines = this.tailLines(cache, child, width, pageSize);
-      const maximum = Math.max(0, total - pageSize);
-      this.scroll = maximum;
-      return { lines, total, maximum };
-    }
-    const top: ViewAnchor = { segment, offset };
-    this.anchor = top;
-    const visible: string[] = [];
-    let currentSegment = segment;
-    let currentOffset = offset;
-    while (currentSegment < segments && visible.length < pageSize) {
-      const lines = this.segmentLines(cache, child, currentSegment, width);
-      if (currentOffset >= lines.length) {
-        currentOffset -= lines.length;
-        currentSegment++;
-        continue;
-      }
-      const end = Math.min(lines.length, currentOffset + (pageSize - visible.length));
-      for (let index = currentOffset; index < end; index++) visible.push(lines[index]!);
-      if (end < lines.length) break;
-      currentOffset = 0;
-      currentSegment++;
-    }
-    const total = this.estimatedTotal(cache, child, width);
     const maximum = Math.max(0, total - pageSize);
-    const position = this.anchorPosition(cache, child, width, top);
-    this.scroll = Math.max(0, Math.min(maximum, position));
-    return { lines: visible, total, maximum };
+    this.applyScroll(cache, child, width, pageSize, total);
+    if (this.follow) {
+      const lines = this.tailLines(cache, child, width, pageSize);
+      this.scroll = maximum;
+      return { lines, total, maximum };
+    }
+    const anchor = this.anchor ?? { segment: 0, offset: 0 };
+    let normalized = this.normalizeAnchor(cache, child, width, anchor);
+    if (!normalized) {
+      this.follow = true;
+      this.anchor = undefined;
+      this.scroll = maximum;
+      return { lines: this.tailLines(cache, child, width, pageSize), total, maximum };
+    }
+    let position = this.positionOfAnchor(cache, child, width, normalized);
+    if (position > maximum) {
+      position = maximum;
+      normalized = this.anchorAtLine(cache, child, width, position);
+      if (!normalized) {
+        this.follow = true;
+        this.anchor = undefined;
+        this.scroll = maximum;
+        return { lines: this.tailLines(cache, child, width, pageSize), total, maximum };
+      }
+    }
+    this.anchor = normalized;
+    this.scroll = position;
+    return {
+      lines: this.linesFromAnchor(cache, child, width, normalized, pageSize),
+      total, maximum,
+    };
   }
 
   render(width: number): string[] {
@@ -837,8 +793,6 @@ export class SubagentsWindow implements Component {
         try { group.container?.invalidate(); } catch { /* a malformed entry cannot break invalidation; keep the window usable. */ }
         group.lines = undefined;
         group.width = undefined;
-        group.estimateLines = undefined;
-        group.estimateWidth = undefined;
         group.dirty = true;
       }
       try { cache.streamingContainer.invalidate(); } catch { /* a malformed entry cannot break invalidation; keep the window usable. */ }

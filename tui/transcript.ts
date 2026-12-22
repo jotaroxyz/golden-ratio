@@ -2,11 +2,17 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   AssistantMessageComponent, BashExecutionComponent, BranchSummaryMessageComponent,
   CustomMessageComponent, ToolExecutionComponent, UserMessageComponent,
-  sessionEntryToContextMessages, type SessionEntry, type TruncationResult,
+  createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
+  createGrepToolDefinition, createLsToolDefinition, createPowerShellToolDefinition,
+  createReadToolDefinition, createWriteToolDefinition,
+  sessionEntryToContextMessages, type MessageRenderer, type SessionEntry,
+  type ToolRenderers, type TruncationResult,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Text, type TUI } from "@earendil-works/pi-tui";
 import { isRecord } from "../util.ts";
 import { ASSISTANT_ROLE, TOOL_RESULT_ROLE, USER_ROLE } from "../session.ts";
+import { withUserPromptIterations } from "../piutify/user.ts";
+import { singleLine, stripTerminalControls, terminalLine } from "./text.ts";
 
 export type TranscriptMessage = AgentMessage;
 type ResolvedTool = ConstructorParameters<typeof ToolExecutionComponent>[4];
@@ -17,6 +23,11 @@ type ToolResultPart = ToolResultPayload["content"][number];
 
 const TRUNCATED = { truncated: true } as TruncationResult;
 const convertedEntries = new WeakMap<object, AgentMessage[]>();
+const RENDERABLE_ROLES: ReadonlySet<string> = new Set([
+  USER_ROLE, ASSISTANT_ROLE, TOOL_RESULT_ROLE, "custom", "compactionSummary", "branchSummary", "bashExecution",
+]);
+
+const isRenderableRole = (role: unknown): role is string => typeof role === "string" && RENDERABLE_ROLES.has(role);
 
 /** Convert session-branch entries into renderable transcript messages. */
 export function branchMessages(entries: Iterable<unknown>, options: { summaries?: boolean } = {}): TranscriptMessage[] {
@@ -34,6 +45,7 @@ export function branchMessages(entries: Iterable<unknown>, options: { summaries?
       }
     }
     for (const message of converted) {
+      if (!isRenderableRole(message.role)) continue;
       if (options.summaries === false && (message.role === "compactionSummary" || message.role === "branchSummary")) continue;
       if (message.role === "custom" && !message.display) continue;
       messages.push(message);
@@ -76,6 +88,191 @@ function normalizedParts<T>(raw: unknown[], isPart: (part: unknown) => part is T
   return valid ?? (raw as unknown as T[]);
 }
 
+function sanitizeValue<T>(value: T): T {
+  const results = new WeakMap<object, unknown>();
+  const active = new WeakSet<object>();
+  const visit = (input: unknown): unknown => {
+    if (typeof input === "string") return stripTerminalControls(input);
+    if (Array.isArray(input)) {
+      if (results.has(input)) return results.get(input);
+      if (active.has(input)) return input;
+      active.add(input);
+      let copy: unknown[] | undefined;
+      for (let index = 0; index < input.length; index++) {
+        const item: unknown = input[index];
+        const clean = visit(item);
+        if (!copy) {
+          if (clean !== item) {
+            copy = input.slice(0, index);
+            copy.push(clean);
+          }
+        } else {
+          copy.push(clean);
+        }
+      }
+      const sanitized = copy ?? input;
+      active.delete(input);
+      results.set(input, sanitized);
+      return sanitized;
+    }
+    if (!isRecord(input)) return input;
+    if (results.has(input)) return results.get(input);
+    if (active.has(input)) return input;
+    active.add(input);
+    let copy: Record<string, unknown> | undefined;
+    for (const [key, item] of Object.entries(input)) {
+      const clean = visit(item);
+      if (!copy) {
+        if (clean !== item) copy = { ...input };
+      }
+      if (copy) copy[key] = clean;
+    }
+    const sanitized = copy ?? input;
+    active.delete(input);
+    results.set(input, sanitized);
+    return sanitized;
+  };
+  return visit(value) as T;
+}
+
+function sanitizeParts<T>(parts: T[], sanitize: (part: T) => T): T[] {
+  let copy: T[] | undefined;
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index]!;
+    const clean = sanitize(part);
+    if (!copy) {
+      if (clean !== part) {
+        copy = parts.slice(0, index);
+        copy.push(clean);
+      }
+    } else {
+      copy.push(clean);
+    }
+  }
+  return copy ?? parts;
+}
+
+function sanitizeAssistantPart(part: AssistantPart): AssistantPart {
+  if (part.type === "text") {
+    const text = stripTerminalControls(part.text);
+    return text === part.text ? part : { ...part, text };
+  }
+  if (part.type === "thinking") {
+    const thinking = stripTerminalControls(part.thinking);
+    return thinking === part.thinking ? part : { ...part, thinking };
+  }
+  const args = sanitizeValue(part.arguments);
+  return args === part.arguments ? part : { ...part, arguments: args };
+}
+
+function sanitizeAssistantPayload(message: TranscriptMessage, content: AssistantPayload["content"], source: unknown): AssistantPayload {
+  const raw = message as unknown as Record<string, unknown>;
+  const rawError = raw.errorMessage;
+  const errorMessage = typeof rawError === "string" ? stripTerminalControls(rawError) : rawError;
+  if (source === content && errorMessage === rawError) return message as unknown as AssistantPayload;
+  const payload: Record<string, unknown> = { ...raw, content };
+  if (typeof rawError === "string") payload.errorMessage = errorMessage;
+  return payload as unknown as AssistantPayload;
+}
+
+function sanitizeToolResultPart(part: ToolResultPart): ToolResultPart {
+  if (part.type === "text" && typeof part.text === "string") {
+    const text = stripTerminalControls(part.text);
+    return text === part.text ? part : { ...part, text };
+  }
+  if (part.type === "image" && typeof part.mimeType === "string") {
+    const mimeType = stripTerminalControls(part.mimeType);
+    return mimeType === part.mimeType ? part : { ...part, mimeType };
+  }
+  if (typeof part.text === "string") {
+    const text = stripTerminalControls(part.text);
+    return text === part.text ? part : { ...part, text };
+  }
+  return part;
+}
+
+function sanitizeCustomContent(content: unknown): unknown {
+  if (typeof content === "string") return stripTerminalControls(content);
+  if (!Array.isArray(content)) return content;
+  return content.map((part: unknown) => {
+    if (!isRecord(part)) return part;
+    let copy: Record<string, unknown> | undefined;
+    for (const key of ["text", "mimeType"] as const) {
+      const value = part[key];
+      if (typeof value !== "string") continue;
+      const clean = stripTerminalControls(value);
+      if (clean !== value) {
+        copy ??= { ...part };
+        copy[key] = clean;
+      }
+    }
+    return copy ?? part;
+  });
+}
+
+function assistantTerminalError(message: TranscriptMessage): string | undefined {
+  if (message.role !== ASSISTANT_ROLE) return undefined;
+  if (message.stopReason === "aborted") {
+    const detail = typeof message.errorMessage === "string" ? message.errorMessage : undefined;
+    return detail && detail !== "Request was aborted" ? detail : "Operation aborted";
+  }
+  if (message.stopReason === "error") return message.errorMessage || "Error";
+  return undefined;
+}
+
+function sameToolPresentation(left: ResolvedTool, right: ResolvedTool): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.renderShell === right.renderShell
+    && left.renderCall === right.renderCall
+    && left.renderResult === right.renderResult;
+}
+
+const builtInRendererCache = new Map<string, ResolvedTool>();
+function builtInToolRenderers(name: string): ToolRenderers | undefined {
+  if (builtInRendererCache.has(name)) return builtInRendererCache.get(name) as ToolRenderers | undefined;
+  let definition: NonNullable<ResolvedTool>;
+  switch (name) {
+    case "bash": definition = createBashToolDefinition(""); break;
+    case "powershell": definition = createPowerShellToolDefinition(""); break;
+    case "read": definition = createReadToolDefinition(""); break;
+    case "edit": definition = createEditToolDefinition(""); break;
+    case "write": definition = createWriteToolDefinition(""); break;
+    case "grep": definition = createGrepToolDefinition(""); break;
+    case "find": definition = createFindToolDefinition(""); break;
+    case "ls": definition = createLsToolDefinition(""); break;
+    default:
+      builtInRendererCache.set(name, undefined);
+      return undefined;
+  }
+  const renderers: ToolRenderers = {
+    renderShell: definition.renderShell,
+    renderCall: definition.renderCall,
+    renderResult: definition.renderResult,
+  };
+  builtInRendererCache.set(name, renderers);
+  return renderers;
+}
+
+function withBuiltInToolRenderers(name: string, definition: ResolvedTool): ToolRenderers | undefined {
+  if (!definition) return builtInToolRenderers(name);
+  return {
+    renderShell: definition.renderShell,
+    renderCall: definition.renderCall,
+    renderResult: definition.renderResult,
+  };
+}
+
+interface TranscriptExtensionRunner {
+  resolveToolRenderers(name: string, base: () => ToolRenderers | undefined): ToolRenderers | undefined;
+  getMessageRenderer(customType: string): MessageRenderer | undefined;
+}
+
+export interface TranscriptSession {
+  getToolDefinition(name: string): ResolvedTool;
+  readonly extensionRunner?: TranscriptExtensionRunner;
+}
+
 export interface TranscriptRendererOptions {
   tui: TUI;
   hideThinking?: boolean;
@@ -85,10 +282,39 @@ export interface TranscriptContext {
   cwd: string;
   streaming?: TranscriptMessage;
   resolveTool?: (name: string) => ResolvedTool;
+  resolveMessage?: (customType: string) => MessageRenderer | undefined;
+  /** First user-prompt ordinal for this message slice; defaults to 1. */
+  userPromptOrdinal?: number;
+}
+
+const sessionContexts = new WeakMap<object, Pick<TranscriptContext, "resolveTool" | "resolveMessage">>();
+
+/** Build the same tool-renderer and custom-message presentation pipeline pi chat uses for a live session. */
+export function sessionTranscriptContext(session: TranscriptSession | undefined): Pick<TranscriptContext, "resolveTool" | "resolveMessage"> {
+  if (!session) return {};
+  let presentation = sessionContexts.get(session);
+  if (presentation) return presentation;
+  const resolvedTools = new Map<string, { runner: unknown; source: ResolvedTool; resolved: ResolvedTool }>();
+  const resolveTool = (name: string): ResolvedTool => {
+    const runner = session.extensionRunner;
+    const source = session.getToolDefinition(name);
+    const cached = resolvedTools.get(name);
+    if (cached && cached.runner === runner && cached.source === source) return cached.resolved;
+    const base = () => withBuiltInToolRenderers(name, source);
+    const resolved = runner ? runner.resolveToolRenderers(name, base) : base();
+    resolvedTools.set(name, { runner, source, resolved });
+    return resolved;
+  };
+  const resolveMessage = (customType: string): MessageRenderer | undefined =>
+    session.extensionRunner?.getMessageRenderer(customType);
+  presentation = { resolveTool, resolveMessage };
+  sessionContexts.set(session, presentation);
+  return presentation;
 }
 
 interface CachedUser {
   text: string;
+  ordinal: number;
   component: UserMessageComponent;
 }
 
@@ -108,13 +334,21 @@ interface CachedTool {
   complete: boolean;
   resultMessage?: TranscriptMessage;
   resultSource?: unknown;
+  synthetic?: string;
   component: ToolExecutionComponent;
 }
 
 type CachedExtra =
   | { role: "compactionSummary"; summary: string; component: Text }
   | { role: "branchSummary"; summary: string; component: BranchSummaryMessageComponent }
-  | { role: "custom"; customType: string; content: string | readonly unknown[]; component: CustomMessageComponent }
+  | {
+    role: "custom";
+    customType: string;
+    content: unknown;
+    details: unknown;
+    renderer: MessageRenderer | undefined;
+    component: CustomMessageComponent;
+  }
   | {
     role: "bashExecution";
     command: string;
@@ -149,17 +383,23 @@ export class TranscriptRenderer {
     const seenAssistants = new Set<number>();
     const seenTools = new Set<string>();
     const seenExtras = new Set<number>();
+    let userPromptOrdinal = typeof context.userPromptOrdinal === "number" && Number.isFinite(context.userPromptOrdinal)
+      ? Math.max(1, Math.floor(context.userPromptOrdinal))
+      : 1;
 
     for (const [index, message] of messages.entries()) {
       try {
+        if (!isRenderableRole((message as { role?: unknown }).role)) continue;
         if (message.role === USER_ROLE) {
-          const text = userMessageText(message);
+          const text = stripTerminalControls(userMessageText(message));
+          if (!text.trim()) continue;
+          const ordinal = userPromptOrdinal++;
           const cached = this.users.get(index);
-          if (cached?.text === text) {
+          if (cached?.text === text && cached.ordinal === ordinal) {
             container.addChild(cached.component);
           } else {
-            const component = new UserMessageComponent(text);
-            this.users.set(index, { text, component });
+            const component = withUserPromptIterations([ordinal], () => new UserMessageComponent(text));
+            this.users.set(index, { text, ordinal, component });
             container.addChild(component);
           }
           seenUsers.add(index);
@@ -176,40 +416,58 @@ export class TranscriptRenderer {
             // Null/missing content is empty like pi; genuinely malformed non-arrays stay unrenderable.
             const raw: unknown = source ?? [];
             if (!Array.isArray(raw)) continue;
-            content = normalizedParts(raw, isAssistantPart);
+            content = sanitizeParts(normalizedParts(raw, isAssistantPart), sanitizeAssistantPart);
             assistant = cached?.component ?? new AssistantMessageComponent(undefined, this.options.hideThinking);
-            const payload = source === content ? message : { ...message, content };
+            const payload = sanitizeAssistantPayload(message, content, source);
             assistant.updateContent(payload, streaming);
             this.assistants.set(index, { message, source, content, streaming, component: assistant });
           }
           container.addChild(assistant);
           seenAssistants.add(index);
+          const terminalError = streaming ? undefined : assistantTerminalError(message);
           for (const part of content) {
             if (part.type !== "toolCall") continue;
-            const resolved = context.resolveTool?.(part.name);
+            const resolved = context.resolveTool ? context.resolveTool(part.name) : builtInToolRenderers(part.name);
             const cachedTool = this.tools.get(part.id);
             let tool: ToolExecutionComponent;
-            if (cachedTool && cachedTool.name === part.name && cachedTool.resolved === resolved && cachedTool.cwd === context.cwd) {
+            let entry: CachedTool;
+            if (
+              cachedTool
+              && cachedTool.name === part.name
+              && sameToolPresentation(cachedTool.resolved, resolved)
+              && cachedTool.cwd === context.cwd
+            ) {
               tool = cachedTool.component;
-              if (streaming || cachedTool.args !== part.arguments) {
+              entry = cachedTool;
+              entry.resolved = resolved;
+              if (streaming || entry.args !== part.arguments) {
                 tool.updateArgs(part.arguments);
-                cachedTool.args = part.arguments;
+                entry.args = part.arguments;
               }
-              if (!streaming && !cachedTool.complete) {
+              if (!streaming && !entry.complete) {
                 tool.setArgsComplete();
-                cachedTool.complete = true;
+                entry.complete = true;
               }
             } else {
+              const displayName = singleLine(part.name) || "Tool";
               tool = new ToolExecutionComponent(
-                part.name, part.id, part.arguments, { showImages: false }, resolved, this.options.tui, context.cwd,
+                displayName, stripTerminalControls(part.id), part.arguments,
+                { showImages: false }, resolved, this.options.tui, context.cwd,
               );
-              const entry: CachedTool = {
+              entry = {
                 name: part.name, resolved, cwd: context.cwd, args: part.arguments, complete: false, component: tool,
               };
               this.tools.set(part.id, entry);
               if (!streaming) {
                 tool.setArgsComplete();
                 entry.complete = true;
+              }
+            }
+            if (terminalError !== undefined && entry.resultMessage === undefined) {
+              const text = stripTerminalControls(terminalError);
+              if (entry.synthetic !== text) {
+                tool.updateResult({ content: [{ type: "text", text }], isError: true });
+                entry.synthetic = text;
               }
             }
             container.addChild(tool);
@@ -222,65 +480,104 @@ export class TranscriptRenderer {
           if (cached.resultMessage === message && cached.resultSource === source) continue;
           const raw: unknown = source ?? [];
           if (!Array.isArray(raw)) continue;
-          const content = normalizedParts(raw, isToolResultPart);
-          const payload = source === content ? message as unknown as ToolResultPayload : { ...message, content };
+          const content = sanitizeParts(normalizedParts(raw, isToolResultPart), sanitizeToolResultPart);
+          const rawDetails = (message as { details?: unknown }).details;
+          const details = sanitizeValue(rawDetails);
+          let payload: ToolResultPayload;
+          if (source === content && details === rawDetails) {
+            payload = message;
+          } else {
+            payload = {
+              ...message,
+              content,
+              ...(details !== rawDetails ? { details } : {}),
+            };
+          }
           cached.component.updateResult(payload);
           cached.resultMessage = message;
           cached.resultSource = source;
+          cached.synthetic = undefined;
         } else if (message.role === "compactionSummary") {
+          const summary = stripTerminalControls(message.summary);
           const cached = this.extras.get(index);
-          if (cached?.role === "compactionSummary" && cached.summary === message.summary) {
+          if (cached?.role === "compactionSummary" && cached.summary === summary) {
             container.addChild(cached.component);
           } else {
-            const component = new Text(`compacted\n${message.summary}`, 1, 0);
-            this.extras.set(index, { role: "compactionSummary", summary: message.summary, component });
+            const component = new Text(`compacted\n${summary}`, 1, 0);
+            this.extras.set(index, { role: "compactionSummary", summary, component });
             container.addChild(component);
           }
           seenExtras.add(index);
         } else if (message.role === "branchSummary") {
+          const summary = stripTerminalControls(message.summary);
           const cached = this.extras.get(index);
-          if (cached?.role === "branchSummary" && cached.summary === message.summary) {
+          if (cached?.role === "branchSummary" && cached.summary === summary) {
             container.addChild(cached.component);
           } else {
-            const component = new BranchSummaryMessageComponent(message);
-            this.extras.set(index, { role: "branchSummary", summary: message.summary, component });
+            const payload = summary === message.summary ? message : { ...message, summary };
+            const component = new BranchSummaryMessageComponent(payload);
+            this.extras.set(index, { role: "branchSummary", summary, component });
             container.addChild(component);
           }
           seenExtras.add(index);
         } else if (message.role === "custom") {
           if (!message.display) continue;
+          const renderer = context.resolveMessage?.(message.customType);
+          const rawDetails = (message as { details?: unknown }).details;
           const cached = this.extras.get(index);
-          if (cached?.role === "custom" && cached.customType === message.customType && cached.content === message.content) {
+          if (
+            cached?.role === "custom"
+            && cached.customType === message.customType
+            && cached.content === message.content
+            && cached.details === rawDetails
+            && cached.renderer === renderer
+          ) {
             container.addChild(cached.component);
           } else {
-            const component = new CustomMessageComponent(message);
+            const customType = singleLine(message.customType) || "custom";
+            const content = sanitizeCustomContent(message.content);
+            const details = sanitizeValue(rawDetails);
+            const payload = customType === message.customType && content === message.content && details === rawDetails
+              ? message
+              : {
+                ...message,
+                customType,
+                content,
+                ...(details !== rawDetails ? { details } : {}),
+              };
+            const component = new CustomMessageComponent(payload as ConstructorParameters<typeof CustomMessageComponent>[0], renderer);
             this.extras.set(index, {
-              role: "custom", customType: message.customType, content: message.content, component,
+              role: "custom", customType: message.customType, content: message.content,
+              details: rawDetails, renderer, component,
             });
             container.addChild(component);
           }
           seenExtras.add(index);
         } else if (message.role === "bashExecution") {
+          const command = terminalLine(message.command);
+          const output = stripTerminalControls(message.output);
+          const fullOutputPath = message.fullOutputPath === undefined ? undefined : terminalLine(message.fullOutputPath);
+          const fullOutputError = message.fullOutputError === undefined ? undefined : stripTerminalControls(message.fullOutputError);
           const cached = this.extras.get(index);
           if (
             cached?.role === "bashExecution"
-            && cached.command === message.command
-            && cached.output === message.output
+            && cached.command === command
+            && cached.output === output
             && cached.exitCode === message.exitCode
             && cached.cancelled === message.cancelled
             && cached.truncated === message.truncated
             && cached.excludeFromContext === message.excludeFromContext
-            && cached.fullOutputPath === message.fullOutputPath
-            && cached.fullOutputError === message.fullOutputError
+            && cached.fullOutputPath === fullOutputPath
+            && cached.fullOutputError === fullOutputError
           ) {
             container.addChild(cached.component);
           } else {
-            const bash = new BashExecutionComponent(message.command, this.options.tui, message.excludeFromContext);
+            const bash = new BashExecutionComponent(command, this.options.tui, message.excludeFromContext);
             try {
-              if (message.output) bash.appendOutput(message.output);
+              if (output) bash.appendOutput(output);
               bash.setComplete(
                 message.exitCode, message.cancelled, message.truncated ? TRUNCATED : undefined,
-                message.fullOutputPath, message.fullOutputError,
+                fullOutputPath, fullOutputError,
               );
             } catch (error) {
               bash.setComplete(undefined, true);
@@ -288,14 +585,14 @@ export class TranscriptRenderer {
             }
             this.extras.set(index, {
               role: "bashExecution",
-              command: message.command,
-              output: message.output,
+              command,
+              output,
               exitCode: message.exitCode,
               cancelled: message.cancelled,
               truncated: message.truncated,
               excludeFromContext: message.excludeFromContext,
-              fullOutputPath: message.fullOutputPath,
-              fullOutputError: message.fullOutputError,
+              fullOutputPath,
+              fullOutputError,
               component: bash,
             });
             container.addChild(bash);

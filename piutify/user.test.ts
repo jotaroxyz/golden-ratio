@@ -5,7 +5,7 @@ import { SessionManager, UserMessageComponent, getMarkdownTheme, initTheme, type
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { validateThemeJson } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme-schema.js";
 import { loadThemeFromPath, setThemeInstance, setThemeJsonValidator } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
-import { installUserPrompts } from "./user.ts";
+import { installUserPrompts, withUserPromptIterations } from "./user.ts";
 
 setThemeJsonValidator(validateThemeJson);
 initTheme("dark");
@@ -116,4 +116,50 @@ test("theme invalidation refreshes cached prompts and uninstall restores native 
     assert.deepEqual(component.render(80), native);
     assert.deepEqual(new UserMessageComponent("hello").render(80), native);
   } finally { restore(); initTheme("dark"); }
+});
+
+test("untrusted prompt text is sanitized before Markdown rendering", () => {
+  const session = SessionManager.inMemory();
+  const restore = installUserPrompts(() => dark, () => session.getBranch());
+  try {
+    const injected = "\x1b[2Jhello \x1b]0;title\x07\x1b]8;;https://invalid\x1b\\link\x1b]8;;\x1b\\\u009b2J\u202eevil\u2066";
+    let transformed = "";
+    const component = new UserMessageComponent(injected, getMarkdownTheme(), 1, [
+      (text) => { transformed = text; return text; },
+    ]);
+    const raw = component.render(120).join("\n");
+    assert.match(plain(component, 120).join("\n"), /1> hello linkevil/);
+    assert.equal(transformed, "hello linkevil");
+    assert.doesNotMatch(raw, /\x1b\]0;|\x1b\]8;|https:\/\/invalid|title/);
+    const withoutZonesAndTheme = raw.replace(/\x1b\]133;[ABC]\x07/g, "").replace(/\x1b\[[\d;]*m/g, "");
+    assert.doesNotMatch(withoutZonesAndTheme, /[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
+  } finally { restore(); }
+});
+
+test("explicit prompt scopes isolate foreign transcripts and never fall back to the active branch", () => {
+  const session = SessionManager.inMemory();
+  append(session, "parent 1");
+  append(session, "parent 2");
+  append(session, "parent 3");
+  const restore = installUserPrompts(() => dark, () => session.getBranch());
+  try {
+    const child = withUserPromptIterations([1, 2], () => [
+      new UserMessageComponent("child 1"),
+      new UserMessageComponent("child 2"),
+    ]);
+    assert.deepEqual(child.map((component) => plain(component)), [
+      centered(["1> child 1"]), centered(["2> child 2"]),
+    ]);
+    const extra = withUserPromptIterations([7], () => [
+      new UserMessageComponent("scoped"),
+      new UserMessageComponent("beyond"),
+    ]);
+    assert.deepEqual(extra.map((component) => plain(component)), [
+      centered(["7> scoped"]), centered(["8> beyond"]),
+    ]);
+    const foreign = new UserMessageComponent("foreign", getMarkdownTheme(), 1, [], "foreign-id");
+    assert.deepEqual(plain(foreign), centered(["1> foreign"]));
+    assert.throws(() => withUserPromptIterations([9], () => { throw new Error("boom"); }));
+    assert.deepEqual(plain(new UserMessageComponent("after throw")), centered(["4> after throw"]));
+  } finally { restore(); }
 });

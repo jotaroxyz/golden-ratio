@@ -58,11 +58,43 @@ export function registerAutoResume(
     }
     return kept ? { messages: kept } : undefined;
   });
+
+  // The run's own response decides failure; a failed post-response compaction is housekeeping
+  // and must not turn a completed run into a new hidden model turn.
+  let responseFailed = false;
+  let compactionFailed = false;
+  let sawResponse = false;
+  const reset = () => {
+    responseFailed = false;
+    compactionFailed = false;
+    sawResponse = false;
+  };
+  const offStart = source.on("agent_start", reset);
+  const offSession = source.on("session_start", reset);
+  const offTree = source.on("session_tree", reset);
+  const offMessage = source.on("message_end", (event) => {
+    sawResponse = true;
+    responseFailed = event.stopReason === "error";
+  });
+  const offCompact = source.on("session_compact_failed", (event) => {
+    if (!event.willRetry && !event.aborted) compactionFailed = true;
+  });
   const offSettled = source.on("agent_settled", (event) => {
-    if (event.outcome === "failed" && !event.aborted && enabled()) requestTurn(pi);
+    // A supplied facts implementation may report failure without response-level events;
+    // trust that fallback only when this run produced no response of its own.
+    const failed = responseFailed
+      || (compactionFailed && !sawResponse)
+      || (event.outcome === "failed" && !sawResponse);
+    reset();
+    if (failed && !event.aborted && enabled()) requestTurn(pi);
   });
   return () => {
     offContext();
+    offStart();
+    offSession();
+    offTree();
+    offMessage();
+    offCompact();
     offSettled();
     owned?.dispose();
   };

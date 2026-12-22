@@ -1,9 +1,11 @@
-import { homedir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   createBashToolDefinition,
   createLocalPowerShellOperations,
   createPowerShellToolDefinition,
   defineTool,
+  getPackageDir,
   type BashToolInput,
   type ExtensionAPI,
   type ToolDefinition,
@@ -13,6 +15,11 @@ import { isRecord } from "../util.ts";
 import { createBashqolOperations, type BackgroundJob, type BackgroundJobs } from "./bash-process.ts";
 import { withShellOutput } from "./output.ts";
 import { DEFAULT_TIMEOUT_SECONDS, normalizeShellArguments } from "./shell-args.ts";
+
+/** Use the host's shell-path normalization so qol accepts exactly what the built-in shell tool accepts. */
+const hostPaths = await import(pathToFileURL(join(getPackageDir(), "dist/utils/paths.js")).href) as {
+  normalizePath(input: string): string;
+};
 
 const TIMEOUT_DESCRIPTION = `Timeout in seconds (optional, default ${DEFAULT_TIMEOUT_SECONDS})`;
 type ShellDefinition = ReturnType<typeof createBashToolDefinition>;
@@ -76,7 +83,7 @@ export function createBashqolDefinition(
     (cwd: string) => {
       const active = enabled();
       const settings = getSettings();
-      const shellPath = active ? settings.shellPath?.replace(/^~(?=$|[\\/])/, homedir()) : settings.shellPath;
+      const shellPath = settings.shellPath === undefined ? undefined : hostPaths.normalizePath(settings.shellPath);
       return [cwd, shellPath, settings.shellCommandPrefix, active] as const;
     },
     ([cwd, shellPath, prefix, active]) =>

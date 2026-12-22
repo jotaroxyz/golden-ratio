@@ -98,7 +98,10 @@ test("grouped runnable ids keep direct routing and completions through both alia
   for (const alias of ["gr", "golden-ratio"]) {
     const command = app.commands.get(alias)!;
     assert.ok(command.getArgumentCompletions);
-    assert.deepEqual(command.getArgumentCompletions("qol"), [{ value: "qol.history", label: "qol.history" }]);
+    assert.deepEqual(command.getArgumentCompletions("qol"), [
+      { value: "qol", label: "qol" },
+      { value: "qol.history", label: "qol.history" },
+    ]);
     assert.deepEqual(command.getArgumentCompletions("qol.history o"), [{ value: "qol.history off", label: "off" }]);
     assert.equal(command.getArgumentCompletions("unknown"), null);
     await command.handler("qol.history off", app.ctx);
@@ -136,4 +139,119 @@ test("grouped action failures use shared error reporting", async () => {
   }]);
   await app.commands.get("gr")!.handler("", app.ctx);
   assert.deepEqual(app.notifications, [{ message: "Error: save failed", type: "error" }]);
+});
+
+for (const alias of ["gr", "golden-ratio"]) {
+  test(`${alias} routes an explicit group name to that group menu and completes groups`, async () => {
+    const selections: Selection[] = [{ title: "golden-ratio › piutify", labels: ["sidebar off"] }];
+    const app = fixture(selections);
+    contributeSettings(app.pi, [
+      { id: "piutify.sidebar", label: "sidebar off", open: async () => { assert.fail("cancelled group item must not open"); } },
+      { id: "qol.history", label: "persistent history on", open: async () => { assert.fail("other group item must not open"); } },
+      { id: "flex", label: "flex", open: async () => { assert.fail("top-level item must not open"); } },
+    ]);
+    const command = app.commands.get(alias)!;
+    assert.deepEqual(command.getArgumentCompletions!("piutify"), [
+      { value: "piutify", label: "piutify" },
+      { value: "piutify.sidebar", label: "piutify.sidebar" },
+    ]);
+    await command.handler("piutify", app.ctx);
+    assert.deepEqual(selections, []);
+    assert.deepEqual(app.notifications, []);
+  });
+}
+
+test("settings menu may terminate through a stale context without dereferencing it again", async () => {
+  const commands = new Map<string, Command>();
+  const notifications: { message: string; type: string }[] = [];
+  let stale = false;
+  let selections = 0;
+  const pi = {
+    events: new EventEmitter(),
+    registerCommand: (name: string, command: Command) => commands.set(name, command),
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    mode: "tui",
+    get hasUI() {
+      if (stale) throw new Error("stale context access: hasUI");
+      return true;
+    },
+    ui: {
+      async select() {
+        selections++;
+        return selections === 1 ? "qol" : "persistent history on";
+      },
+      notify(message: string, type: string) {
+        if (stale) throw new Error("stale context access: notify");
+        notifications.push({ message, type });
+      },
+    },
+  } as unknown as ExtensionCommandContext;
+  settings(pi);
+  contributeSettings(pi, [{
+    id: "qol.history", label: "persistent history on",
+    open: async () => { stale = true; },
+  }]);
+  await commands.get("gr")!.handler("", ctx);
+  assert.equal(selections, 2, "menu must stop after the action invalidates its context");
+  assert.deepEqual(notifications, []);
+});
+
+test("settings reports stale-context action errors as normal termination", async () => {
+  const commands = new Map<string, Command>();
+  const notifications: { message: string; type: string }[] = [];
+  let stale = false;
+  const pi = {
+    events: new EventEmitter(),
+    registerCommand: (name: string, command: Command) => commands.set(name, command),
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    mode: "tui",
+    get hasUI() {
+      if (stale) throw new Error("stale context access: hasUI");
+      return true;
+    },
+    ui: {
+      notify: (message: string, type: string) => { notifications.push({ message, type }); },
+    },
+  } as unknown as ExtensionCommandContext;
+  settings(pi);
+  contributeSettings(pi, [{
+    id: "qol.history", label: "persistent history on",
+    open: async () => {
+      stale = true;
+      throw new Error("This extension ctx is stale after session replacement or reload.");
+    },
+  }]);
+  await commands.get("gr")!.handler("qol.history", ctx);
+  assert.deepEqual(notifications, []);
+});
+
+test("reload failures keep the original error after the command context is invalidated", async () => {
+  const commands = new Map<string, Command>();
+  let stale = false;
+  const pi = {
+    events: new EventEmitter(),
+    registerCommand: (name: string, command: Command) => commands.set(name, command),
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    mode: "tui",
+    get hasUI() {
+      if (stale) throw new Error("stale context access: hasUI");
+      return true;
+    },
+    ui: {
+      notify() { assert.fail("a stale context must not be used to report the failure"); },
+    },
+  } as unknown as ExtensionCommandContext;
+  settings(pi);
+  contributeSettings(pi, [{
+    id: "qol.history", label: "persistent history on",
+    open: async () => { assert.fail("direct run must not open the menu"); },
+    run: async () => {
+      stale = true;
+      throw new Error("reload failed");
+    },
+  }]);
+  await assert.rejects(commands.get("gr")!.handler("qol.history", ctx), /reload failed/);
 });

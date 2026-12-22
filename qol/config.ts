@@ -23,11 +23,26 @@ export const qolConfigSchema: ConfigSection<QolConfig> = {
 };
 defineConfigSection("qol", qolConfigSchema);
 
-/** Whether qol's shell tweaks are on for sessions that read settings directly; an unreadable config leaves them off. */
-export function bashqolEnabled(): boolean {
+/** Fail-closed qol configuration for unreadable config: every feature off. */
+export function disabledQolConfig(): QolConfig {
+  return { history: false, shellEdits: false, bashqol: false, repeatGuard: false, autoResume: false };
+}
+
+/** Read the current effective qol config, throwing on an unreadable config document. */
+export function readQolConfig(): QolConfig {
+  return readSectionSnapshotSync("qol").value;
+}
+
+/** Current qol config for feature decisions; an unreadable config turns every feature off. */
+export function effectiveQolConfig(): QolConfig {
   try {
-    return readSectionSnapshotSync("qol").value.bashqol;
+    return readQolConfig();
   } catch {
-    return false;
+    return disabledQolConfig();
   }
+}
+
+/** Whether qol's shell tweaks are on; shares the single effective-config fail-closed policy. */
+export function bashqolEnabled(): boolean {
+  return effectiveQolConfig().bashqol;
 }

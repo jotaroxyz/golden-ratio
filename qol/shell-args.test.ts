@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_TIMEOUT_SECONDS, normalizeShellArguments } from "./shell-args.ts";
+import { DEFAULT_TIMEOUT_SECONDS, normalizeShellArguments, shellCommandArgument } from "./shell-args.ts";
 
 test("command and timeout aliases fold into the shell schema shape", () => {
   assert.deepEqual(normalizeShellArguments({ cmd: "ls -la" }), { command: "ls -la", timeout: DEFAULT_TIMEOUT_SECONDS });
@@ -65,4 +65,15 @@ test("normalization never mutates the caller's arguments object", () => {
   const normalized = normalizeShellArguments(raw);
   assert.deepEqual(normalized, { command: "echo", timeout: 4, extra: { keep: true } });
   assert.deepEqual(raw, { cmd: "echo", timeout_seconds: "4", extra: { keep: true } });
+});
+
+
+test("command readers share canonical and alias resolution", () => {
+  assert.equal(shellCommandArgument({ command: "real", cmd: "alias", script: "other" }), "real");
+  assert.equal(shellCommandArgument({ cmd: "echo hi" }), "echo hi");
+  assert.equal(shellCommandArgument({ script: "pwd" }), "pwd");
+  assert.equal(shellCommandArgument({ command: null, script: "pwd" }), "pwd");
+  assert.equal(shellCommandArgument({ command: 42 }), undefined);
+  assert.equal(shellCommandArgument(null), undefined);
+  assert.equal(shellCommandArgument("echo hi"), undefined);
 });

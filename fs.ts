@@ -1,59 +1,121 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
+import { type FileHandle, mkdir, open, rename, rm } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 
 const ensuredDirectories = new Set<string>();
 const isCode = (error: unknown, code: string): boolean => (error as NodeJS.ErrnoException).code === code;
+const unsupportedSyncCodes = new Set(["EINVAL", "ENOTSUP", "EISDIR", "EPERM", "EACCES", "EBADF", "ENOSYS", "EROFS"]);
+const isUnsupportedSync = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code !== undefined && unsupportedSyncCodes.has(code);
+};
+
+async function ensureDirectory(directory: string): Promise<void> {
+  if (ensuredDirectories.has(directory)) return;
+  await mkdir(directory, { recursive: true });
+  ensuredDirectories.add(directory);
+}
+
+function ensureDirectorySync(directory: string): void {
+  if (ensuredDirectories.has(directory)) return;
+  mkdirSync(directory, { recursive: true });
+  ensuredDirectories.add(directory);
+}
+
+async function writeTemporary(temporary: string, content: string | Uint8Array): Promise<void> {
+  const handle = await open(temporary, "wx", 0o600);
+  try {
+    await handle.writeFile(content);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function syncDirectory(directory: string): Promise<void> {
+  let handle: FileHandle;
+  try {
+    handle = await open(directory, "r");
+  } catch {
+    return;
+  }
+  try {
+    await handle.sync();
+  } catch (error) {
+    if (!isUnsupportedSync(error)) throw error;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+function syncDirectorySync(directory: string): void {
+  let fd: number;
+  try {
+    fd = openSync(directory, "r");
+  } catch {
+    return;
+  }
+  try {
+    fsyncSync(fd);
+  } catch (error) {
+    if (!isUnsupportedSync(error)) throw error;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {}
+  }
+}
 
 export async function atomicWriteFile(path: string, content: string | Uint8Array): Promise<void> {
   const directory = dirname(path);
   const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    if (!ensuredDirectories.has(directory)) {
-      await mkdir(directory, { recursive: true });
-      ensuredDirectories.add(directory);
-    }
+  for (let attempt = 0; ; attempt++) {
     try {
-      await writeFile(temporary, content, { mode: 0o600 });
+      await ensureDirectory(directory);
+      await writeTemporary(temporary, content);
+      await rename(temporary, path);
+      await syncDirectory(directory);
+      return;
     } catch (error) {
-      if (!isCode(error, "ENOENT")) throw error;
+      await rm(temporary, { force: true }).catch(() => {});
       ensuredDirectories.delete(directory);
-      await mkdir(directory, { recursive: true });
-      ensuredDirectories.add(directory);
-      await writeFile(temporary, content, { mode: 0o600 });
+      if (attempt === 0 && isCode(error, "ENOENT")) continue;
+      throw error;
     }
-    await rename(temporary, path);
-  } catch (error) {
-    await rm(temporary, { force: true }).catch(() => {});
-    throw error;
   }
 }
 
 export function atomicWriteFileSync(path: string, content: string | Uint8Array): void {
   const directory = dirname(path);
   const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    if (!ensuredDirectories.has(directory)) {
-      mkdirSync(directory, { recursive: true });
-      ensuredDirectories.add(directory);
-    }
+  const writeTemporarySync = (): void => {
+    const fd = openSync(temporary, "wx", 0o600);
     try {
-      writeFileSync(temporary, content, { mode: 0o600 });
+      writeFileSync(fd, content);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      ensureDirectorySync(directory);
+      writeTemporarySync();
+      renameSync(temporary, path);
+      syncDirectorySync(directory);
+      return;
     } catch (error) {
-      if (!isCode(error, "ENOENT")) throw error;
+      try {
+        rmSync(temporary, { force: true });
+      } catch {}
       ensuredDirectories.delete(directory);
-      mkdirSync(directory, { recursive: true });
-      ensuredDirectories.add(directory);
-      writeFileSync(temporary, content, { mode: 0o600 });
+      if (attempt === 0 && isCode(error, "ENOENT")) continue;
+      throw error;
     }
-    renameSync(temporary, path);
-  } catch (error) {
-    try {
-      rmSync(temporary, { force: true });
-    } catch {}
-    throw error;
   }
 }
 
@@ -86,45 +148,87 @@ const startTicks = (pid: number): string => {
   return text.slice(end + 1).trim().split(/\s+/)[19] ?? "-";
 };
 
-let localEnvironment: { boot: string; namespace: string } | undefined;
-const environmentIdentity = (): { boot: string; namespace: string } => {
+interface EnvironmentIdentity {
+  readonly host: string;
+  readonly boot: string;
+  readonly namespace: string;
+}
+
+let localEnvironment: EnvironmentIdentity | undefined;
+const environmentIdentity = (): EnvironmentIdentity => {
   if (localEnvironment !== undefined) return localEnvironment;
-  const boot = isLinux ? readProcText("/proc/sys/kernel/random/boot_id")?.trim().replace(/[^A-Za-z0-9._-]/g, "") : undefined;
+  const machineId = readProcText("/etc/machine-id")?.trim() || readProcText("/var/lib/dbus/machine-id")?.trim() || "";
+  const host = `host-${createHash("sha256").update(`${hostname()}\0${machineId}`).digest("hex").slice(0, 24)}`;
+  const boot = isLinux ? readProcText("/proc/sys/kernel/random/boot_id")?.trim().replace(/[^A-Za-z0-9._-]/g, "") || "-" : "-";
   let namespace = "-";
   if (isLinux) {
     try {
       namespace = String(statSync("/proc/self/ns/pid").ino);
     } catch {}
   }
-  localEnvironment = { boot: boot || `host-${encodeURIComponent(hostname())}`, namespace };
+  localEnvironment = { host, boot, namespace };
   return localEnvironment;
 };
 
-let selfIdentity: string | undefined;
-/** Boot, PID namespace, and process start identity: distinguishes reused PIDs and foreign PID namespaces. */
-export function processIdentity(pid = process.pid): string {
-  if (pid === process.pid && selfIdentity !== undefined) return selfIdentity;
-  const { boot, namespace } = environmentIdentity();
-  const identity = `${boot}:${namespace}:${startTicks(pid)}`;
-  if (pid === process.pid) selfIdentity = identity;
-  return identity;
+interface ParsedProcessIdentity {
+  readonly host?: string;
+  readonly boot: string;
+  readonly namespace: string;
+  readonly start: string;
 }
 
-/** Whether `pid` with `identity` is still alive; foreign hosts/namespaces are treated as live when their PID cannot be checked locally. */
-export function isProcessAlive(pid: number, identity?: string): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  if (identity === undefined) return isAlive(pid);
+/** Accepts both the current `host:boot:namespace:start` identity and legacy `boot:namespace:start` tokens. */
+function parseProcessIdentity(identity: string): ParsedProcessIdentity | undefined {
   const parts = identity.split(":");
-  if (parts.length !== 3) return false;
-  const boot = parts[0];
-  const namespace = parts[1];
-  const start = parts[2];
-  if (boot === undefined || namespace === undefined || start === undefined) return false;
-  if (boot === "" || namespace === "" || start === "") return false;
+  if (parts.length === 4) {
+    const [host, boot, namespace, start] = parts;
+    if (!host || !boot || !namespace || !start) return undefined;
+    return { host, boot, namespace, start };
+  }
+  if (parts.length === 3) {
+    const [boot, namespace, start] = parts;
+    if (!boot || !namespace || !start) return undefined;
+    return { boot, namespace, start };
+  }
+  return undefined;
+}
+
+export type ProcessState = "alive" | "dead" | "unverifiable";
+
+/**
+ * Three-state liveness: local identity (host boot id, PID namespace, start ticks) is authoritative when observable;
+ * a same-host prior boot is provably dead; unattributable foreign identities are `unverifiable` so callers apply a lease.
+ * Platforms without start ticks cannot detect PID reuse and conservatively treat a live PID as alive.
+ */
+export function processState(pid: number, identity?: string): ProcessState {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return "dead";
+  if (identity === undefined) return isAlive(pid) ? "alive" : "dead";
+  const parsed = parseProcessIdentity(identity);
+  if (parsed === undefined) return "dead";
   const environment = environmentIdentity();
-  if (boot !== environment.boot || namespace !== environment.namespace) return true;
-  if (!isAlive(pid)) return false;
-  if (start === "-") return environment.namespace === "-";
-  const current = startTicks(pid);
-  return current === "-" || current === start;
+  if ((parsed.host === undefined || parsed.host === environment.host)
+    && parsed.boot === environment.boot && parsed.namespace === environment.namespace) {
+    if (!isAlive(pid)) return "dead";
+    if (parsed.start === "-") return "alive";
+    const current = startTicks(pid);
+    if (current === "-") return "alive";
+    return current === parsed.start ? "alive" : "dead";
+  }
+  if (parsed.host !== undefined && parsed.host === environment.host
+    && parsed.boot !== "-" && environment.boot !== "-" && parsed.boot !== environment.boot) return "dead";
+  return "unverifiable";
+}
+
+export function isProcessAlive(pid: number, identity?: string): boolean {
+  return processState(pid, identity) !== "dead";
+}
+
+let selfIdentity: string | undefined;
+/** Host, boot, PID namespace, and process start identity used to distinguish processes and hosts. */
+export function processIdentity(pid = process.pid): string {
+  if (pid === process.pid && selfIdentity !== undefined) return selfIdentity;
+  const { host, boot, namespace } = environmentIdentity();
+  const identity = `${host}:${boot}:${namespace}:${startTicks(pid)}`;
+  if (pid === process.pid && !identity.endsWith(":-")) selfIdentity = identity;
+  return identity;
 }

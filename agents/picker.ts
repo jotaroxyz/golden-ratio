@@ -5,6 +5,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { Persona } from "./personas.ts";
 import { borderText, frameRow } from "../tui/chrome.ts";
+import { singleLine } from "../tui/text.ts";
 
 const OVERLAY_MAX_HEIGHT = "85%";
 const overlayBudget = (rows: number): number =>
@@ -15,11 +16,20 @@ export async function pickPersona(
 ): Promise<string | undefined> {
   const items: SelectItem[] = [
     { value: "", label: "(none)" },
-    ...personas.map((persona) => ({ value: persona.name, label: persona.name, description: persona.description.replace(/\s+/g, " ").trim() })),
+    ...personas.map((persona) => ({ value: persona.name, label: singleLine(persona.name), description: singleLine(persona.description) })),
   ];
   if (ctx.mode !== "tui") {
-    const labels = items.map((item) => `${item.label}${item.description ? ` — ${item.description}` : ""}`);
-    return items[labels.indexOf((await ctx.ui.select(title, labels)) ?? "\0")]?.value;
+    const used = new Set<string>();
+    const labels = items.map((item) => {
+      const base = `${item.label}${item.description ? ` — ${item.description}` : ""}`;
+      let label = base;
+      for (let count = 2; used.has(label); count++) label = `${base} (${count})`;
+      used.add(label);
+      return label;
+    });
+    const selected = await ctx.ui.select(title, labels);
+    const index = selected === undefined ? -1 : labels.indexOf(selected);
+    return index === -1 ? undefined : items[index]?.value;
   }
   return ctx.ui.custom<string | undefined>((tui, theme, keys, done) => {
     let view: { list: SelectList; rows: number } | undefined;

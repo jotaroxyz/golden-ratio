@@ -260,10 +260,100 @@ export function dockSlots(tui: TUI) {
 
 export type DockSlots = NonNullable<ReturnType<typeof dockSlots>>;
 
-export function bindLayoutEntryBasis(component: Component, index: number, basis: () => number): void {
+interface LayoutCompressClaim {
+  readonly descriptor: PropertyDescriptor;
+  readonly claims: Set<object>;
+}
+
+interface LayoutBasisLayer {
+  readonly basis: () => number;
+  active: boolean;
+}
+
+interface LayoutBasisRecord {
+  readonly descriptor: PropertyDescriptor | undefined;
+  readonly layers: LayoutBasisLayer[];
+}
+
+type Method = (this: unknown, ...args: unknown[]) => unknown;
+
+interface MethodLayer {
+  active: boolean;
+  wrapper: Method;
+  raw: Method;
+  readonly belowValue: Method;
+  readonly belowDescriptor: PropertyDescriptor | undefined;
+}
+
+interface HostHistoryAdapter {
+  readonly patch: EditorHistoryPatch;
+  active: boolean;
+}
+
+interface HostHistoryCoordinator {
+  readonly adapters: HostHistoryAdapter[];
+  readonly owners: WeakMap<object, HostHistoryAdapter>;
+  restore: (() => void) | undefined;
+}
+
+interface HostPatchRegistry {
+  readonly layoutCompress: WeakMap<StackEntry, LayoutCompressClaim>;
+  readonly layoutBasis: WeakMap<StackEntry, LayoutBasisRecord>;
+  readonly wrapperOwners: WeakMap<Method, MethodLayer>;
+  readonly historyCoordinators: WeakMap<object, HostHistoryCoordinator>;
+}
+
+const PATCH_REGISTRY = Symbol.for("@golden-ratio/host/patch-registry");
+function patchRegistry(): HostPatchRegistry {
+  const globals = globalThis as unknown as Record<symbol, HostPatchRegistry | undefined>;
+  return globals[PATCH_REGISTRY] ??= {
+    layoutCompress: new WeakMap(),
+    layoutBasis: new WeakMap(),
+    wrapperOwners: new WeakMap(),
+    historyCoordinators: new WeakMap(),
+  };
+}
+
+export function bindLayoutEntryBasis(component: Component, index: number, basis: () => number): () => void {
   const entry = describe(component)?.entries?.[index];
   if (!entry) throw unsupportedDock();
-  Object.defineProperty(entry, "basis", { configurable: true, enumerable: true, get: basis });
+  const records = patchRegistry().layoutBasis;
+  let record = records.get(entry);
+  if (!record) {
+    const descriptor = Object.getOwnPropertyDescriptor(entry, "basis");
+    const created: LayoutBasisRecord = { descriptor, layers: [] };
+    record = created;
+    records.set(entry, created);
+    Object.defineProperty(entry, "basis", {
+      configurable: true,
+      enumerable: descriptor?.enumerable ?? true,
+      get: () => {
+        for (let index = created.layers.length - 1; index >= 0; index--) {
+          const layer = created.layers[index]!;
+          if (layer.active) return layer.basis();
+        }
+        const original = created.descriptor;
+        if (!original) return undefined;
+        if ("value" in original) return original.value as number | "auto" | undefined;
+        return original.get?.call(entry) as number | "auto" | undefined;
+      },
+    });
+  }
+  const activeRecord = record;
+  const layer: LayoutBasisLayer = { basis, active: true };
+  activeRecord.layers.push(layer);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    layer.active = false;
+    const index = activeRecord.layers.indexOf(layer);
+    if (index >= 0) activeRecord.layers.splice(index, 1);
+    if (activeRecord.layers.length > 0) return;
+    if (records.get(entry) === activeRecord) records.delete(entry);
+    if (activeRecord.descriptor) Object.defineProperty(entry, "basis", activeRecord.descriptor);
+    else Reflect.deleteProperty(entry, "basis");
+  };
 }
 
 export const layoutEntryCompressible = (entry: StackEntry): boolean => Object.getOwnPropertyDescriptor(entry, "minSize")?.writable ?? false;
@@ -272,66 +362,94 @@ export const layoutEntryCompressible = (entry: StackEntry): boolean => Object.ge
 export function compressLayoutEntry(entry: StackEntry): (() => void) | undefined {
   const descriptor = Object.getOwnPropertyDescriptor(entry, "minSize");
   if (!descriptor?.writable) return undefined;
+  const registry = patchRegistry().layoutCompress;
+  let claim = registry.get(entry);
+  if (!claim) {
+    const created: LayoutCompressClaim = { descriptor, claims: new Set() };
+    claim = created;
+    registry.set(entry, created);
+  }
+  const token = {};
+  claim.claims.add(token);
+  let active = true;
   entry.minSize = 1;
-  return () => Object.defineProperty(entry, "minSize", descriptor);
+  return () => {
+    if (!active) return;
+    active = false;
+    const activeClaim = claim;
+    activeClaim.claims.delete(token);
+    if (activeClaim.claims.size > 0) return;
+    if (registry.get(entry) === activeClaim) registry.delete(entry);
+    Object.defineProperty(entry, "minSize", activeClaim.descriptor);
+  };
 }
 
-const ownValue = (target: object, key: PropertyKey): unknown => Object.getOwnPropertyDescriptor(target, key)?.value;
+function findDescriptor(target: object, key: PropertyKey): PropertyDescriptor | undefined {
+  let current: object | null = target;
+  while (current) {
+    const descriptor = Object.getOwnPropertyDescriptor(current, key);
+    if (descriptor) return descriptor;
+    current = Object.getPrototypeOf(current) as object | null;
+  }
+  return undefined;
+}
+
 function restoreOwn(target: object, key: PropertyKey, descriptor: PropertyDescriptor | undefined): void {
   if (descriptor) Object.defineProperty(target, key, descriptor);
   else Reflect.deleteProperty(target, key);
 }
-function assignMethod(target: object, key: PropertyKey, value: unknown, descriptor?: PropertyDescriptor): void {
+
+function assignMethod(target: object, key: PropertyKey, value: unknown): void {
+  const own = Object.getOwnPropertyDescriptor(target, key);
+  const inherited = own ? undefined : findDescriptor(target, key);
   Object.defineProperty(target, key, {
-    configurable: descriptor?.configurable ?? true,
-    enumerable: descriptor?.enumerable ?? true,
+    configurable: own?.configurable ?? true,
+    enumerable: own?.enumerable ?? inherited?.enumerable ?? false,
     writable: true,
     value,
   });
 }
 
-type Method = (this: unknown, ...args: unknown[]) => unknown;
-
-interface MethodPatch {
-  readonly wrap: (original: Method) => Method;
-  active: boolean;
-  next?: MethodPatch;
-  raw: Method;
-  wrapper: Method;
+function layerBelow(layer: MethodLayer): { value: Method; descriptor: PropertyDescriptor | undefined } {
+  const owners = patchRegistry().wrapperOwners;
+  let value = layer.belowValue;
+  let descriptor = layer.belowDescriptor;
+  let owner = owners.get(value);
+  while (owner && !owner.active) {
+    value = owner.belowValue;
+    descriptor = owner.belowDescriptor;
+    owner = owners.get(value);
+  }
+  return { value, descriptor };
 }
 
-interface MethodStack {
-  readonly entries: MethodPatch[];
-  readonly baseDescriptor: PropertyDescriptor | undefined;
-  readonly baseValue: Method;
-  readonly preserveDescriptor: boolean;
+function invokeBelow(layer: MethodLayer, thisArg: unknown, args: unknown[]): unknown {
+  return layerBelow(layer).value.apply(thisArg, args);
 }
 
-const methodStacks = new WeakMap<object, Map<PropertyKey, MethodStack>>();
-
-function methodBelow(stack: MethodStack, entry: MethodPatch): Method {
-  let next = entry.next;
-  while (next && !next.active) next = next.next;
-  return next?.wrapper ?? stack.baseValue;
-}
-
-function methodPatchEntry(stack: MethodStack, wrap: (original: Method) => Method, next: MethodPatch | undefined): MethodPatch {
+function methodLayer(target: object, key: PropertyKey, wrap: (original: Method) => Method): MethodLayer {
+  const belowValue: unknown = Reflect.get(target, key);
+  if (typeof belowValue !== "function") throw new TypeError(`host: ${String(key)} is not a method`);
+  const layer: MethodLayer = {
+    active: true,
+    wrapper: undefined as unknown as Method,
+    raw: undefined as unknown as Method,
+    belowValue: belowValue as Method,
+    belowDescriptor: Object.getOwnPropertyDescriptor(target, key),
+  };
   const original: Method = function (this: unknown, ...args: unknown[]) {
-    return methodBelow(stack, entry).apply(this, args);
+    return invokeBelow(layer, this, args);
   };
-  const raw = wrap(original);
-  const entry: MethodPatch = {
-    wrap, active: true, next, raw,
-    wrapper: function (this: unknown, ...args: unknown[]) {
-      return entry.active ? raw.apply(this, args) : methodBelow(stack, entry).apply(this, args);
-    },
+  layer.raw = wrap(original);
+  layer.wrapper = function (this: unknown, ...args: unknown[]) {
+    return layer.active ? layer.raw.apply(this, args) : invokeBelow(layer, this, args);
   };
-  return entry;
+  patchRegistry().wrapperOwners.set(layer.wrapper, layer);
+  return layer;
 }
 
 interface MethodPatchOptions {
   validate(): void;
-  preserveDescriptor: boolean;
 }
 
 function installMethodPatch(
@@ -341,49 +459,16 @@ function installMethodPatch(
   options: MethodPatchOptions,
 ): () => void {
   options.validate();
-  const stackMap = methodStacks.get(target) ?? new Map<PropertyKey, MethodStack>();
-  const existing = stackMap.get(key);
-  let stack: MethodStack;
-  let entry: MethodPatch;
-  if (existing) {
-    stack = existing;
-    entry = methodPatchEntry(stack, wrap, stack.entries.at(-1));
-  } else {
-    const baseDescriptor = Object.getOwnPropertyDescriptor(target, key);
-    const original: unknown = Reflect.get(target, key);
-    if (typeof original !== "function") throw new TypeError(`host: ${String(key)} is not a method`);
-    stack = {
-      entries: [],
-      baseDescriptor,
-      baseValue: original as Method,
-      preserveDescriptor: options.preserveDescriptor,
-    };
-    entry = methodPatchEntry(stack, wrap, undefined);
-    stackMap.set(key, stack);
-    methodStacks.set(target, stackMap);
-  }
-  stack.entries.push(entry);
-  assignMethod(target, key, entry.wrapper, stack.preserveDescriptor ? stack.baseDescriptor : undefined);
+  const layer = methodLayer(target, key, wrap);
+  assignMethod(target, key, layer.wrapper);
   let active = true;
   return () => {
     if (!active) return;
     active = false;
-    const index = stack.entries.indexOf(entry);
-    if (index < 0) return;
-    const wasTop = index === stack.entries.length - 1;
-    stack.entries.splice(index, 1);
-    entry.active = false;
-    if (stack.entries.length === 0) {
-      if (wasTop && Object.is(ownValue(target, key), entry.wrapper)) restoreOwn(target, key, stack.baseDescriptor);
-      stackMap.delete(key);
-      if (stackMap.size === 0) methodStacks.delete(target);
-      return;
-    }
-    if (!wasTop) return;
-    const next = stack.entries.at(-1);
-    if (next && Object.is(ownValue(target, key), entry.wrapper)) {
-      assignMethod(target, key, next.wrapper, stack.preserveDescriptor ? stack.baseDescriptor : undefined);
-    }
+    layer.active = false;
+    const own = Object.getOwnPropertyDescriptor(target, key);
+    if (!own || !("value" in own) || own.value !== layer.wrapper) return;
+    restoreOwn(target, key, layerBelow(layer).descriptor);
   };
 }
 
@@ -398,7 +483,6 @@ function replaceMethod<This, Args extends unknown[], Result>(
     key,
     (original) => wrap(original as unknown as (this: This, ...args: Args) => Result) as unknown as Method,
     {
-      preserveDescriptor: true,
       validate() {
         const descriptor = Object.getOwnPropertyDescriptor(target, key);
         const original: unknown = Reflect.get(target, key);
@@ -434,13 +518,13 @@ export function patchComponentMethods(target: Container, patch: ComponentMethodP
       target,
       "render",
       (original) => patch.render(original as unknown as Container["render"]) as unknown as Method,
-      { validate: validateRender, preserveDescriptor: false },
+      { validate: validateRender },
     ));
     disposers.push(installMethodPatch(
       target,
       "handleMouse",
       (original) => patch.handleMouse(original as unknown as Container["handleMouse"]) as unknown as Method,
-      { validate: validateMouse, preserveDescriptor: false },
+      { validate: validateMouse },
     ));
   } catch (error) {
     for (const dispose of disposers) dispose();
@@ -465,7 +549,7 @@ export function resetUserMarkdownStyle(markdown: Markdown): void {
 }
 
 type AssistantUpdate = AssistantMessageComponent["updateContent"];
-type AssistantUpdateArgs = [Parameters<AssistantUpdate>[0], Parameters<AssistantUpdate>[1]];
+type AssistantUpdateArgs = [Parameters<AssistantUpdate>[0], Parameters<AssistantUpdate>[1] | undefined];
 
 export function assistantRenderState(component: AssistantMessageComponent) {
   const outputPad: unknown = Reflect.get(component, "outputPad");
@@ -507,7 +591,8 @@ export function patchAssistantUpdateContent(
     AssistantMessageComponent.prototype,
     "updateContent",
     (original) => function (this: AssistantMessageComponent, ...args: AssistantUpdateArgs) {
-      update(this, ...args, () => original.call(this, ...args));
+      const isStreaming = args[1] === undefined ? Reflect.get(this, "isStreaming") === true : args[1];
+      update(this, args[0], isStreaming, () => original.call(this, ...args));
     },
   );
 }
@@ -526,31 +611,81 @@ export interface EditorHistoryPatch {
   handleInput(editor: CustomEditor, data: string, original: EditorHistoryControls): void;
 }
 
+function historyOwner(coordinator: HostHistoryCoordinator, editor: object): HostHistoryAdapter | undefined {
+  const current = coordinator.owners.get(editor);
+  if (current?.active) return current;
+  const next = coordinator.adapters.at(-1);
+  if (next) coordinator.owners.set(editor, next);
+  else coordinator.owners.delete(editor);
+  return next;
+}
+
 export function patchEditorHistory(patch: EditorHistoryPatch): () => void {
   const prototype = CustomEditor.prototype;
-  let nativeAdd: ((this: CustomEditor, text: string) => void) | undefined;
-  const restoreAdd = replaceMethod<CustomEditor, [string], void>(prototype, "addToHistory", (original) => {
-    nativeAdd = original;
-    return function (this: CustomEditor, text: string) {
-      patch.addToHistory(this, text, (value) => original.call(this, value));
+  const registry = patchRegistry();
+  let coordinator = registry.historyCoordinators.get(prototype);
+  if (!coordinator) {
+    const nativeAdd: unknown = Reflect.get(prototype, "addToHistory");
+    const nativeHandle: unknown = Reflect.get(prototype, "handleInput");
+    if (typeof nativeAdd !== "function" || typeof nativeHandle !== "function") {
+      throw new TypeError("host: editor history methods are unavailable");
+    }
+    const rawAdd = nativeAdd as (this: CustomEditor, text: string) => void;
+    const rawHandle = nativeHandle as (this: CustomEditor, data: string) => void;
+    const created: HostHistoryCoordinator = {
+      adapters: [],
+      owners: new WeakMap(),
+      restore: undefined,
     };
-  });
-  let restoreHandle: () => void;
-  try {
-    restoreHandle = replaceMethod<CustomEditor, [string], void>(prototype, "handleInput", (original) =>
-      function (this: CustomEditor, data: string) {
-        patch.handleInput(this, data, {
-          handleInput: (value) => original.call(this, value),
-          addToHistory: (text) => nativeAdd?.call(this, text),
-        });
+    const restoreAdd = replaceMethod<CustomEditor, [string], void>(prototype, "addToHistory", (original) =>
+      function (this: CustomEditor, text: string) {
+        const adapter = historyOwner(created, this);
+        if (!adapter) {
+          original.call(this, text);
+          return;
+        }
+        adapter.patch.addToHistory(this, text, (value) => rawAdd.call(this, value));
       });
-  } catch (error) {
-    restoreAdd();
-    throw error;
+    let restoreHandle: (() => void) | undefined;
+    try {
+      restoreHandle = replaceMethod<CustomEditor, [string], void>(prototype, "handleInput", (original) =>
+        function (this: CustomEditor, data: string) {
+          const adapter = historyOwner(created, this);
+          if (!adapter) {
+            original.call(this, data);
+            return;
+          }
+          adapter.patch.handleInput(this, data, {
+            handleInput: (value) => rawHandle.call(this, value),
+            addToHistory: (text) => rawAdd.call(this, text),
+          });
+        });
+    } catch (error) {
+      restoreAdd();
+      throw error;
+    }
+    created.restore = () => {
+      restoreHandle();
+      restoreAdd();
+    };
+    registry.historyCoordinators.set(prototype, created);
+    coordinator = created;
   }
+  const activeCoordinator = coordinator;
+  const adapter: HostHistoryAdapter = { patch, active: true };
+  activeCoordinator.adapters.push(adapter);
+  let active = true;
   return () => {
-    restoreAdd();
-    restoreHandle();
+    if (!active) return;
+    active = false;
+    adapter.active = false;
+    const index = activeCoordinator.adapters.indexOf(adapter);
+    if (index >= 0) activeCoordinator.adapters.splice(index, 1);
+    if (activeCoordinator.adapters.length > 0) return;
+    if (registry.historyCoordinators.get(prototype) === activeCoordinator) registry.historyCoordinators.delete(prototype);
+    const restore = activeCoordinator.restore;
+    activeCoordinator.restore = undefined;
+    restore?.();
   };
 }
 
@@ -575,14 +710,25 @@ export function patchCopyCommand(
 }
 
 function hookRegistry<L>(install: (listeners: Map<Component, L>) => () => void): (editor: Component, listener: L) => () => void {
-  let hook: { readonly listeners: Map<Component, L>; restore(): void } | undefined;
+  type Hook = { readonly listeners: Map<Component, L>; readonly registrations: Map<Component, object>; restore(): void };
+  let hook: Hook | undefined;
   return (editor, listener) => {
     if (hook?.listeners.has(editor)) throw unsupportedDock();
-    const listeners = hook?.listeners ?? new Map<Component, L>();
-    if (!hook) hook = { listeners, restore: install(listeners) };
+    if (!hook) {
+      const listeners = new Map<Component, L>();
+      const restore = install(listeners);
+      hook = { listeners, registrations: new Map(), restore };
+    }
     const active = hook;
+    const token = {};
     active.listeners.set(editor, listener);
+    active.registrations.set(editor, token);
+    let activeRegistration = true;
     return () => {
+      if (!activeRegistration) return;
+      activeRegistration = false;
+      if (active.registrations.get(editor) !== token) return;
+      active.registrations.delete(editor);
       active.listeners.delete(editor);
       if (active.listeners.size > 0) return;
       active.restore();
@@ -619,15 +765,7 @@ function listenerFor<L>(listeners: Map<Component, L>, tui: TUI, root?: Component
   return undefined;
 }
 
-function quietInstall(install: () => () => void): () => void {
-  try {
-    return install();
-  } catch {
-    return () => {};
-  }
-}
-
-const mountRegistry = hookRegistry<DockMountListener>((listeners) => quietInstall(() =>
+const mountRegistry = hookRegistry<DockMountListener>((listeners) =>
   replaceMethod<TuiAltScreen, [Component | undefined], void>(
     TuiAltScreen.prototype,
     "setLayoutRoot",
@@ -643,11 +781,11 @@ const mountRegistry = hookRegistry<DockMountListener>((listeners) => quietInstal
       }
       original.call(this, root);
     },
-  )));
+  ));
 
 export const watchDockMount = (editor: Component, listener: DockMountListener): () => void => mountRegistry(editor, listener);
 
-const renderRegistry = hookRegistry<DockRenderListener>((listeners) => quietInstall(() =>
+const renderRegistry = hookRegistry<DockRenderListener>((listeners) =>
   replaceMethod<TuiMainScreen, [number], readonly string[]>(
     TuiMainScreen.prototype,
     "render",
@@ -659,7 +797,7 @@ const renderRegistry = hookRegistry<DockRenderListener>((listeners) => quietInst
         return original.call(this, width);
       }
     },
-  )));
+  ));
 
 export const watchDockRender = (editor: Component, listener: DockRenderListener): () => void => renderRegistry(editor, listener);
 

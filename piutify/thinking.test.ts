@@ -242,3 +242,29 @@ test("uninstall restores native rendering and does not alter other assistant mes
     assert.deepEqual(component.render(80), native);
   } finally { restore(); initTheme("dark"); }
 });
+
+test("collapsed previews slice visible text only after terminal sanitization", () => {
+  const restore = installThinkingPanels(() => dark);
+  try {
+    const sgr = message([{ type: "thinking", thinking: "\x1b[31m".repeat(80) + "IMPORTANT reasoning" }]);
+    const styled = new AssistantMessageComponent(sgr, true);
+    assert.equal(summaryText(render(regions(styled)[0])[0]), "IMPORTANT reasoning");
+
+    const link = message([{ type: "thinking", thinking: `\x1b]8;;https://${"u".repeat(500)}\x1b\\click\x1b]8;;\x1b\\ ${"detail ".repeat(50)}` }]);
+    const linked = new AssistantMessageComponent(link, true);
+    const linkedLine = render(regions(linked)[0])[0];
+    assert.match(summaryText(linkedLine), /^click detail/);
+    assert.doesNotMatch(linkedLine, /https?:|u{20}|\x1b\]/);
+
+    const osc = message([{ type: "thinking", thinking: `\x1b]0;${"title".repeat(200)}\x07visible tail` }]);
+    const streamed = new AssistantMessageComponent(osc, true);
+    streamed.updateContent(osc, true);
+    assert.equal(summaryText(render(regions(streamed)[0])[0]), "visible tail");
+
+    const tail = message([{ type: "thinking", thinking: `${"prefix ".repeat(60)}old \x1b]8;;https://${"x".repeat(100)}\x1b\\newest\x1b]8;;\x1b\\` }]);
+    streamed.updateContent(tail, true);
+    const tailLine = render(regions(streamed)[0])[0];
+    assert.match(summaryText(tailLine), /old newest$/);
+    assert.doesNotMatch(tailLine, /https?:|x{20}|\x1b\]/);
+  } finally { restore(); }
+});

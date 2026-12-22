@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isAlive } from "../fs.ts";
+import { isAlive, processIdentity, processState } from "../fs.ts";
 import { lockToken, ownsLock, releaseLock, tryAcquireLock } from "../lock.ts";
 import { dataDir } from "../paths.ts";
 import { writeJsonFileSync } from "../storage.ts";
@@ -28,6 +28,9 @@ export interface ProcessInfo {
 	streaming?: boolean;
 	presence: PresenceState;
 	presenceError: string;
+	/** Boot, PID namespace, and start-tick identity of the publishing process. */
+	identity?: string;
+	widget?: { running: boolean; error?: string; snapshotAt?: number; port?: number };
 }
 
 const STRING_KEYS = ["sessionId", "sessionName", "model", "provider", "project", "cwd", "branch", "thinking", "presenceError"] as const;
@@ -38,6 +41,12 @@ const isProcessInfo = (value: unknown): value is ProcessInfo => isRecord(value)
 	&& NUMBER_KEYS.every((key) => typeof value[key] === "number")
 	&& (value.contextPercent === null || typeof value.contextPercent === "number")
 	&& (value.streaming === undefined || typeof value.streaming === "boolean")
+	&& (value.identity === undefined || typeof value.identity === "string")
+	&& (value.widget === undefined || (isRecord(value.widget)
+		&& typeof value.widget.running === "boolean"
+		&& (value.widget.error === undefined || typeof value.widget.error === "string")
+		&& (value.widget.snapshotAt === undefined || typeof value.widget.snapshotAt === "number")
+		&& (value.widget.port === undefined || typeof value.widget.port === "number")))
 	&& STATES.some((state) => state === value.presence);
 
 export const presenceLockPath = (): string => join(dataDir(), "flex", "presence.pid");
@@ -50,7 +59,8 @@ const unlink = (file: string): void => {
 };
 
 export function publish(info: ProcessInfo): void {
-	writeJsonFileSync(snapshotPath(info.pid), { ...info, updatedAt: Date.now() });
+	const identity = info.identity ?? processIdentity(info.pid);
+	writeJsonFileSync(snapshotPath(info.pid), { ...info, identity, updatedAt: Date.now() });
 }
 
 export const removeProcess = (pid = process.pid): void => unlink(snapshotPath(pid));
@@ -101,6 +111,18 @@ function discardSnapshot(file: string, stamp: SnapshotStamp): void {
 	unlink(temporary);
 }
 
+const TMP_GRACE_MS = 60_000;
+
+/** Authoritative local identities are alive regardless of heartbeat age; legacy/foreign ones retain the heartbeat bound. */
+const snapshotAlive = (info: ProcessInfo, now: number): boolean => {
+	const ageOk = Number.isFinite(info.updatedAt) && now - info.updatedAt <= 60_000;
+	if (info.identity === undefined) return ageOk && isAlive(info.pid);
+	const state = processState(info.pid, info.identity);
+	if (state === "alive") return true;
+	if (state === "dead") return false;
+	return ageOk;
+};
+
 export function listProcesses(now = Date.now(), self?: ProcessInfo): ProcessInfo[] {
 	const processes = new Map<number, ProcessInfo>();
 	const dir = processesDir();
@@ -110,6 +132,14 @@ export function listProcesses(now = Date.now(), self?: ProcessInfo): ProcessInfo
 	} catch {}
 	const seen = new Set<string>();
 	for (const name of names) {
+		if (name.endsWith(".tmp")) {
+			const path = join(dir, name);
+			try {
+				const stats = statSync(path);
+				if (now - stats.mtimeMs > TMP_GRACE_MS) unlink(path);
+			} catch {}
+			continue;
+		}
 		if (!/^\d+\.json$/.test(name)) continue;
 		const file = join(dir, name);
 		seen.add(file);
@@ -134,7 +164,7 @@ export function listProcesses(now = Date.now(), self?: ProcessInfo): ProcessInfo
 			continue;
 		}
 		const { info } = snapshot;
-		const stale = info.pid !== Number(name.slice(0, -5)) || !Number.isFinite(info.updatedAt) || now - info.updatedAt > 60_000 || !isAlive(info.pid);
+		const stale = info.pid !== Number(name.slice(0, -5)) || !snapshotAlive(info, now);
 		if (stale) {
 			discardSnapshot(file, snapshot.stamp);
 			snapshotCache.delete(file);

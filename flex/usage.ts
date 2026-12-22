@@ -5,22 +5,27 @@ import { listSessionFiles, mapConcurrent, READ_CONCURRENCY, sameSessionRevision,
 import { dateKey } from "../format.ts";
 import { aggregate, aggregateLight, type DetailedUsageStats, type UsageStats, type UsageSummary } from "./usage-aggregate.ts";
 import { isFileRecord, parseSessionFile, toFileRecord, type FileRecord, type SessionParseCursor } from "./usage-parser.ts";
+import { isMeaningfulSession } from "./session-stats.ts";
 
-const CACHE_VERSION = 11;
+const CACHE_VERSION = 12;
 
 type Cache = { version: typeof CACHE_VERSION; files: Record<string, FileRecord> };
-type Scan = { records: Record<string, FileRecord>; sessions: number; changed: boolean; scannedAt: number; scanSeq: number };
+type Scan = { records: Record<string, FileRecord>; sessions: number; changed: boolean; scannedAt: number; scanSeq: number; fingerprint: string };
 type RunningScan = { epoch: number; promise: Promise<Scan> };
 type FullSnapshot = {
 	day: string;
+	zone: string;
 	kind: "full";
 	scan: number;
+	fingerprint: string;
 	stats: DetailedUsageStats;
 };
 type SummarySnapshot = {
 	day: string;
+	zone: string;
 	kind: "summary";
 	scan: number;
+	fingerprint: string;
 	stats: UsageSummary;
 };
 type Snapshot = FullSnapshot | SummarySnapshot;
@@ -35,7 +40,8 @@ export type UsageStoreOptions = {
 	maxAgeMs?: number;
 };
 
-const stampOf = (info: SessionRevision): string => `${info.mtimeMs}:${info.size}`;
+const stampOf = (info: SessionRevision): string =>
+	`${info.dev ?? ""}:${info.ino ?? ""}:${info.ctimeMs ?? ""}:${info.mtimeMs}:${info.size}`;
 
 const isFileRecordMap = (value: unknown): value is Record<string, FileRecord> => {
 	if (!isRecord(value)) return false;
@@ -44,6 +50,21 @@ const isFileRecordMap = (value: unknown): value is Record<string, FileRecord> =>
 	}
 	return true;
 };
+
+const revisionAtLeast = (candidate: SessionRevision, existing: SessionRevision): boolean => {
+	if (candidate.mtimeMs !== existing.mtimeMs) return candidate.mtimeMs > existing.mtimeMs;
+	if (candidate.ctimeMs !== undefined && existing.ctimeMs !== undefined && candidate.ctimeMs !== existing.ctimeMs) return candidate.ctimeMs > existing.ctimeMs;
+	return candidate.size > existing.size;
+};
+
+const zoneKeyOf = (now: Date): string => `${dateKey(now)}|${-now.getTimezoneOffset()}`;
+
+const fingerprintOf = (records: Record<string, FileRecord>): string =>
+	Object.keys(records).sort().map((path) => {
+		const record = records[path];
+		if (!record) return path;
+		return `${path}\0${record.dev ?? ""}\0${record.ino ?? ""}\0${record.ctimeMs ?? ""}\0${record.mtimeMs}\0${record.size}`;
+	}).join("\n");
 
 export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStoreOptions) {
 	const state = {
@@ -63,12 +84,13 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 	const readCache = async (epoch: number): Promise<CacheRead> => {
 		try {
 			const info = await stat(cachePath);
-			if (stampOf(info) === state.cacheStamp) return { files: state.memoryFiles, diskStale: false };
+			const stamp = stampOf(info);
+			if (stamp === state.cacheStamp) return { files: state.memoryFiles, diskStale: false };
 			const data: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 			if (isRecord(data) && data.version === CACHE_VERSION && isFileRecordMap(data.files)) {
 				const files = { ...state.memoryFiles, ...data.files };
 				if (isOwner(epoch)) {
-					state.cacheStamp = stampOf(info);
+					state.cacheStamp = stamp;
 					state.memoryFiles = files;
 				}
 				return { files, diskStale: false };
@@ -80,8 +102,24 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 
 	const writeCache = async (cache: Cache, epoch: number): Promise<void> => {
 		if (!isOwner(epoch)) return;
-		await atomicWriteFile(cachePath, JSON.stringify(cache));
-		if (isOwner(epoch)) state.cacheStamp = await stat(cachePath).then(stampOf, () => "");
+		let output = cache;
+		try {
+			const existing: unknown = JSON.parse(await readFile(cachePath, "utf8"));
+			if (isRecord(existing) && existing.version === CACHE_VERSION && isFileRecordMap(existing.files)) {
+				const files = { ...cache.files };
+				for (const [path, local] of Object.entries(files)) {
+					const remote = existing.files[path];
+					if (remote && revisionAtLeast(remote, local)) files[path] = remote;
+				}
+				output = { ...cache, files };
+			}
+		} catch {}
+		if (!isOwner(epoch)) return;
+		await atomicWriteFile(cachePath, JSON.stringify(output));
+		if (isOwner(epoch)) {
+			state.memoryFiles = output.files;
+			state.cacheStamp = await stat(cachePath).then(stampOf, () => "");
+		}
 	};
 
 	const scanFiles = async (epoch: number): Promise<Scan> => {
@@ -99,18 +137,18 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 
 		let changed = cacheState.diskStale;
 		if (toParse.length) {
-			const cutoff = new Date();
-			const cutoff30d = dateKey(new Date(cutoff.getFullYear(), cutoff.getMonth(), cutoff.getDate() - 29));
 			await mapConcurrent(toParse, READ_CONCURRENCY, async (file) => {
 				const { parsed, cursor } = await parseSessionFile(file, state.cursors.get(file.path));
-				const record = parsed ? toFileRecord(file, parsed, cutoff30d) : previous[file.path];
+				const record = parsed ? toFileRecord(file, parsed) : previous[file.path];
 				if (record) records[file.path] = record;
 				changed ||= parsed !== undefined;
 				if (parsed && cursor && isOwner(epoch)) state.cursors.set(file.path, cursor);
 			});
 		}
-		changed ||= Object.keys(previous).length !== Object.keys(records).length
-			|| Object.keys(previous).some((path) => !Object.hasOwn(records, path));
+		const previousPaths = Object.keys(previous);
+		const recordPaths = Object.keys(records);
+		changed ||= previousPaths.length !== recordPaths.length
+			|| previousPaths.some((path) => !Object.hasOwn(records, path));
 		if (isOwner(epoch)) {
 			const live = new Set(files.map((file) => file.path));
 			for (const path of state.cursors.keys()) if (!live.has(path)) state.cursors.delete(path);
@@ -121,7 +159,8 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 			if (changed) await writeCache({ version: CACHE_VERSION, files: records }, epoch).catch(() => {});
 			if (isOwner(epoch)) state.scannedAt = scannedAt;
 		}
-		return { records, sessions: files.length, changed, scannedAt, scanSeq };
+		const sessions = Object.values(records).filter((record) => !record.empty && isMeaningfulSession(record.session)).length;
+		return { records, sessions, changed, scannedAt, scanSeq, fingerprint: fingerprintOf(records) };
 	};
 
 	const scan = (): Promise<Scan> => {
@@ -135,33 +174,48 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 	};
 
 	const read = async (kind: "full" | "summary", maxAge = maxAgeMs): Promise<UsageStats> => {
+		const now = () => new Date();
 		const candidates = kind === "full" ? [state.current] : [state.current, state.currentLight];
-		const fresh = candidates.find((snapshot) => snapshot?.day === dateKey(new Date()));
+		const fresh = candidates.find((snapshot) => snapshot?.zone === zoneKeyOf(now()));
 		if (fresh && Date.now() - state.scannedAt < maxAge) return fresh.stats;
 
 		const epoch = state.epoch;
-		const { records, sessions, changed, scannedAt, scanSeq } = await scan();
-		const day = dateKey(new Date());
+		const { records, sessions, scannedAt, scanSeq, fingerprint } = await scan();
+		const current = now();
+		const day = dateKey(current);
+		const zone = zoneKeyOf(current);
 		const owner = isOwner(epoch);
-		const liveCandidates: (Snapshot | undefined)[] = owner ? (kind === "full" ? [state.current] : [state.current, state.currentLight]) : [];
-		const sameScan = owner
+		const matches = (snapshot: Snapshot | undefined): snapshot is Snapshot =>
+			snapshot !== undefined
+			&& snapshot.zone === zone
+			&& snapshot.fingerprint === fingerprint
+			&& snapshot.stats.sessions === sessions;
+		const cached = owner
 			? kind === "full"
-				? (state.current && state.current.day === day && state.current.scan === scanSeq && state.current.stats.sessions === sessions
-					? state.current : undefined)
-				: (state.currentLight && state.currentLight.kind === "summary" && state.currentLight.day === day
-					&& state.currentLight.scan === scanSeq && state.currentLight.stats.sessions === sessions
-					? state.currentLight : undefined)
+				? (matches(state.current) ? state.current : undefined)
+				: (matches(state.current) ? state.current : matches(state.currentLight) ? state.currentLight : undefined)
 			: undefined;
-		const cached = sameScan ?? (changed ? undefined : liveCandidates.find((snapshot) => snapshot?.day === day && snapshot.stats.sessions === sessions));
-		const next: Snapshot = cached
-			? { ...cached, scan: scanSeq, stats: { ...cached.stats, updatedAt: scannedAt } } as Snapshot
-			: kind === "full"
-				? { kind, day, scan: scanSeq, stats: { ...aggregate(Object.values(records), sessions, scannedAt), updatedAt: scannedAt } }
-				: { kind, day, scan: scanSeq, stats: { ...aggregateLight(Object.values(records), sessions, scannedAt), updatedAt: scannedAt } };
-		if (owner) {
-			Object.assign(state, { current: next.kind === "full" ? next : changed ? undefined : state.current, currentLight: next });
+		let next: Snapshot;
+		if (cached) {
+			next = cached.scan === scanSeq
+				? cached
+				: { ...cached, scan: scanSeq, stats: { ...cached.stats, updatedAt: scannedAt } } as Snapshot;
+		} else if (kind === "full") {
+			const stats: DetailedUsageStats = { ...aggregate(Object.values(records), sessions, scannedAt), updatedAt: scannedAt };
+			next = { kind, day, zone, scan: scanSeq, fingerprint, stats };
+		} else {
+			const stats: UsageSummary = { ...aggregateLight(Object.values(records), sessions, scannedAt), updatedAt: scannedAt };
+			next = { kind, day, zone, scan: scanSeq, fingerprint, stats };
 		}
-
+		if (owner) {
+			if (kind === "full" || next.kind === "full") {
+				state.current = (next.kind === "full" ? next : state.current);
+				state.currentLight = next;
+			} else {
+				if (state.current && !matches(state.current)) state.current = undefined;
+				state.currentLight = state.current ?? next;
+			}
+		}
 		return next.stats;
 	};
 

@@ -400,9 +400,9 @@ export function createSessionsPage(ctx) {
 		container.append(inner);
 	};
 
-	/** @param {string} sessionId */
-	const ensureSessionDetail = (sessionId) => {
-		const entry = sessionEntries.get(sessionId);
+	/** @param {string} sessionKey */
+	const ensureSessionDetail = (sessionKey) => {
+		const entry = sessionEntries.get(sessionKey);
 		if (!entry) return;
 		const signature = JSON.stringify(entry.session);
 		if (entry.detailSignature === signature) return;
@@ -410,26 +410,39 @@ export function createSessionsPage(ctx) {
 		entry.detailSignature = signature;
 	};
 
-	/** @param {string} sessionId */
-	const toggleSession = (sessionId) => {
-		const opening = store.expandedSessionId !== sessionId;
+	/** @param {string} sessionKey */
+	const toggleSession = (sessionKey) => {
+		const opening = store.expandedSessionId !== sessionKey;
 		const previous = sessionEntries.get(store.expandedSessionId);
-		store.expandedSessionId = opening ? sessionId : "";
+		store.expandedSessionId = opening ? sessionKey : "";
 		if (previous) {
 			previous.row.setAttribute("aria-expanded", "false");
 			previous.detail.hidden = true;
 		}
 		if (opening) {
-			const next = sessionEntries.get(sessionId);
+			const next = sessionEntries.get(sessionKey);
 			if (!next) return;
 			next.row.setAttribute("aria-expanded", "true");
 			next.detail.hidden = false;
-			ensureSessionDetail(sessionId);
+			ensureSessionDetail(sessionKey);
 		}
+	};
+
+	/** @param {readonly PanelSessionRow[]} list @returns {string[]} */
+	const sessionRowKeys = (list) => {
+		/** @type {Map<string, number>} */
+		const seen = new Map();
+		return list.map((session) => {
+			const base = session.key || JSON.stringify([session.id, session.project, session.label, session.startedAt, session.endedAt]) || "";
+			const occurrence = seen.get(base) ?? 0;
+			seen.set(base, occurrence + 1);
+			return `${base}\u0000${occurrence}`;
+		});
 	};
 
 	const renderSessionList = () => {
 		const list = (store.panel?.sessions?.recent || []).filter(Boolean);
+		const rowKeys = sessionRowKeys(list);
 		const [box, totalSessions] = [$("session-list"), num(store.panel?.sessions?.scopes?.allTime?.sessions)];
 		const countNode = $("session-list-count");
 		const countText = list.length ? `${full(list.length)} of ${full(totalSessions)} sessions` : "no sessions yet";
@@ -457,11 +470,13 @@ export function createSessionsPage(ctx) {
 			sessionEntries.clear();
 		}
 
-		const activeIds = new Set();
+		const activeKeys = new Set();
 		const classes = ["sr-idx", "sr-date", "sr-project", "sr-model", "sr-num", "sr-num", "sr-num", "sr-num sr-tokens", "sr-num sr-cost"];
 		for (const [index, session] of list.entries()) {
-			activeIds.add(session.id);
-			let entry = sessionEntries.get(session.id);
+			const sessionKey = rowKeys[index];
+			if (!sessionKey) continue;
+			activeKeys.add(sessionKey);
+			let entry = sessionEntries.get(sessionKey);
 			if (!entry) {
 				const entryNode = el("div", "session-entry");
 				const row = /** @type {HTMLButtonElement} */ (el("button", "session-row"));
@@ -472,9 +487,8 @@ export function createSessionsPage(ctx) {
 				row.append(...cells);
 				entryNode.append(row, detail);
 				entry = { entry: entryNode, row, detail, cells, session, key: "", detailSignature: "" };
-				sessionEntries.set(session.id, entry);
-				const sessionId = session.id;
-				row.addEventListener("click", () => toggleSession(sessionId));
+				sessionEntries.set(sessionKey, entry);
+				row.addEventListener("click", () => toggleSession(sessionKey));
 			}
 			const current = entry;
 			current.session = session;
@@ -494,20 +508,20 @@ export function createSessionsPage(ctx) {
 				});
 				current.key = key;
 			}
-			const expanded = store.expandedSessionId === session.id;
+			const expanded = store.expandedSessionId === sessionKey;
 			const aria = String(expanded);
 			if (current.row.getAttribute("aria-expanded") !== aria) current.row.setAttribute("aria-expanded", aria);
 			if (current.detail.hidden !== !expanded) current.detail.hidden = !expanded;
-			if (expanded) ensureSessionDetail(session.id);
+			if (expanded) ensureSessionDetail(sessionKey);
 		}
-		for (const [id, entry] of sessionEntries) {
-			if (activeIds.has(id)) continue;
+		for (const [key, entry] of sessionEntries) {
+			if (activeKeys.has(key)) continue;
 			entry.entry.remove();
-			sessionEntries.delete(id);
+			sessionEntries.delete(key);
 		}
 		const desired = /** @type {HTMLElement[]} */ (sessionListHead ? [sessionListHead] : []);
-		for (const session of list) {
-			const entry = sessionEntries.get(session.id);
+		for (const key of rowKeys) {
+			const entry = sessionEntries.get(key);
 			if (entry) desired.push(entry.entry);
 		}
 		let ordered = desired.length === box.children.length;

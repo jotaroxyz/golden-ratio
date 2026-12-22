@@ -277,6 +277,38 @@ test("unknown hosts fail before mutating the widget container or unrelated roots
   assert.deepEqual(plain(h.widgetsAbove.render(80)), ["real widget"], "an absent spacer never consumes widget content");
 });
 
+test("failed fullscreen installation rolls back watchers, methods, roots and compression", (t) => {
+  const h = host(t);
+  assert.ok(h.tui instanceof TuiAltScreen);
+  const originalHook = Object.getOwnPropertyDescriptor(TuiAltScreen.prototype, "setLayoutRoot");
+  const editorEntry = entries(h.dock).find((entry) => entry.component === h.editor)!;
+  const descriptor = Object.getOwnPropertyDescriptor(editorEntry, "minSize");
+  const render = h.widgetsAbove.render;
+  const mouse = h.widgetsAbove.handleMouse;
+  const setLayoutRoot = h.tui.setLayoutRoot;
+  let failed = false;
+  h.tui.setLayoutRoot = function (root) {
+    const result = setLayoutRoot.call(this, root);
+    if (!failed) {
+      failed = true;
+      throw new Error("layout mount failed");
+    }
+    return result;
+  };
+  const sidebar = { component: new Text("side", 0, 0), enabled: () => true };
+  assert.throws(() => installCompactDock(h.tui, sidebar), /layout mount failed/);
+  assert.ok(failed);
+  assert.equal(Reflect.get(h.tui, "layoutRoot"), h.viewport.root);
+  assert.equal(h.widgetsAbove.render, render);
+  assert.equal(h.widgetsAbove.handleMouse, mouse);
+  assert.equal(Object.hasOwn(h.widgetsAbove, "render"), false);
+  assert.equal(Object.hasOwn(h.widgetsAbove, "handleMouse"), false);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(editorEntry, "minSize"), descriptor);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(TuiAltScreen.prototype, "setLayoutRoot"), originalHook);
+  h.tui.setLayoutRoot = setLayoutRoot;
+  assert.deepEqual(h.tail(), ["", ">", "", "", "metadata"]);
+});
+
 test("native switchTuiMode keeps the compact dock, root, caret and scroll across renderer replacements", (t) => {
   const h = host(t, "regular");
   const mode = {

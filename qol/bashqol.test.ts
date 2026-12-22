@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import {
   createPowerShellToolDefinition,
@@ -104,7 +105,7 @@ test("disabled bashqol does not register a bash override and enabling later regi
   assert.match(timeoutDescription(f.registered), /default 300/);
 });
 
-test("disabling bashqol leaves shellPath resolution to pi without expanding ~", { skip: !unix }, async () => {
+test("disabled bashqol uses the host's normalized shellPath", { skip: !unix }, async () => {
   const f = fixture({ shellPath: "~/bashqol-missing-shell" });
   f.state.enabled = false;
   f.refresh();
@@ -113,10 +114,22 @@ test("disabling bashqol leaves shellPath resolution to pi without expanding ~", 
     (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.match(error.message, /Custom shell path not found/);
-      assert.ok(error.message.includes("~/bashqol-missing-shell"), "the tilde is not expanded while bashqol is disabled");
+      assert.ok(error.message.includes(join(homedir(), "bashqol-missing-shell")), "shellPath is normalized like pi's getShellPath()");
+      assert.ok(!error.message.includes("~/"), "the tilde is expanded");
       return true;
     },
   );
+});
+
+test("shellPath accepts file URLs like the host shell tool", { skip: !unix }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-file-url-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const shell = join(dir, "custom-bash");
+  writeFileSync(shell, "#!/bin/sh\nexec /bin/bash \"$@\"\n");
+  chmodSync(shell, 0o755);
+  const f = fixture({ shellPath: pathToFileURL(shell).href });
+  const { result } = await f.run({ command: "printf 'file-url-ok\\n'" });
+  assert.equal(text(result), "file-url-ok\n");
 });
 
 test("an aliased timeout overrides the default and reports pi's timeout message", async () => {

@@ -1,8 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-type Head = { branch: string; signature: string };
-type CachedBranch = { kind: "none" } | ({ kind: "repo"; directory: string } & Head);
+type CachedBranch = { directory: string; branch: string; signature: string };
 
 const branches = new Map<string, CachedBranch>();
 
@@ -41,50 +40,28 @@ function readBranch(path: string): string | undefined {
 	}
 }
 
-function readHead(directory: string): Head | undefined {
-	const path = join(directory, "HEAD");
-	const signature = headSignature(path);
-	if (!signature) return undefined;
-	const branch = readBranch(path);
-	return branch === undefined ? undefined : { branch, signature };
-}
-
-function hasGitEntry(cwd: string): boolean {
-	try {
-		statSync(join(cwd, ".git"));
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 export function gitBranch(cwd: string): string {
 	const key = resolve(cwd);
-	const cached = branches.get(key);
-	if (cached) {
-		if (cached.kind === "none") {
-			if (!hasGitEntry(key)) return "";
-		} else {
-			const headPath = join(cached.directory, "HEAD");
-			const signature = headSignature(headPath);
-			if (signature === cached.signature) return cached.branch;
-			if (signature) {
-				const branch = readBranch(headPath);
-				if (branch !== undefined) {
-					cached.signature = signature;
-					cached.branch = branch;
-					return branch;
-				}
-			}
-		}
-		branches.delete(key);
-	}
+	// Repository discovery is re-run on every lookup so a closer .git appearing, a parent repo
+	// materializing later, or a worktree pointer disappearing invalidates the cached resolution.
 	const directory = gitDir(key);
-	const head = directory ? readHead(directory) : undefined;
-	if (!directory || !head) {
-		branches.set(key, { kind: "none" });
+	if (!directory) {
+		branches.delete(key);
 		return "";
 	}
-	branches.set(key, { kind: "repo", directory, ...head });
-	return head.branch;
+	const headPath = join(directory, "HEAD");
+	const signature = headSignature(headPath);
+	if (!signature) {
+		branches.delete(key);
+		return "";
+	}
+	const cached = branches.get(key);
+	if (cached && cached.directory === directory && cached.signature === signature) return cached.branch;
+	const branch = readBranch(headPath);
+	if (branch === undefined) {
+		branches.delete(key);
+		return "";
+	}
+	branches.set(key, { directory, branch, signature });
+	return branch;
 }

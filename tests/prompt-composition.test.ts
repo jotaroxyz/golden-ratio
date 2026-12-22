@@ -108,7 +108,8 @@ test("persona and system-prompt profile composition matches across subsystem ini
       const options = { cwd: root, sections: {}, selectedTools: ["read", "bash", "write", "delegate"] } as unknown as PromptInputs;
       await beforeAgentStart(host.events, options, host.context);
       assert.deepEqual(host.notifications, []);
-      assert.equal(options.sections[PERSONA_SECTION], personaPromptSection(writer));
+      assert.equal(options.sections[PERSONA_SECTION], personaPromptSection(writer, undefined, ["read", "bash", "delegate"]));
+      assert.doesNotMatch(options.sections[PERSONA_SECTION], /\bwrite\b/, "disabled tools are not advertised by the persona");
       assert.equal(options.sections[SUBAGENTS_SECTION], "child: CHILD_DESC");
       assert.deepEqual(options.selectedTools, ["read", "bash", "write", "delegate"]);
       assert.deepEqual(host.pushed, [["read", "bash", "write", "delegate"]]);
@@ -140,7 +141,8 @@ test("prompt assembly pushes the persona-owned active loadout and leaves host to
   usePromptPipeline(host.pi).setProfile({ load: async () => ({ disabledTools: ["bash"] }) });
   const narrowed = { cwd: "/unused", sections: {}, selectedTools: ["read", "bash"] } as unknown as PromptInputs;
   await beforeAgentStart(host.events, narrowed, host.context);
-  assert.equal(narrowed.sections[PERSONA_SECTION], personaPromptSection(writer));
+  assert.equal(narrowed.sections[PERSONA_SECTION], personaPromptSection(writer, undefined, ["read"]));
+  assert.doesNotMatch(narrowed.sections[PERSONA_SECTION], /bash accepts/);
   assert.deepEqual(narrowed.selectedTools, ["read", "bash"]);
   assert.deepEqual(host.pushed, [["read", "bash"]], "the profile filter must not rewrite the persona-owned active loadout");
   assert.deepEqual(host.active(), ["read", "bash"]);

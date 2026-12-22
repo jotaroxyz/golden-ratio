@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { subsystem as agentsSubsystem } from "./agents/index.ts";
-import { createRuntime, type PluginRuntime } from "./session-facts.ts";
+import { createRuntime, sealRuntime, type PluginRuntime } from "./session-facts.ts";
 import { subsystem as flexSubsystem } from "./flex/index.ts";
 import { subsystem as piutifySubsystem } from "./piutify/index.ts";
 import { subsystem as qolSubsystem } from "./qol/index.ts";
@@ -30,5 +30,6 @@ export const SUBSYSTEMS: readonly Subsystem[] = [
 export function initSubsystems(pi: ExtensionAPI): PluginRuntime {
   const runtime = createRuntime(pi);
   for (const subsystem of SUBSYSTEMS) subsystem.init(runtime);
+  sealRuntime(runtime);
   return runtime;
 }

@@ -7,8 +7,8 @@ import { PERSONA_SECTION, personaPromptSection } from "./agents/policy.ts";
 import { parsePersona } from "./agents/personas.ts";
 
 /** One ExtensionAPI wrapper: its `events` object is per extension, like pi's loader. */
-function extensionApi(emitter: EventEmitter): ExtensionAPI {
-  let active = ["read"];
+function extensionApi(emitter: EventEmitter, initial: string[] = ["read"]): ExtensionAPI {
+  let active = [...initial];
   return {
     events: {
       emit: (channel: string, data: unknown) => { emitter.emit(channel, data); },
@@ -18,7 +18,10 @@ function extensionApi(emitter: EventEmitter): ExtensionAPI {
         return () => { emitter.off(channel, listener); };
       },
     },
-    on: () => () => {},
+    on: (event: string, handler: (...args: unknown[]) => unknown) => {
+      emitter.on(event, handler);
+      return () => { emitter.off(event, handler); };
+    },
     getActiveTools: () => [...active],
     setActiveTools: (tools: string[]) => { active = [...tools]; },
   } as unknown as ExtensionAPI;
@@ -39,4 +42,33 @@ test("prompt pipeline state is shared by extension APIs on one event bus and iso
 
   const other = collectPromptInputs(extensionApi(new EventEmitter()), baseOptions());
   assert.equal(other.sections[PERSONA_SECTION], undefined);
+});
+
+test("disposing a shared pipeline releases request hooks after the last consumer", () => {
+  const sharedEmitter = new EventEmitter();
+  const firstApi = extensionApi(sharedEmitter);
+  const secondApi = extensionApi(sharedEmitter);
+  const first = usePromptPipeline(firstApi);
+  const second = usePromptPipeline(secondApi);
+  first.setProfile({ load: () => ({ disabledTools: [] }) });
+  assert.equal(sharedEmitter.listenerCount("before_agent_start"), 1);
+  assert.equal(sharedEmitter.listenerCount("context_with_system"), 1);
+  assert.equal(sharedEmitter.listenerCount("tool_call"), 1);
+  assert.equal(sharedEmitter.listenerCount("golden-ratio:prompt-pipeline"), 1);
+
+  first.dispose();
+  assert.equal(sharedEmitter.listenerCount("before_agent_start"), 1, "a remaining consumer keeps the shared hooks");
+  assert.equal(sharedEmitter.listenerCount("golden-ratio:prompt-pipeline"), 1);
+
+  second.dispose();
+  assert.equal(sharedEmitter.listenerCount("before_agent_start"), 0);
+  assert.equal(sharedEmitter.listenerCount("context_with_system"), 0);
+  assert.equal(sharedEmitter.listenerCount("tool_call"), 0);
+  assert.equal(sharedEmitter.listenerCount("golden-ratio:prompt-pipeline"), 0);
+
+  const fresh = usePromptPipeline(firstApi);
+  assert.equal(sharedEmitter.listenerCount("before_agent_start"), 1, "a later consumer installs fresh hooks");
+  assert.equal(sharedEmitter.listenerCount("golden-ratio:prompt-pipeline"), 1);
+  fresh.dispose();
+  assert.equal(sharedEmitter.listenerCount("before_agent_start"), 0);
 });

@@ -76,30 +76,106 @@ function failureExcerpt(content: readonly { type: string; text?: string }[]): st
   return seen > MAX_EXCERPT_CHARS ? `${text.slice(0, MAX_EXCERPT_CHARS - 3)}...` : text.slice(0, trimmedLength);
 }
 
+interface ToolOutcome {
+  toolName: string;
+  input: unknown;
+  content: readonly { type: string; text?: string }[];
+  isError: boolean;
+}
+
+interface PendingCall {
+  outcome?: ToolOutcome;
+  settled: boolean;
+}
+
+function callKey(toolName: string, input: unknown): string {
+  return `${toolName}\0${canonicalDigest(input)}`;
+}
+
 /** Block immediate retries of an identical tool call after it failed. */
 export function registerRepeatGuard(pi: ExtensionAPI, enabled: () => boolean = () => true) {
   let failure: readonly [key: string, excerpt: string] | undefined;
-  const reset = () => void (failure = undefined);
+  let batch: PendingCall[] = [];
+  let byId = new Map<string, PendingCall>();
+  let usingExecutionStarts = false;
+
+  const reset = () => {
+    failure = undefined;
+    batch = [];
+    byId = new Map();
+    usingExecutionStarts = false;
+  };
   const active = () => {
     if (enabled()) return true;
     reset();
     return false;
   };
+  const apply = (outcome: ToolOutcome) => {
+    failure = outcome.isError
+      ? [callKey(outcome.toolName, outcome.input), failureExcerpt(outcome.content)]
+      : undefined;
+  };
+  const flush = () => {
+    const settled = batch;
+    batch = [];
+    byId = new Map();
+    for (const call of settled) if (call.outcome) apply(call.outcome);
+  };
+  const register = (toolCallId: string): PendingCall => {
+    let call = byId.get(toolCallId);
+    if (!call) {
+      call = { settled: false };
+      byId.set(toolCallId, call);
+      batch.push(call);
+    }
+    return call;
+  };
+  const settle = (toolCallId: string, outcome?: ToolOutcome) => {
+    const call = byId.get(toolCallId);
+    if (!call || call.settled) return;
+    call.settled = true;
+    call.outcome = outcome;
+    if (batch.every((entry) => entry.settled)) flush();
+  };
 
   pi.on("input", reset);
+  pi.on("tool_execution_start", (event) => {
+    if (!active()) return;
+    usingExecutionStarts = true;
+    register(event.toolCallId);
+  });
+  pi.on("tool_execution_end", (event) => {
+    if (!active()) return;
+    // Immediate/blocked calls never reach tool_result; settle them without changing the guard.
+    settle(event.toolCallId);
+  });
   pi.on("tool_result", (event) => {
     if (!active()) return;
-    if (event.isError) {
-      const excerpt = failureExcerpt(event.content);
-      failure = [`${event.toolName}\0${canonicalDigest(event.input)}`, excerpt];
-    } else reset();
+    const outcome: ToolOutcome = {
+      toolName: event.toolName,
+      input: event.input,
+      content: event.content,
+      isError: event.isError,
+    };
+    if (!byId.has(event.toolCallId)) {
+      apply(outcome);
+      return;
+    }
+    settle(event.toolCallId, outcome);
   });
   pi.on("tool_call", (event) => {
-    if (!active() || !failure || `${event.toolName}\0${canonicalDigest(event.input)}` !== failure[0]) return;
-    return {
-      block: true,
-      reason: `The same ${event.toolName} call with identical arguments already failed. Previous error:\n${failure[1]}\nChange the arguments or approach before retrying.`,
-    };
+    if (!active()) return;
+    const key = callKey(event.toolName, event.input);
+    if (failure && key === failure[0]) {
+      return {
+        block: true,
+        reason: `The same ${event.toolName} call with identical arguments already failed. Previous error:\n${failure[1]}\nChange the arguments or approach before retrying.`,
+      };
+    }
+    // Real hosts announce calls with tool_execution_start before tool_call; synthetic
+    // callers may only emit tool_call. Register the latter so parallel results still order.
+    if (!usingExecutionStarts) register(event.toolCallId);
+    return undefined;
   });
   return { reset };
 }

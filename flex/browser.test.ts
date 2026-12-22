@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { start } from "./web/client/main.js";
+import { compactTokens } from "./web/client/format.js";
 import { cacheHitRate, mixBreakdown } from "./web/client/metrics.js";
 import { DEFAULT_CONFIG } from "./config.ts";
 import { buildPanelState, type PanelState } from "./panel-state.ts";
@@ -46,6 +47,7 @@ class Element extends Target {
 	selectionStart = 0;
 	selectionEnd = 0;
 	clientWidth = 600;
+	reflows = 0;
 	writes: { value: string; ready: boolean }[] = [];
 	private text = "";
 	style = new Proxy<Record<string, string>>({}, { set: (style, key, value: unknown) => {
@@ -63,7 +65,7 @@ class Element extends Target {
 		toggle: (name: string, force?: boolean) => { const next = force ?? !this.classList.contains(name); if (next) this.classList.add(name); else this.classList.remove(name); return next; },
 	};
 	private get transitionRoot(): Element | null { return this.id === "chart" || this.id === "rhythm-wrap" || this.classList.contains("ledger-table") ? this : this.parentElement?.transitionRoot ?? null; }
-	get offsetWidth() { return 600; }
+	get offsetWidth() { this.reflows++; return 600; }
 	get textContent(): string { return this.text + this.children.map((child) => child.textContent).join(""); }
 	set textContent(value: string | number) { this.replaceChildren(); this.text = String(value); }
 	append(...nodes: Element[]) { for (const node of nodes) { node.remove(); node.parentElement = this; this.children.push(node); } }
@@ -577,4 +579,207 @@ test("cache hit includes cacheWrite and token mix does not double-count reasonin
 	await ui.reply(panel);
 	ui.element("export-card").click();
 	assert.ok(ui.cardText.some((text) => text.includes("85% cached")), ui.cardText.join(" | "));
+});
+
+test("compactTokens carries rounding across every scale boundary", () => {
+	assert.equal(compactTokens(999_949), "999.9k");
+	assert.equal(compactTokens(999_950), "1M");
+	assert.equal(compactTokens(999_999), "1M");
+	assert.equal(compactTokens(999_999_499), "1B");
+	assert.equal(compactTokens(999_999_500), "1B");
+	assert.equal(compactTokens(999_999_999), "1B");
+	assert.equal(compactTokens(999_999_999_499), "1T");
+	assert.equal(compactTokens(999_999_999_999), "1T");
+	assert.equal(compactTokens(999_999_999_999_999), "999,999,999,999,999");
+	assert.equal(compactTokens(-999_950), "-1M");
+});
+
+test("period and segment inks stay attached when containers are rebuilt", async () => {
+	const ui = browser(); await ui.reply(snapshot()); ui.frames();
+	const periods = ui.element("periods");
+	const initialInk = periods.querySelector(":scope > .slide-ink");
+	assert.ok(initialInk);
+	assert.equal(initialInk.parentElement, periods);
+	assert.notEqual(initialInk.style.opacity, "0");
+	periods.replaceChildren(...periods.children.filter((childNode) => childNode !== initialInk));
+	assert.equal(initialInk.parentElement, null);
+	ui.element("reload").click(); await ui.reply(snapshot());
+	const nextInk = periods.querySelector(":scope > .slide-ink");
+	assert.ok(nextInk);
+	assert.notEqual(nextInk, initialInk);
+	assert.equal(nextInk.parentElement, periods);
+	assert.equal(periods.querySelectorAll(":scope > .slide-ink").length, 1);
+	ui.element("nav-next").click();
+	for (const id of ["session-periods", "session-counts"]) {
+		const box = ui.element(id);
+		const ink = box.querySelector(":scope > .slide-ink");
+		assert.ok(ink, `${id} has a live ink`);
+		assert.equal(ink.parentElement, box);
+	}
+});
+
+test("shared presence chrome updates on every state load regardless of active page", async () => {
+	const ui = browser(); await ui.reply(snapshot());
+	assert.equal(ui.element("presence-pill").className, "pill off");
+	assert.equal(ui.element("presence-text").textContent, "presence off");
+	assert.equal(ui.element("presence-error").textContent, "");
+	assert.equal(ui.element("reconnect").style.visibility, "hidden");
+
+	const connected = snapshot();
+	connected.presence = { ...connected.presence, status: "connected", error: "boom" };
+	ui.element("reload").click(); await ui.reply(connected);
+	assert.equal(ui.element("presence-pill").className, "pill connected");
+	assert.equal(ui.element("presence-pill").title, "boom");
+	assert.equal(ui.element("presence-text").textContent, "presence connected");
+	assert.equal(ui.element("presence-error").textContent, "boom");
+	assert.equal(ui.element("reconnect").style.visibility, "");
+
+	ui.element("nav-next").click();
+	const off = snapshot();
+	off.presence = { ...off.presence, status: "off", error: undefined };
+	ui.element("reload").click(); await ui.reply(off);
+	assert.equal(ui.element("presence-pill").className, "pill off");
+	assert.equal(ui.element("presence-text").textContent, "presence off");
+	assert.equal(ui.element("presence-error").textContent, "");
+	assert.equal(ui.element("reconnect").style.visibility, "hidden");
+
+	ui.element("nav-next").click();
+	assert.equal(ui.element("presence-pill").className, "pill off");
+	assert.equal(ui.element("reconnect").style.visibility, "hidden");
+});
+
+test("page visibility stays painted through the slide and settles after transition", async () => {
+	const ui = browser(); await ui.reply(snapshot()); ui.frames();
+	const [usage, sessions, presence] = [ui.element("page-usage"), ui.element("page-sessions"), ui.element("page-presence")];
+	assert.equal(usage.style.contentVisibility, "visible");
+	assert.equal(sessions.style.contentVisibility, "hidden");
+	assert.equal(presence.style.contentVisibility, "hidden");
+	ui.element("nav-next").click();
+	assert.equal(usage.style.contentVisibility, "visible");
+	assert.equal(sessions.style.contentVisibility, "visible");
+	assert.equal(presence.style.contentVisibility, "visible");
+	assert.equal(ui.timers.size, 1);
+	ui.element("pages").emit("transitionend", { target: ui.element("pages") });
+	assert.equal(ui.timers.size, 0);
+	assert.equal(usage.style.contentVisibility, "hidden");
+	assert.equal(sessions.style.contentVisibility, "visible");
+	assert.equal(presence.style.contentVisibility, "hidden");
+	ui.element("nav-next").click();
+	assert.equal(sessions.style.contentVisibility, "visible");
+	assert.equal(presence.style.contentVisibility, "visible");
+	assert.equal(ui.timers.size, 1);
+	const callbacks = [...ui.timers.values()];
+	ui.timers.clear();
+	for (const callback of callbacks) callback();
+	assert.equal(usage.style.contentVisibility, "hidden");
+	assert.equal(sessions.style.contentVisibility, "hidden");
+	assert.equal(presence.style.contentVisibility, "visible");
+
+	const reduced = browser(true); await reduced.reply(snapshot());
+	reduced.element("nav-next").click();
+	assert.equal(reduced.timers.size, 0);
+	assert.equal(reduced.element("page-usage").style.contentVisibility, "hidden");
+	assert.equal(reduced.element("page-sessions").style.contentVisibility, "visible");
+});
+
+test("style flushes commit before transitions and replay delayed animations", async () => {
+	const ui = browser(); await ui.reply(snapshot());
+	assert.ok(ui.element("mix-bar").reflows > 0);
+	assert.ok(ui.element("chart").reflows > 0);
+	ui.choose("chartType", "heatmap");
+	const heat = ui.element("heatmap-wrap");
+	const firstHeat = heat.reflows;
+	assert.ok(firstHeat > 0);
+	ui.period("week");
+	assert.ok(heat.reflows > firstHeat);
+	ui.choose("chartType", "rhythm");
+	assert.ok(ui.element("rhythm-wrap").reflows > 0);
+
+	ui.element("nav-next").click(); ui.element("nav-next").click();
+	const first = snapshot(); first.config.details = "first preview";
+	ui.element("reload").click(); await ui.reply(first);
+	const details = ui.element("preview-details");
+	const firstFlash = details.reflows;
+	assert.ok(firstFlash > 0);
+	const second = snapshot(); second.config.details = "second preview";
+	ui.element("reload").click(); await ui.reply(second);
+	assert.ok(details.reflows > firstFlash);
+});
+
+test("duplicate session ids render independently and expand separately", async () => {
+	const ui = browser(); const panel = snapshot(); const now = Date.now();
+	const duplicate = (total: number): SessionSummary => ({
+		id: "dup", project: "/p/same", label: "same",
+		startedAt: now - 1000, endedAt: now,
+		totals: { ...emptyTotals(), input: total, total, cost: 0, messages: 1 },
+		models: { m: { total, cost: 0, messages: 1 } }, tools: {}, userMessages: 1, assistantMs: 1,
+		longestRun: 1, peakContext: 0, compactions: 0, assistantOutput: true, stops: {}, activeDays: 1,
+	});
+	panel.sessions = buildSessionReview([duplicate(10), duplicate(20)], new Date(now));
+	await ui.reply(panel);
+	const list = ui.element("session-list");
+	assert.equal(list.querySelectorAll(".session-entry").length, 2);
+	assert.equal(ui.element("session-list-count").textContent, "2 of 2 sessions");
+	const firstEntry = at(list, 1), secondEntry = at(list, 2);
+	const firstRow = child(firstEntry, ".session-row"), secondRow = child(secondEntry, ".session-row");
+	const firstDetail = child(firstEntry, ".session-detail"), secondDetail = child(secondEntry, ".session-detail");
+	firstRow.click();
+	assert.equal(firstRow.getAttribute("aria-expanded"), "true");
+	assert.equal(firstDetail.hidden, false);
+	assert.equal(secondDetail.hidden, true);
+	assert.match(firstDetail.textContent, /10\s*tokens/);
+	secondRow.click();
+	assert.equal(firstRow.getAttribute("aria-expanded"), "false");
+	assert.equal(firstDetail.hidden, true);
+	assert.equal(secondRow.getAttribute("aria-expanded"), "true");
+	assert.equal(secondDetail.hidden, false);
+	assert.match(secondDetail.textContent, /20\s*tokens/);
+});
+
+test("presence application id validation drives callout and trims saved values", async () => {
+	const ui = browser(); await ui.reply(snapshot());
+	assert.equal(ui.element("client-callout").textContent, "presence stays off until you add a Discord application id.");
+	assert.equal(ui.element("clientId").getAttribute("aria-invalid"), "true");
+	const clientId = ui.element("clientId");
+	clientId.value = "abc"; clientId.emit("input");
+	assert.equal(ui.element("client-callout").textContent, "Discord application id must be 15–25 digits; presence stays off.");
+	assert.equal(clientId.getAttribute("aria-invalid"), "true");
+	clientId.value = " 123456789012345678 "; clientId.emit("input");
+	assert.equal(ui.element("client-callout").textContent, "");
+	assert.equal(clientId.getAttribute("aria-invalid"), "false");
+	const interval = ui.element("updateIntervalSec");
+	interval.value = ""; interval.emit("input");
+	const port = ui.element("widget-port");
+	port.value = ""; port.emit("input");
+	ui.element("save").click();
+	assert.deepEqual(ui.requests.at(-1)?.body, {
+		patch: { presence: { clientId: "123456789012345678", updateIntervalSec: null }, widget: { port: null } },
+	});
+	await ui.reply({ ok: true });
+	await ui.reply(snapshot());
+});
+
+test("usage elapsed time advances on the page tick without a state reload", async () => {
+	const realNow = Date.now;
+	let now = 1_700_000_000_000;
+	Date.now = () => now;
+	try {
+		const ui = browser();
+		const panel = snapshot();
+		panel.meta.startedAt = now - 5000;
+		await ui.reply(panel);
+		const elapsedValue = () => {
+			const pair = ui.element("session").children.find((row) => row.querySelector("dt")?.textContent === "elapsed");
+			assert.ok(pair);
+			return child(pair, "dd").textContent;
+		};
+		assert.equal(elapsedValue(), "5s");
+		const requests = ui.requests.length;
+		now += 3000;
+		ui.intervals[1]?.();
+		assert.equal(elapsedValue(), "8s");
+		assert.equal(ui.requests.length, requests);
+	} finally {
+		Date.now = realNow;
+	}
 });

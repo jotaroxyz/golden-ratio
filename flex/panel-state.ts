@@ -1,6 +1,6 @@
-import { basename } from "node:path";
 import type { PresenceState, ProcessInfo } from "./processes.ts";
 import { emptyTotals } from "../session.ts";
+import { projectLabel } from "../paths.ts";
 import type { FlexConfig } from "./config.ts";
 import type { ModelUsage } from "./usage-parser.ts";
 import type { ByPeriod, ProjectUsage, UsageStats } from "./usage-aggregate.ts";
@@ -31,7 +31,8 @@ export function buildPanelState(input: {
 	presenceState: PresenceState;
 	presenceError?: string;
 	effectivePresence?: { state: PresenceState; error?: string };
-	widgetStatus?: { running: boolean; error?: string; snapshotAt?: number };
+	effectiveWidget?: { running: boolean; error?: string; snapshotAt?: number; port?: number };
+	widgetStatus?: { running: boolean; error?: string; snapshotAt?: number; port?: number };
 	startOfSession: number;
 	configPath: string;
 	cachePath: string;
@@ -42,7 +43,7 @@ export function buildPanelState(input: {
 		stats,
 		model: selected?.model,
 		provider: selected?.provider,
-		project: selected?.project || (cwd ? basename(cwd) : ""),
+		project: selected?.project || (cwd ? projectLabel(cwd) : ""),
 		cwd: selected?.cwd || cwd || "",
 		sessionId: selected?.sessionId,
 		sessionName: selected?.sessionName,
@@ -60,6 +61,7 @@ export function buildPanelState(input: {
 			? { status: input.presenceState, error: input.presenceError }
 			: { status: selected?.presence ?? "off", error: selected?.presenceError || undefined };
 
+	const widgetStatus = input.effectiveWidget ?? (!local && selected?.widget ? selected.widget : input.widgetStatus);
 	const { today, week, month, allTime, models: modelMap, modelsByPeriod, projects: projectMap, projectsByPeriod, sessionReview, ...metrics } = stats;
 	const models = sortModels(modelMap);
 	const projects = sortProjects(projectMap);
@@ -80,9 +82,9 @@ export function buildPanelState(input: {
 		config: config.presence,
 		widget: {
 			...config.widget,
-			running: input.widgetStatus?.running ?? false,
-			error: input.widgetStatus?.error,
-			snapshotAt: input.widgetStatus?.snapshotAt,
+			running: widgetStatus?.running ?? false,
+			error: widgetStatus?.error,
+			snapshotAt: widgetStatus?.snapshotAt,
 			/** Loopback endpoint; swap the host for the tunnel host before pasting it into the widget site. */
 			url: config.widget.key ? widgetLocalUrl(config.widget.port, config.widget.key) : "",
 		},

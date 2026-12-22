@@ -2,6 +2,50 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { SETTINGS, type SettingsItem } from "../settings.ts";
 import type { Subsystem } from "../subsystems.ts";
 
+function contextAlive(ctx: ExtensionCommandContext): boolean {
+  try {
+    void ctx.hasUI;
+    void ctx.mode;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function canUseUI(ctx: ExtensionCommandContext): boolean {
+  try {
+    return ctx.hasUI;
+  } catch {
+    return false;
+  }
+}
+
+function isStaleContextError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /stale[^.]*(?:ctx|context)|ctx[^.]*stale|stale after session replacement|Do not use a captured pi or command ctx/i.test(message);
+}
+
+function notify(ctx: ExtensionCommandContext, message: string, type: "info" | "warning" | "error"): void {
+  if (!contextAlive(ctx)) return;
+  try {
+    ctx.ui.notify(message, type);
+  } catch {}
+}
+
+const groupOf = (item: SettingsItem): string | undefined => {
+  const dot = item.id.indexOf(".");
+  return dot > 0 ? item.id.slice(0, dot) : undefined;
+};
+
+function groupsOf(items: readonly SettingsItem[]): string[] {
+  const groups: string[] = [];
+  for (const item of items) {
+    const group = groupOf(item);
+    if (group && !groups.includes(group)) groups.push(group);
+  }
+  return groups;
+}
+
 export default function settings(pi: ExtensionAPI): void {
   function entries(): SettingsItem[] {
     const items: SettingsItem[] = [];
@@ -9,11 +53,12 @@ export default function settings(pi: ExtensionAPI): void {
     return items;
   }
   async function openMenu(ctx: ExtensionCommandContext, group?: string): Promise<void> {
-    while (ctx.hasUI) {
+    while (canUseUI(ctx)) {
       const options = new Map<string, SettingsItem | string>();
-      for (const item of entries()) {
-        const section = item.id.split(".")[0]!;
-        if (!group && item.id.includes(".")) options.set(section, section);
+      const items = entries();
+      for (const item of items) {
+        const section = groupOf(item);
+        if (!group && section) options.set(section, section);
         else if (!group || section === group) options.set(item.label, item);
       }
       const choice = await ctx.ui.select(group ? `golden-ratio › ${group}` : "golden-ratio", [...options.keys()]);
@@ -22,7 +67,7 @@ export default function settings(pi: ExtensionAPI): void {
       if (typeof item === "string") await openMenu(ctx, item);
       else {
         await item.open(ctx);
-        if (!group) return;
+        if (!contextAlive(ctx) || !group) return;
       }
     }
   }
@@ -30,15 +75,24 @@ export default function settings(pi: ExtensionAPI): void {
     const [id, ...rest] = args.trim().split(/\s+/);
     try {
       if (id) {
-        const item = entries().find((entry) => entry.id === id);
+        const items = entries();
         const direct = rest.join(" ");
-        if (!item) ctx.ui.notify(`unknown golden-ratio action: ${id}`, "warning");
-        else if (item.run) await item.run(direct, ctx);
-        else if (direct) ctx.ui.notify(`golden-ratio action ${id} does not accept arguments`, "warning");
-        else await item.open(ctx);
-      } else if (ctx.hasUI) await openMenu(ctx);
+        const item = items.find((entry) => entry.id === id);
+        if (item) {
+          if (item.run) await item.run(direct, ctx);
+          else if (direct) notify(ctx, `golden-ratio action ${id} does not accept arguments`, "warning");
+          else await item.open(ctx);
+        } else if (groupsOf(items).includes(id)) {
+          if (direct) notify(ctx, `golden-ratio group ${id} does not accept arguments`, "warning");
+          else if (canUseUI(ctx)) await openMenu(ctx, id);
+        } else {
+          notify(ctx, `unknown golden-ratio action: ${id}`, "warning");
+        }
+      } else if (canUseUI(ctx)) await openMenu(ctx);
     } catch (error) {
-      ctx.ui.notify(String(error), "error");
+      if (isStaleContextError(error)) return;
+      if (!contextAlive(ctx)) throw error;
+      notify(ctx, String(error), "error");
     }
   }
   function getArgumentCompletions(prefix: string) {
@@ -48,7 +102,16 @@ export default function settings(pi: ExtensionAPI): void {
       return items.find((item) => item.id === match[1])?.getArgumentCompletions?.(match[2]!)
         ?.map((item) => ({ ...item, value: `${match[1]} ${item.value}` })) ?? null;
     }
-    const matches = items.filter((item) => item.id.startsWith(prefix)).map((item) => ({ value: item.id, label: item.id }));
+    const candidates = [
+      ...groupsOf(items).map((group) => ({ value: group, label: group })),
+      ...items.map((item) => ({ value: item.id, label: item.id })),
+    ];
+    const seen = new Set<string>();
+    const matches = candidates.filter((candidate) => {
+      if (!candidate.value.startsWith(prefix) || seen.has(candidate.value)) return false;
+      seen.add(candidate.value);
+      return true;
+    });
     return matches.length ? matches : null;
   }
   for (const name of ["golden-ratio", "gr"]) pi.registerCommand(name, { description: "golden-ratio settings", handler, getArgumentCompletions });

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { CustomEditor, initTheme } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, initTheme, InteractiveMode } from "@earendil-works/pi-coding-agent";
 import { Editor, type TUI } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { getEditorTheme, theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
@@ -242,6 +242,155 @@ test("non-ENOENT read failures throw without installing prototype overrides or r
   assert.deepEqual(f.errors, [], "the lifecycle handler owns startup error reporting");
   assert.deepEqual(Object.getOwnPropertyDescriptor(CustomEditor.prototype, "addToHistory"), add);
   assert.deepEqual(Object.getOwnPropertyDescriptor(CustomEditor.prototype, "handleInput"), handle);
+});
+
+test("host hydration replay and overlapping adapters never journal away from submissions", (t) => {
+  const f = fixture(t, '"seed"\n');
+  const prototype = InteractiveMode.prototype;
+  const original = Object.getOwnPropertyDescriptor(prototype, "renderSessionEntries");
+  assert.ok(original);
+  const replay = ["hydrated one", "hydrated two"];
+  const render = function (
+    this: { editor: { addToHistory(text: string): void } },
+    _entries: unknown,
+    options?: { populateHistory?: boolean },
+  ) {
+    if (options?.populateHistory) for (const text of replay) this.editor.addToHistory(text);
+  };
+  Object.defineProperty(prototype, "renderSessionEntries", { ...original, value: render });
+  let stopFirst: (() => void) | undefined;
+  let stopSecond: (() => void) | undefined;
+  try {
+    stopFirst = f.install();
+    stopSecond = f.install();
+    const editor = editors.CustomEditor();
+    const patchedRender = (prototype as unknown as Record<string, unknown>).renderSessionEntries as (
+      this: { editor: CustomEditor },
+      entries: unknown[],
+      options: { populateHistory: boolean },
+    ) => void;
+    patchedRender.call({ editor }, [], { populateHistory: true });
+    assert.deepEqual(journal(f.path), ["seed"], "host hydration replay must not append to the journal");
+
+    editor.addToHistory("submitted");
+    assert.deepEqual(journal(f.path), ["seed", "submitted"], "one submission writes once through overlapping adapters");
+    const seeded = editors.PiutifyEditor();
+    assert.equal(press(seeded, up), "submitted");
+    assert.deepEqual(journal(f.path), ["seed", "submitted"], "adapter seeding is read-only through every wrapper");
+  } finally {
+    stopSecond?.();
+    stopFirst?.();
+    Object.defineProperty(prototype, "renderSessionEntries", original);
+  }
+  assert.deepEqual(Object.getOwnPropertyDescriptor(prototype, "renderSessionEntries"), original);
+  assert.deepEqual(f.errors, []);
+});
+
+test("overlapping installs keep different journals isolated and assign one owner per editor", (t) => {
+  const fA = fixture(t, '"A-old"\n"A-new"\n');
+  const fB = fixture(t, '"B-only"\n');
+  const stopA = fA.install();
+  const aEditor = editors.CustomEditor();
+  assert.equal(press(aEditor, up), "A-new");
+  assert.equal(press(aEditor, up), "A-old");
+
+  const stopB = fB.install();
+  const bEditor = editors.CustomEditor();
+  assert.equal(press(bEditor, up), "B-only");
+  assert.equal(press(bEditor, up), "B-only", "a new editor navigates only its owning journal");
+  assert.equal(press(bEditor, down), "");
+  assert.deepEqual(journal(fA.path), ["A-old", "A-new"]);
+  assert.deepEqual(journal(fB.path), ["B-only"]);
+
+  bEditor.addToHistory("B-submit");
+  aEditor.addToHistory("A-submit");
+  assert.deepEqual(journal(fA.path), ["A-old", "A-new", "A-submit"]);
+  assert.deepEqual(journal(fB.path), ["B-only", "B-submit"]);
+
+  stopB();
+  const survivor = editors.CustomEditor();
+  assert.equal(press(survivor, up), "A-submit", "the remaining owner reloads the current journal");
+  assert.equal(press(survivor, up), "A-new");
+  assert.deepEqual(journal(fA.path), ["A-old", "A-new", "A-submit"]);
+  assert.deepEqual(journal(fB.path), ["B-only", "B-submit"]);
+  assert.deepEqual(fA.errors, []);
+  assert.deepEqual(fB.errors, []);
+  stopA();
+});
+
+test("two adapters on one journal share writes and the survivor sees submissions after the other stops", (t) => {
+  const f = fixture(t, '"a"\n');
+  const stopA = f.install();
+  const stopB = f.install();
+  const editor = editors.CustomEditor();
+  editor.addToHistory("b");
+  assert.deepEqual(journal(f.path), ["a", "b"]);
+  stopB();
+  const survivor = editors.CustomEditor();
+  assert.equal(press(survivor, up), "b");
+  assert.equal(press(survivor, up), "a");
+  assert.deepEqual(journal(f.path), ["a", "b"]);
+  stopA();
+  assert.deepEqual(f.errors, []);
+});
+
+test("tracks foreign appends by journal tail and recreates an unlinked journal", (t) => {
+  const f = fixture(t, '"a"\n');
+  const stop = f.install();
+  const input = editors.CustomEditor();
+  input.addToHistory("b");
+  assert.deepEqual(journal(f.path), ["a", "b"]);
+
+  appendFileSync(f.path, '\n"c"\n');
+  input.addToHistory("b");
+  assert.deepEqual(journal(f.path), ["a", "b", "c", "b"], "a foreign append makes an earlier prompt non-consecutive");
+  input.addToHistory("b");
+  assert.deepEqual(journal(f.path), ["a", "b", "c", "b"], "same-process consecutive duplicates stay suppressed");
+
+  rmSync(f.path);
+  input.addToHistory("after unlink");
+  assert.equal(existsSync(f.path), true, "the next append recreates the journal instead of using an orphaned inode");
+  assert.deepEqual(journal(f.path), ["after unlink"]);
+  stop();
+
+  f.install();
+  const reloaded = editors.PiutifyEditor();
+  assert.equal(press(reloaded, up), "after unlink");
+  assert.deepEqual(f.errors, []);
+});
+
+test("loads the newest 100 entries when every entry exceeds a small tail window", (t) => {
+  const entries = Array.from({ length: 105 }, (_, index) => `prompt ${index} ${"x".repeat(4096)}`);
+  const source = entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  assert.ok(Buffer.byteLength(source) > 400 * 1024);
+  const f = fixture(t, source);
+  f.install();
+  const input = editors.PiutifyEditor();
+  assert.equal(press(input, up), entries[104]!);
+  let last = "";
+  for (let index = 0; index < 99; index++) last = press(input, up);
+  assert.equal(last, entries[5]!, "the tail scan must span multiple windows to fill the 100-entry bound");
+  assert.equal(press(input, up), entries[5]!, "older entries stay outside the bound");
+  assert.deepEqual(f.errors, []);
+});
+
+test("loads a newest entry larger than the read chunk and keeps its predecessor", (t) => {
+  const older = ["older one", "older two"];
+  const huge = `newest ${"x".repeat(300 * 1024)} TAIL`;
+  const source = [...older, huge].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  const f = fixture(t, source);
+  const stop = f.install();
+  const input = editors.PiutifyEditor();
+  assert.equal(press(input, up), huge, "a newest entry larger than the read window loads intact");
+  assert.equal(press(input, up), "older two");
+  stop();
+
+  f.install();
+  const reloaded = editors.CustomEditor();
+  assert.equal(press(reloaded, up), huge);
+  assert.equal(press(reloaded, up), "older two");
+  assert.equal(readFileSync(f.path, "utf8"), source);
+  assert.deepEqual(f.errors, []);
 });
 
 test("cleanup restores inherited and existing own methods idempotently and leaves later overrides alone", (t) => {

@@ -332,6 +332,50 @@ test("checks real pid liveness and durably fails a dead running record without r
   assert.deepEqual(rows(await f.create().read()).map((session) => session.state), ["running"]);
 });
 
+test("dead running records older than a day survive as unread failures until a day after detection", async (t) => {
+  const stale = 24 * 60 * 60 * 1000;
+  const f = await fixture(t);
+  const cwd = join(f.agent, "work");
+  const saved = await record(f, "dead", { cwd, pid: 2_147_483_646, updatedAt: 100, running: "old-run" });
+  const store = f.create();
+  t.mock.timers.tick(stale + 1_000);
+  const failed = onlyRow(await store.read());
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.completion, "failed:old-run");
+  assert.equal(failed.updatedAt, Date.now());
+  const stored = JSON.parse(await readFile(saved.path, "utf8"));
+  assert.equal(stored.updatedAt, Date.now());
+  assert.equal(stored.result.updatedAt, Date.now());
+  t.mock.timers.tick(stale + 1);
+  assert.deepEqual(rows(await store.read()), []);
+  assert.deepEqual((await readdir(join(f.root, "sessions"))).filter((name) => name.endsWith(".json")), []);
+});
+
+test("future session and project timestamps clamp to the observation time without pinning order", async (t) => {
+  const stale = 24 * 60 * 60 * 1000;
+  const f = await fixture(t);
+  const now = Date.now();
+  const huge = now + stale * 10;
+  const cwd = join(f.agent, "future");
+  const saved = await record(f, "future", {
+    cwd, updatedAt: huge, result: { state: "done", completion: "future", updatedAt: huge },
+  });
+  const projectCwd = join(f.agent, "future-project");
+  const projectPath = join(f.root, "projects", `${hash(projectCwd)}.json`);
+  await json(projectPath, { cwd: projectCwd, updatedAt: huge });
+  const store = f.create();
+  const projects = await store.read();
+  const session = rows(projects).find((candidate) => candidate.id === saved.value.id)!;
+  assert.equal(session.state, "done");
+  assert.equal(session.updatedAt, now);
+  const stored = JSON.parse(await readFile(saved.path, "utf8"));
+  assert.equal(stored.updatedAt, now);
+  assert.equal(stored.result.updatedAt, now);
+  const project = projects.find((candidate) => candidate.cwd === projectCwd)!;
+  assert.equal(project.updatedAt, now);
+  assert.equal(JSON.parse(await readFile(projectPath, "utf8")).updatedAt, now);
+});
+
 test("ignores malformed metadata, wrong types, invalid pids and mismatched acknowledgement markers", async (t) => {
   const f = await fixture(t);
   const cwd = join(f.agent, "valid");

@@ -66,8 +66,8 @@ class ThinkingPanel implements Component {
 
   private collapsedLines(width: number, contentWidth: number, theme: Theme): string[] {
     const budget = Math.max(160, contentWidth * 8 + 64);
-    const raw = this.streaming ? tailSlice(this.text, budget) : prefixSlice(this.text, budget);
-    const text = sanitizeTerminal(raw, 4).replace(/\n+/g, " ");
+    const safe = this.sanitizedText().replace(/\n+/g, " ");
+    const text = this.streaming ? tailSlice(safe, budget) : prefixSlice(safe, budget);
     const preview = this.streaming ? sliceByColumn(text, Math.max(0, visibleWidth(text) - contentWidth), contentWidth, true) : truncateToWidth(text, contentWidth, "…");
     const previewWidth = visibleWidth(preview);
     const left = Math.floor((width - previewWidth) / 2);

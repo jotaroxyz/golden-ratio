@@ -30,7 +30,7 @@ const withPanel = async (overrides: Partial<PanelDeps> = {}) => {
 	return { panel, parsed, origin, token, route, auth, calls };
 };
 
-test("panel serves registered routes behind bearer or cookie auth", async () => {
+test("panel serves registered routes behind bearer auth and supports HEAD", async () => {
 	const saved: unknown[] = [];
 	const sourced: unknown[] = [];
 	const { panel, parsed, token, route, auth, calls } = await withPanel({
@@ -89,12 +89,22 @@ test("panel serves registered routes behind bearer or cookie auth", async () => 
 		assert.equal((await request(route("/api/config"), { method: "POST", body: "{}" })).status, 403);
 		const state = await request(route("/api/state"), auth());
 		assert.equal(state.status, 200);
-		const setCookie = state.headers.get("set-cookie") ?? "";
-		assert.match(setCookie, /HttpOnly/i);
-		assert.match(setCookie, /SameSite=Strict/i);
+		assert.equal(state.headers.get("set-cookie"), null, "panel tokens must not be persisted in host-wide cookies");
 		assert.deepEqual(await state.json(), { state: "ok" });
-		const cookie = setCookie.split(";")[0] ?? "";
-		assert.equal((await request(route("/api/state"), { headers: { cookie } })).status, 200);
+		const pageHead = await request(route("/"), { method: "HEAD" });
+		assert.equal(pageHead.status, 200);
+		assert.match(pageHead.headers.get("content-type") ?? "", /text\/html/);
+		assert.ok(Number(pageHead.headers.get("content-length")) > 0);
+		assert.equal(await pageHead.text(), "");
+		const stateHead = await request(route("/api/state"), auth({ method: "HEAD" }));
+		assert.equal(stateHead.status, 200);
+		assert.match(stateHead.headers.get("content-type") ?? "", /application\/json/);
+		assert.equal(await stateHead.text(), "");
+		assert.equal((await request(route("/api/state"), { method: "HEAD" })).status, 403);
+		const styleHead = await request(route("/assets/flex/styles.css"), { method: "HEAD" });
+		assert.equal(styleHead.status, 200);
+		assert.match(styleHead.headers.get("content-type") ?? "", /text\/css/);
+		assert.equal(await styleHead.text(), "");
 		const config = await request(route("/api/config"), auth({ method: "POST", body: JSON.stringify({ a: 1 }) }));
 		assert.equal(config.status, 200);
 		assert.deepEqual(saved, [{ a: 1 }]);

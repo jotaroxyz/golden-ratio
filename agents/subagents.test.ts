@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -13,6 +13,7 @@ import {
 import { matchesKey, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { parsePersona } from "./personas.ts";
 import { CHILD_STATE, elapsedTime, Subagents } from "./subagents.ts";
+import { subagentDir } from "../paths.ts";
 import { SubagentsWindow } from "./window.ts";
 import { pickPersona } from "./picker.ts";
 
@@ -462,7 +463,7 @@ test("restore tolerates malformed assistant content when recovering last activit
     const parentManager = SessionManager.create(root, join(root, "parent"));
     const parentId = parentManager.getSessionId();
     const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");
-    const childManager = SessionManager.create(root, join(root, "children"), { id: "bad", parentSession: parentManager.getSessionFile() });
+    const childManager = SessionManager.create(root, subagentDir(parentId), { id: "bad", parentSession: parentManager.getSessionFile() });
     const sessionFile = childManager.getSessionFile()!;
     const startedAt = Date.now() - 5000;
     childManager.appendCustomEntry(CHILD_STATE, {
@@ -486,13 +487,54 @@ test("restore tolerates malformed assistant content when recovering last activit
   }
 });
 
+test("restore rejects escaped, symlinked, and corrupt child sessions", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-containment-");
+  try {
+    const parentManager = SessionManager.create(root, join(root, "parent"));
+    const parentId = parentManager.getSessionId();
+    const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");
+    const outside = join(root, "outside.jsonl");
+    await writeFile(outside, "outside session data");
+    const directory = subagentDir(parentId);
+    await mkdir(directory, { recursive: true });
+    const linked = join(directory, "link_linked.jsonl");
+    await symlink(outside, linked);
+    const corrupt = join(directory, "corrupt_bad.jsonl");
+    await writeFile(corrupt, "not a session\n");
+    parentManager.appendCustomEntry(CHILD_STATE, { id: "escaped", parentId, persona, sessionFile: outside });
+    parentManager.appendCustomEntry(CHILD_STATE, { id: "relative", parentId, persona, sessionFile: "child.jsonl" });
+    parentManager.appendCustomEntry(CHILD_STATE, { id: "linked", parentId, persona, sessionFile: linked });
+    parentManager.appendCustomEntry(CHILD_STATE, { id: "bad", parentId, persona, sessionFile: corrupt });
+    const { pi, context } = subagentHarness(parentManager, root);
+    const agents = new Subagents(pi, () => context);
+    try {
+      agents.restore();
+      const ids = new Set(agents.list().map((item) => item.id));
+      assert.ok(!ids.has("escaped"), "session paths outside the child directory must be rejected");
+      assert.ok(!ids.has("relative"), "relative session paths must be rejected");
+      assert.ok(!ids.has("linked"), "symlinked session files must be rejected");
+      assert.equal(await readFile(outside, "utf8"), "outside session data");
+      const recovered = agents.list().find((item) => item.id === "bad");
+      assert.ok(recovered, "corrupt expected files should be quarantined and recreated");
+      assert.notEqual(recovered.sessionFile, corrupt);
+      assert.ok(existsSync(recovered.sessionFile));
+      assert.ok(existsSync(`${corrupt}.corrupt`));
+      assert.ok(recovered.sessionFile.startsWith(directory));
+    } finally {
+      await agents.close();
+    }
+  } finally {
+    await restore();
+  }
+});
+
 test("restore freezes paused runs that lack finishedAt", async () => {
   const { root, restore } = await isolateAgentDir("golden-ratio-paused-");
   try {
     const parentManager = SessionManager.create(root, join(root, "parent"));
     const parentId = parentManager.getSessionId();
     const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");
-    const childManager = SessionManager.create(root, join(root, "children"), { id: "paused" });
+    const childManager = SessionManager.create(root, subagentDir(parentId), { id: "paused" });
     const sessionFile = childManager.getSessionFile()!;
     const startedAt = Date.now() - 10_000;
     childManager.appendMessage({ role: "user", content: [{ type: "text", text: "hi" }], timestamp: startedAt } as never);

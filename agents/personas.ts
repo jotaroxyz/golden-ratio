@@ -88,7 +88,20 @@ function parseStrictFrontmatter(source: string): { frontmatter: unknown; body: s
   return { frontmatter, body };
 }
 
+const RESERVED_PERSONA_NAMES = new Set(["none"]);
+
+function validatePersonaName(name: string): void {
+  if (!name.trim()) throw new Error("persona name must not be empty");
+  if (name !== name.trim()) throw new Error("persona name must not have leading or trailing whitespace");
+  if (RESERVED_PERSONA_NAMES.has(name)) throw new Error(`persona name is reserved: ${name}`);
+  for (let index = 0; index < name.length; index++) {
+    const code = name.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) throw new Error("persona name must not contain control characters");
+  }
+}
+
 export function parsePersona(name: string, source: string): Persona {
+  validatePersonaName(name);
   const { frontmatter, body } = parseStrictFrontmatter(source);
   if (!isRecord(frontmatter)) throw new Error("frontmatter must be a mapping");
   const extra = Object.keys(frontmatter).filter((key) => !["description", "mode", "tools"].includes(key));
@@ -114,16 +127,15 @@ type CachedPersonaFile = { signature: string; persona?: Persona; error?: string 
 const personaDirectoryCache = new Map<string, Map<string, CachedPersonaFile>>();
 
 export async function loadPersonas(directory: string): Promise<{ personas: Persona[]; errors: string[] }> {
-  const personas: Persona[] = [];
-  const errors: string[] = [];
-  const files = (await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+  const entries = (await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
-  })).filter((file) => /\.md$/i.test(file.name) && (file.isFile() || file.isSymbolicLink()));
+  })).filter((file) => /\.md$/i.test(file.name) && (file.isFile() || file.isSymbolicLink()))
+    .sort((a, b) => a.name.localeCompare(b.name));
   const previous = personaDirectoryCache.get(directory);
   const cache = new Map<string, CachedPersonaFile>();
   personaDirectoryCache.set(directory, cache);
-  await Promise.all(files.map(async (file) => {
+  const loaded: { file: string; cached?: CachedPersonaFile; persona?: Persona; error?: string }[] = await Promise.all(entries.map(async (file) => {
     const path = join(directory, file.name);
     let signature: string | undefined;
     try {
@@ -133,21 +145,41 @@ export async function loadPersonas(directory: string): Promise<{ personas: Perso
     const cached = signature === undefined ? undefined : previous?.get(file.name);
     if (cached && cached.signature === signature) {
       cache.set(file.name, cached);
-      if (cached.persona) personas.push(cached.persona);
-      else if (cached.error !== undefined) errors.push(`${file.name}: ${cached.error}`);
-      return;
+      return { file: file.name, cached };
     }
     try {
       const source = await readFile(path, "utf8");
       const persona = parsePersona(basename(file.name, file.name.slice(-3)), source);
-      personas.push(persona);
       if (signature !== undefined) cache.set(file.name, { signature, persona });
+      return { file: file.name, persona };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      errors.push(`${file.name}: ${message}`);
       if (signature !== undefined) cache.set(file.name, { signature, error: message });
+      return { file: file.name, error: message };
     }
   }));
+  const personas: Persona[] = [];
+  const errors: string[] = [];
+  const names = new Set<string>();
+  for (const result of loaded) {
+    if (result.cached) {
+      if (result.cached.persona) {
+        if (names.has(result.cached.persona.name)) errors.push(`${result.file}: duplicate persona name: ${result.cached.persona.name}`);
+        else {
+          names.add(result.cached.persona.name);
+          personas.push(result.cached.persona);
+        }
+      } else if (result.cached.error !== undefined) errors.push(`${result.file}: ${result.cached.error}`);
+      continue;
+    }
+    if (result.persona) {
+      if (names.has(result.persona.name)) errors.push(`${result.file}: duplicate persona name: ${result.persona.name}`);
+      else {
+        names.add(result.persona.name);
+        personas.push(result.persona);
+      }
+    } else if (result.error !== undefined) errors.push(`${result.file}: ${result.error}`);
+  }
   personas.sort((a, b) => a.name.localeCompare(b.name));
   return { personas, errors: errors.sort() };
 }
@@ -155,10 +187,17 @@ export async function loadPersonas(directory: string): Promise<{ personas: Perso
 export const mainPersonas = (personas: Persona[]) => personas.filter((persona) => persona.mode !== "subagent");
 export const childPersonas = (personas: Persona[]) => personas.filter((persona) => persona.mode !== "agent");
 
-export function capabilityPrompt(capabilities: Capabilities): string {
-  const tools = capabilities.tools?.length ? `allowed tools: ${capabilities.tools.join(", ")}.` : "";
-  const bash = capabilities.bash
-    ? `bash accepts only these literal commands: ${capabilities.bash.join(", ")}. command names cannot contain glob or tilde characters. quoting, pipelines, &&, ||, semicolons, and newlines are supported; $ and backtick expansion, redirects, subshells, braces, background jobs, shell keywords, command-launching builtins, and control constructs are rejected.`
+export function capabilityPrompt(capabilities: Capabilities, effectiveTools?: readonly string[] | null): string {
+  let allowed = capabilities.tools;
+  if (allowed !== null && effectiveTools !== undefined) {
+    const effective = new Set(effectiveTools);
+    allowed = allowed.filter((name) => effective.has(name));
+  }
+  const tools = allowed === null ? ""
+    : allowed.length ? `allowed tools: ${allowed.join(", ")}.`
+    : "no tools are allowed.";
+  const bash = capabilities.bash && (allowed === null || allowed.includes("bash"))
+    ? `bash accepts only these vetted commands: ${capabilities.bash.join(", ")}. quoting, pipelines, &&, ||, semicolons, and newlines are supported; globs, tilde and variable expansion, redirects, subshells, braces, background jobs, shell keywords, unvetted commands, and execution-capable options are rejected.`
     : "";
   return [tools, bash].filter(Boolean).join("\n");
 }

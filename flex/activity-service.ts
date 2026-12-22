@@ -1,11 +1,10 @@
 import { existsSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { openBrowser } from "../web.ts";
 import { clockTime } from "../format.ts";
-import { configPath, hostSessionsDir, subagentDir, subagentSessionsDir, usageCachePath } from "../paths.ts";
-import type { SessionFacts } from "../session-facts.ts";
+import { configPath, hostSessionsDir, projectLabel, subagentDir, subagentSessionsDir, usageCachePath } from "../paths.ts";
+import type { SessionFacts, SessionIdentity } from "../session-facts.ts";
 import { isRecord } from "../util.ts";
 import { buildPanelState, type PanelState } from "./panel-state.ts";
 import { applyConfigPatch, generateWidgetKey, isValidClientId, loadConfigSnapshot, sanitizeConfig, updateFlexConfig, type FlexConfig } from "./config.ts";
@@ -13,9 +12,9 @@ import { createPresenceLock, listProcesses, presenceLockPath, publish, removePro
 import { buildActivity, DiscordPresence } from "./presence.ts";
 import { gitBranch } from "./runtime.ts";
 import { addTotals, emptyTotals, transcriptTotals, type UsageTotals } from "../session.ts";
-import { mapConcurrent, READ_CONCURRENCY } from "./sessions.ts";
+import { listSessionFiles, mapConcurrent, READ_CONCURRENCY } from "./sessions.ts";
 import { createUsageStore, type UsageStore } from "./usage.ts";
-import { parseSessionFile, type SessionParseCursor } from "./usage-parser.ts";
+import { parseSessionFile } from "./usage-parser.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 import { buildVariables, type VariableContext } from "./variables.ts";
 import { buildWidgetPayload, widgetLocalUrl, startWidgetServer, type WidgetServer } from "./widget.ts";
@@ -23,11 +22,15 @@ import { startPanel, type Panel } from "./web/server.ts";
 
 type PanelResponse = { ok: boolean; error?: string; key?: string };
 
-const contains = (directory: string, path: string): boolean =>
-	!relative(directory, path).startsWith("..") && !isAbsolute(relative(directory, path));
+const contains = (directory: string, path: string): boolean => {
+	const rel = relative(directory, path);
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+};
 
 const CHILD_REFRESH_MS = 5000;
-type CachedChildSession = { size: number; mtimeMs: number; totals: UsageTotals; cursor?: SessionParseCursor };
+const CHILD_RETRY_MS = 1000;
+const WIDGET_RETRY_MS = 500;
+type CachedChildSession = { size: number; mtimeMs: number; totals: UsageTotals };
 
 export interface FlexCoordinatorDeps {
 	facts: SessionFacts;
@@ -56,15 +59,22 @@ export class FlexCoordinator {
 	private stopped = false;
 	private self?: ProcessInfo;
 	private presenceEpoch = 0;
-	private pendingTotals?: UsageTotals;
 	private readonly childSessions = new Map<string, CachedChildSession>();
 	private readonly sessionChildren = new Map<string, { totals: UsageTotals; refreshedAt: number }>();
 	private readonly childRefreshes = new Map<string, Promise<void>>();
+	private readonly childDirty = new Set<string>();
+	private readonly childRetry = new Set<string>();
+	private readonly childEpochs = new Map<string, number>();
+	private childActivation = 0;
+	private childRetryTimer?: NodeJS.Timeout;
+	private snapshotRevision = 0;
+	private selfSignature = "";
 	private branchCache?: { cwd: string; branch: string; at: number };
 	private publishedSelf?: { signature: string; at: number };
 	private selectionCache?: FlexSelection;
 	private timers: NodeJS.Timeout[] = [];
 	private updateTimer?: NodeJS.Timeout;
+	private widgetRetryTimer?: NodeJS.Timeout;
 	private widgetServer?: WidgetServer;
 	private widgetError = "";
 	private reportedWidgetError = "";
@@ -129,10 +139,28 @@ export class FlexCoordinator {
 	}
 
 	private effectivePresenceFor({ chosen, local }: FlexSelection): { state: PresenceState; error: string; local: boolean } {
-		if (local) return { state: this.presence.state, error: this.presence.error ?? "", local: true };
 		const profile = this.configValue.presence;
+		if (profile.enabled && profile.clientId && !isValidClientId(profile.clientId)) {
+			return { state: "error", error: "invalid Discord application id", local };
+		}
+		if (local) return { state: this.presence.state, error: this.presence.error ?? "", local: true };
 		if (!profile.enabled || !isValidClientId(profile.clientId)) return { state: "off", error: "", local: false };
 		return { state: chosen?.presence ?? "off", error: chosen?.presenceError ?? "", local: false };
+	}
+
+	private effectiveWidgetFor({ chosen, local }: FlexSelection): { running: boolean; error?: string; snapshotAt?: number } {
+		if (local || !chosen) {
+			return {
+				running: Boolean(this.widgetServer && !this.widgetServer.closed()),
+				error: this.widgetError || undefined,
+				snapshotAt: this.widgetSnapshotAt || undefined,
+			};
+		}
+		return {
+			running: Boolean(chosen.widget?.running),
+			error: chosen.widget?.error,
+			snapshotAt: chosen.widget?.snapshotAt,
+		};
 	}
 
 	private async refreshRunState(): Promise<void> {
@@ -150,8 +178,18 @@ export class FlexCoordinator {
 	effectivePresenceState = (): PresenceState => this.effectivePresence().state;
 	activeProcesses = (): ProcessInfo[] => listProcesses(Date.now(), this.self);
 	warmUsage = (): void => void this.store.get().catch(() => {});
-	invalidateUsage = (): void => this.store.invalidate();
+	invalidateUsage = (): void => {
+		this.store.invalidate();
+		this.snapshotRevision++;
+	};
 	usageStats = (): Promise<UsageStats> => this.store.get();
+	async refreshUsage(): Promise<UsageStats> {
+		this.invalidateUsage();
+		this.invalidateChildTotals();
+		await this.syncPresence(true);
+		await this.syncWidget({ refresh: true }).catch(this.deps.reportError);
+		return this.usageStats();
+	}
 	adoptContext(ctx: ExtensionContext): void {
 		this.deps.facts.setContext(ctx);
 		this.reloadConfig();
@@ -174,15 +212,16 @@ export class FlexCoordinator {
 		light = false,
 		sessionTotals?: UsageTotals,
 	): Promise<VariableContext> {
+		const statsValue = stats ?? (light ? await this.store.getSummary(statsAgeMs) : await this.store.get(statsAgeMs));
 		const contextUsage = ctx.getContextUsage();
 		const info = this.self;
 		const snapshot = this.deps.facts.snapshot();
 		const totals = sessionTotals ?? this.sessionTotals(ctx);
 		return {
-			stats: stats ?? (light ? await this.store.getSummary(statsAgeMs) : await this.store.get(statsAgeMs)),
+			stats: statsValue,
 			model: info?.model || snapshot.model?.id,
 			provider: info?.provider || snapshot.provider,
-			project: info?.project || basename(snapshot.cwd),
+			project: info?.project || projectLabel(snapshot.cwd),
 			cwd: info?.cwd || snapshot.cwd,
 			sessionName: info?.sessionName ?? snapshot.sessionName,
 			sessionId: info?.sessionId ?? snapshot.sessionId,
@@ -196,60 +235,89 @@ export class FlexCoordinator {
 	}
 
 	private invalidateChildTotals(sessionId = this.deps.facts.snapshot().sessionId): void {
+		if (!sessionId) return;
+		this.childEpochs.set(sessionId, (this.childEpochs.get(sessionId) ?? 0) + 1);
 		const cached = this.sessionChildren.get(sessionId);
 		if (cached) cached.refreshedAt = 0;
+		this.childDirty.add(sessionId);
 	}
 
 	private async scanChildTotals(sessionId: string): Promise<UsageTotals> {
+		const activation = this.childActivation;
 		const directory = subagentDir(sessionId);
-		const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-			throw error;
-		});
-		const files = entries
-			.filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
-			.map((entry) => join(directory, entry.name))
-			.sort((left, right) => left.localeCompare(right));
-		const present = new Set(files);
+		const files = await listSessionFiles([directory]);
+		if (activation !== this.childActivation) return emptyTotals();
+		const present = new Set(files.map((file) => file.path));
 		for (const path of this.childSessions.keys()) {
-			if (path.startsWith(`${directory}${sep}`) && !present.has(path)) this.childSessions.delete(path);
+			if (!present.has(path) && !existsSync(path)) this.childSessions.delete(path);
 		}
-		const parsed = await mapConcurrent(files, READ_CONCURRENCY, async (path) => {
-			const info = await stat(path).catch(() => undefined);
-			if (!info?.isFile()) return undefined;
-			const cached = this.childSessions.get(path);
-			if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return cached;
-			const { parsed: session, cursor } = await parseSessionFile({ path, size: info.size, mtimeMs: info.mtimeMs }, cached?.cursor);
-			if (!session) return undefined;
+		const parsed = await mapConcurrent(files, READ_CONCURRENCY, async (file) => {
+			if (activation !== this.childActivation) return undefined;
+			const cached = this.childSessions.get(file.path);
+			if (cached && cached.size === file.size && cached.mtimeMs === file.mtimeMs) return cached;
+			// Always parse changed child files from the beginning so an in-place rewrite cannot poison
+			// an incremental cursor, and retain last-good totals on a transient read/parse failure.
+			const { parsed: session } = await parseSessionFile({ path: file.path, size: file.size, mtimeMs: file.mtimeMs });
+			if (activation !== this.childActivation) return undefined;
+			if (!session) {
+				this.childRetry.add(sessionId);
+				return cached;
+			}
 			const totals = emptyTotals();
 			for (const bucket of Object.values(session.days)) addTotals(totals, bucket);
-			const next: CachedChildSession = { size: info.size, mtimeMs: info.mtimeMs, totals, ...(cursor ? { cursor } : {}) };
-			this.childSessions.set(path, next);
+			const next: CachedChildSession = { size: file.size, mtimeMs: file.mtimeMs, totals };
+			this.childSessions.set(file.path, next);
 			return next;
 		});
+		if (activation !== this.childActivation) return emptyTotals();
 		const totals = emptyTotals();
 		for (const file of parsed) if (file) addTotals(totals, file.totals);
 		return totals;
 	}
 
 	private scheduleChildRefresh(sessionId: string): void {
-		if (!sessionId) return;
+		if (!sessionId || this.stopped) return;
 		const cached = this.sessionChildren.get(sessionId);
 		if (cached && Date.now() - cached.refreshedAt < CHILD_REFRESH_MS) return;
 		if (this.childRefreshes.has(sessionId)) return;
+		const activation = this.childActivation;
+		const identity: SessionIdentity = this.deps.facts.identity();
+		const epoch = this.childEpochs.get(sessionId) ?? 0;
+		this.childDirty.delete(sessionId);
+		this.childRetry.delete(sessionId);
 		const run = this.scanChildTotals(sessionId).then((totals) => {
+			if (this.stopped || activation !== this.childActivation || !this.deps.facts.isCurrent(identity)) return;
+			if (this.deps.facts.snapshot().sessionId !== sessionId) return;
+			if ((this.childEpochs.get(sessionId) ?? 0) !== epoch) return;
 			const previous = this.sessionChildren.get(sessionId)?.totals;
-			this.sessionChildren.set(sessionId, { totals, refreshedAt: Date.now() });
+			const retry = this.childRetry.delete(sessionId);
 			const changed = previous ? JSON.stringify(previous) !== JSON.stringify(totals) : Object.values(totals).some((value) => value !== 0);
-			if (!changed || this.stopped || this.deps.facts.snapshot().sessionId !== sessionId) return;
+			const refreshedAt = retry ? Date.now() - CHILD_REFRESH_MS + CHILD_RETRY_MS : Date.now();
+			this.sessionChildren.set(sessionId, { totals, refreshedAt });
+			if (retry) this.scheduleChildRetry(sessionId);
+			if (changed) this.snapshotRevision++;
+			if (!changed || !this.deps.facts.isCurrent(identity)) return;
 			this.publishSelfProcess();
 			if (this.deps.facts.snapshot().interactive) this.scheduleUpdate(500);
 		}).catch((error) => {
-			this.deps.reportError(error);
+			if (activation === this.childActivation && !this.stopped) this.deps.reportError(error);
 		}).finally(() => {
 			if (this.childRefreshes.get(sessionId) === run) this.childRefreshes.delete(sessionId);
+			if (!this.stopped && activation === this.childActivation && this.deps.facts.isCurrent(identity)
+				&& this.deps.facts.snapshot().sessionId === sessionId && this.childDirty.has(sessionId)) {
+				this.scheduleChildRefresh(sessionId);
+			}
 		});
 		this.childRefreshes.set(sessionId, run);
+	}
+
+	private scheduleChildRetry(sessionId: string): void {
+		clearTimeout(this.childRetryTimer);
+		this.childRetryTimer = setTimeout(() => {
+			this.childRetryTimer = undefined;
+			if (this.stopped || !this.deps.facts.snapshot().interactive || this.deps.facts.snapshot().sessionId !== sessionId) return;
+			this.publishSelfProcess();
+		}, CHILD_RETRY_MS).unref();
 	}
 
 	private sessionTotals(ctx: ExtensionContext): UsageTotals {
@@ -258,7 +326,7 @@ export class FlexCoordinator {
 		const totals = transcriptTotals(manager.getEntries());
 		const children = this.sessionChildren.get(sessionId)?.totals;
 		if (children) addTotals(totals, children);
-		this.scheduleChildRefresh(sessionId);
+		if (!this.stopped) this.scheduleChildRefresh(sessionId);
 		return totals;
 	}
 
@@ -276,12 +344,11 @@ export class FlexCoordinator {
 
 	widgetStatusText(): string {
 		const widget = this.configValue.widget;
-		const snapshot = this.widgetSnapshotAt ? ` · snapshot ${clockTime(new Date(this.widgetSnapshotAt))}` : "";
-		return !widget.enabled
-			? "widget off"
-			: this.widgetServer
-				? `widget on · ${widgetLocalUrl(widget.port, widget.key)}${snapshot}`
-				: `widget error (${this.widgetError || "starting"})`;
+		if (!widget.enabled) return "widget off";
+		const status = this.effectiveWidgetFor(this.selection());
+		const snapshot = status.snapshotAt ? ` · snapshot ${clockTime(new Date(status.snapshotAt))}` : "";
+		if (status.running) return `widget on · ${widgetLocalUrl(widget.port, widget.key)}${snapshot}`;
+		return status.error ? `widget error (${status.error})` : "widget starting";
 	}
 
 	private stopPresence(): void {
@@ -301,8 +368,12 @@ export class FlexCoordinator {
 
 	private widgetStop(): void {
 		this.widgetGeneration++;
+		clearTimeout(this.widgetRetryTimer);
+		this.widgetRetryTimer = undefined;
+		const wasRunning = this.widgetServer !== undefined;
 		this.widgetServer?.close();
 		Object.assign(this, { widgetServer: undefined, widgetSnapshotAt: 0 });
+		if (wasRunning && this.self && !this.stopped) this.publishSelfProcess();
 	}
 
 	async sessionTreeChanged(ctx: ExtensionContext): Promise<void> {
@@ -316,6 +387,10 @@ export class FlexCoordinator {
 		for (const timer of this.timers.splice(0)) clearInterval(timer);
 		clearTimeout(this.updateTimer);
 		this.updateTimer = undefined;
+		clearTimeout(this.childRetryTimer);
+		this.childRetryTimer = undefined;
+		clearTimeout(this.widgetRetryTimer);
+		this.widgetRetryTimer = undefined;
 	}
 
 	private async tick(push: boolean, refreshWidget?: boolean): Promise<void> {
@@ -356,6 +431,7 @@ export class FlexCoordinator {
 		const intervalChanged = snapshot.config.presence.updateIntervalSec !== this.configValue.presence.updateIntervalSec;
 		Object.assign(this, { configValue: snapshot.config, configStamp: snapshot.stamp });
 		this.selectionCache = undefined;
+		this.snapshotRevision++;
 		this.deps.clearError();
 		if (intervalChanged && this.deps.facts.snapshot().interactive) this.startTimers();
 	}
@@ -371,7 +447,16 @@ export class FlexCoordinator {
 	private teardown(): void {
 		this.clearTimers();
 		this.stopPresence();
+		this.childActivation++;
+		this.childSessions.clear();
+		this.sessionChildren.clear();
+		this.childRefreshes.clear();
+		this.childDirty.clear();
+		this.childRetry.clear();
+		this.childEpochs.clear();
+		this.snapshotRevision++;
 		this.self = undefined;
+		this.selfSignature = "";
 		this.branchCache = undefined;
 		this.publishedSelf = undefined;
 		this.selectionCache = undefined;
@@ -410,14 +495,14 @@ export class FlexCoordinator {
 			const ctx = this.deps.facts.context();
 			const snapshot = this.deps.facts.snapshot();
 			if (!snapshot.interactive || this.stopped || !ctx) return;
-			const sessionTotals = totals ?? this.pendingTotals ?? this.sessionTotals(ctx);
+			const sessionTotals = totals ?? this.sessionTotals(ctx);
 			const info: ProcessInfo = {
 				pid: process.pid,
 				sessionId: snapshot.sessionId,
 				sessionName: snapshot.sessionName,
 				model: snapshot.model?.id ?? "",
 				provider: snapshot.model?.provider ?? "",
-				project: basename(snapshot.cwd),
+				project: projectLabel(snapshot.cwd),
 				cwd: snapshot.cwd,
 				branch: this.branchFor(snapshot.cwd),
 				thinking: snapshot.thinking,
@@ -430,9 +515,19 @@ export class FlexCoordinator {
 				updatedAt: Date.now(),
 				presence: this.presence.state,
 				presenceError: this.presence.error ?? "",
+				widget: {
+					running: Boolean(this.widgetServer && !this.widgetServer.closed()),
+					...(this.widgetError ? { error: this.widgetError } : {}),
+					...(this.widgetSnapshotAt ? { snapshotAt: this.widgetSnapshotAt } : {}),
+					port: this.configValue.widget.port,
+				},
 			};
-			this.self = info;
 			const signature = JSON.stringify({ ...info, updatedAt: 0 });
+			if (this.selfSignature !== signature) {
+				this.selfSignature = signature;
+				this.snapshotRevision++;
+			}
+			this.self = info;
 			if (this.publishedSelf?.signature === signature && info.updatedAt - this.publishedSelf.at < 10_000) return;
 			publish(info);
 			this.publishedSelf = { signature, at: info.updatedAt };
@@ -441,23 +536,27 @@ export class FlexCoordinator {
 		}
 	}
 
-	private async pushActivity(ctx: ExtensionContext, processes: number, epoch: number, session: ReturnType<SessionFacts["identity"]>): Promise<void> {
+	private async pushActivity(ctx: ExtensionContext, processes: number, epoch: number, session: SessionIdentity): Promise<void> {
 		try {
 			// Session fields are live; all-time/day totals can lag two minutes without anyone noticing,
 			// and that turns the only expensive part (walking the session tree) into a rare scan.
+			const revision = this.snapshotRevision;
 			const totals = this.sessionTotals(ctx);
 			const vars = buildVariables(await this.variableContext(ctx, processes, 120_000, undefined, true, totals));
 			const profile = this.configValue.presence;
 			if (this.stopped || epoch !== this.presenceEpoch || !this.deps.facts.isCurrent(session)
 				|| !profile.enabled || !isValidClientId(profile.clientId)) return;
-			this.pendingTotals = totals;
-			if (this.presence.clientId !== profile.clientId || this.presence.state === "off") this.presence.start(profile.clientId);
+			if (revision !== this.snapshotRevision) {
+				if (this.deps.facts.snapshot().interactive) this.scheduleUpdate(0);
+				return;
+			}
+			if (this.presence.clientId !== profile.clientId || this.presence.state === "off" || this.presence.state === "error") {
+				this.presence.start(profile.clientId);
+			}
 			this.presence.setActivity(buildActivity(profile, vars, this.deps.facts.snapshot().startedAt));
-			this.publishSelfProcess(totals);
+			this.publishSelfProcess();
 		} catch (error) {
 			this.deps.reportError(error);
-		} finally {
-			this.pendingTotals = undefined;
 		}
 	}
 
@@ -472,57 +571,105 @@ export class FlexCoordinator {
 		if (this.presence.state === "off" || push) await this.pushActivity(ctx, active.length, ++this.presenceEpoch, this.deps.facts.identity());
 	}
 
+	private scheduleWidgetRetry(): void {
+		if (this.stopped || this.widgetRetryTimer) return;
+		this.widgetRetryTimer = setTimeout(() => {
+			this.widgetRetryTimer = undefined;
+			if (this.stopped) return;
+			void this.syncWidget().catch(this.deps.reportError);
+		}, WIDGET_RETRY_MS).unref();
+	}
+
+	private retryableWidgetConflict(error: unknown, port: number): boolean {
+		if (!isRecord(error) || error.code !== "EADDRINUSE") return false;
+		return this.activeProcesses().some((entry) => entry.pid !== process.pid
+			&& entry.widget?.running === true
+			&& (entry.widget.port === undefined || entry.widget.port === port));
+	}
+
 	private async reconcileWidget(options: { refresh?: boolean; processes?: ProcessInfo[] } = {}): Promise<void> {
 		const ctx = this.deps.facts.context();
 		const session = this.deps.facts.identity();
-		if (this.stopped || !this.deps.facts.snapshot().interactive || !ctx) return;
+		const generation = this.widgetGeneration;
+		const aborted = (): boolean => this.stopped || !this.deps.facts.isCurrent(session)
+			|| generation !== this.widgetGeneration || !this.deps.facts.snapshot().interactive;
+		if (aborted() || !ctx) return;
 		let widget = this.configValue.widget;
-		if (!widget.enabled) return this.widgetStop();
+		if (!widget.enabled) {
+			if (generation === this.widgetGeneration) this.widgetStop();
+			return;
+		}
 		if (!widget.key) {
 			await this.commitConfig((current) => current, false);
+			if (aborted()) return;
 			widget = this.configValue.widget;
-			if (!widget.enabled) return this.widgetStop();
+			if (!widget.enabled) {
+				if (generation === this.widgetGeneration) this.widgetStop();
+				return;
+			}
 		}
 		const processes = options.processes ?? this.activeProcesses();
 		const chosen = selectProcess(processes, this.configValue.source);
-		if (chosen && chosen.pid !== process.pid) return this.widgetStop();
+		if (chosen && chosen.pid !== process.pid) {
+			if (generation === this.widgetGeneration) this.widgetStop();
+			return;
+		}
 		let needsSnapshot = options.refresh !== false;
-		let generation = this.widgetGeneration;
+		let startGeneration = generation;
 		const existing = this.widgetServer;
 		if (existing && !existing.closed() && existing.port === widget.port && existing.key === widget.key) {
 			this.widgetError = this.reportedWidgetError = "";
 		} else {
 			if (existing) this.widgetStop();
-			generation = ++this.widgetGeneration;
+			startGeneration = ++this.widgetGeneration;
 			try {
 				const server = await startWidgetServer({
 					port: widget.port,
 					key: widget.key,
 					onError: (error) => {
-						if (this.reportWidgetError(generation, error)) this.widgetStop();
+						if (this.reportWidgetError(startGeneration, error)) this.widgetStop();
 					},
 				});
-				if (generation !== this.widgetGeneration) {
+				const latestWidget = this.configValue.widget;
+				if (this.stopped || !this.deps.facts.isCurrent(session) || !this.deps.facts.snapshot().interactive
+					|| startGeneration !== this.widgetGeneration || !latestWidget.enabled
+					|| latestWidget.port !== widget.port || latestWidget.key !== widget.key) {
 					server.close();
 					return;
 				}
 				this.widgetServer = server;
 				this.widgetError = this.reportedWidgetError = "";
 				needsSnapshot = true;
+				this.publishSelfProcess();
 			} catch (error) {
-				this.reportWidgetError(generation, error);
+				if (this.stopped || !this.deps.facts.isCurrent(session) || startGeneration !== this.widgetGeneration) return;
+				if (this.retryableWidgetConflict(error, widget.port)) {
+					this.scheduleWidgetRetry();
+					return;
+				}
+				this.reportWidgetError(startGeneration, error);
 				return;
 			}
 		}
 		if (!needsSnapshot) return;
+		const revision = this.snapshotRevision;
 		const fresh = await this.variableContext(ctx, processes.length, 120_000, undefined, true);
 		const latest = this.configValue.widget;
 		const server = this.widgetServer;
-		if (this.isStopped() || generation !== this.widgetGeneration || !this.deps.facts.isCurrent(session)
+		if (this.stopped || !this.deps.facts.isCurrent(session) || startGeneration !== this.widgetGeneration
 			|| !latest.enabled || latest.port !== widget.port || latest.key !== widget.key
-			|| !server || server.closed() || server.port !== widget.port || server.key !== widget.key) return;
+			|| !server || server.closed() || server.port !== widget.port || server.key !== widget.key) {
+			if (server && this.widgetServer === server) this.widgetStop();
+			else if (server) server.close();
+			return;
+		}
+		if (revision !== this.snapshotRevision) {
+			this.scheduleUpdate(0);
+			return;
+		}
 		server.setSnapshot(buildWidgetPayload(fresh));
 		this.widgetSnapshotAt = Date.now();
+		this.publishSelfProcess();
 	}
 
 	async syncWidget(options: { refresh?: boolean; processes?: ProcessInfo[] } = {}): Promise<void> {
@@ -536,23 +683,27 @@ export class FlexCoordinator {
 		}
 	}
 
-	private adoptConfig(committed: FlexConfig): void {
+	private adoptConfig(committed: FlexConfig): FlexConfig {
 		const snapshot = loadConfigSnapshot();
-		this.configValue = JSON.stringify(snapshot.config) === JSON.stringify(committed) ? committed : snapshot.config;
+		const adopted = JSON.stringify(snapshot.config) === JSON.stringify(committed) ? committed : snapshot.config;
+		this.configValue = adopted;
 		this.configStamp = snapshot.stamp;
 		this.selectionCache = undefined;
+		this.snapshotRevision++;
 		this.deps.clearError();
 		if (!this.stopped && this.deps.facts.snapshot().interactive) this.startTimers();
 		this.publishSelfProcess();
+		return adopted;
 	}
 
 	private async commitConfig(update: (current: FlexConfig) => FlexConfig, sync = true): Promise<FlexConfig> {
 		const committed = await updateFlexConfig(update);
-		this.adoptConfig(committed);
-		if (!sync || this.stopped || !this.deps.facts.snapshot().interactive) return committed;
+		if (this.stopped) return committed;
+		const adopted = this.adoptConfig(committed);
+		if (!sync || !this.deps.facts.snapshot().interactive) return adopted;
 		await this.syncPresence(true);
 		await this.syncWidget().catch(this.deps.reportError);
-		return committed;
+		return adopted;
 	}
 
 	async applyConfig(next: FlexConfig): Promise<void> {
