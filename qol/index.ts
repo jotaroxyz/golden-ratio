@@ -1,39 +1,17 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { defineConfigSection, readSectionSnapshotSync, updateSection, type ConfigSection } from "../config.ts";
+import { readSectionSnapshotSync, updateSection } from "../config.ts";
 import type { SessionFacts } from "../session-facts.ts";
 import { qolHistoryPath } from "../paths.ts";
 import { contributeSettings, toggleSetting } from "../settings.ts";
 import type { Subsystem } from "../subsystems.ts";
-import { isRecord } from "../util.ts";
 import { registerAutoResume, registerContinueCommand } from "./auto-resume.ts";
-import { registerBashqol, registerPowerShellqol } from "./bashqol.ts";
+import { registerShellQol } from "./bashqol.ts";
 import { createBackgroundJobs, registerJobsCommand } from "./bash-process.ts";
+import { qolConfigSchema, type QolConfig } from "./config.ts";
 import { registerRepeatGuard } from "./repeat-guard.ts";
 import { installCopyCommand } from "./copy.ts";
 import { installHistory } from "./history.ts";
 import { registerShellEditCounts } from "./shell-receipts.ts";
-
-export interface QolConfig {
-  history: boolean;
-  shellEdits: boolean;
-  bashqol: boolean;
-  repeatGuard: boolean;
-  autoResume: boolean;
-}
-
-const QOL_KEYS = ["history", "shellEdits", "bashqol", "repeatGuard", "autoResume"] as const;
-const DEFAULT_ON = new Set(["history", "shellEdits", "bashqol"]);
-
-export const qolConfigSchema: ConfigSection<QolConfig> = {
-  parse: (value) => {
-    const stored = isRecord(value) ? value : {};
-    return Object.fromEntries(
-      QOL_KEYS.map((key) => [key, DEFAULT_ON.has(key) ? stored[key] !== false : stored[key] === true]),
-    ) as unknown as QolConfig;
-  },
-  serialize: (value) => Object.fromEntries(QOL_KEYS.map((key) => [key, value[key]])),
-};
-defineConfigSection("qol", qolConfigSchema);
 
 export default function qol(pi: ExtensionAPI, facts?: SessionFacts): void {
   let config: QolConfig = qolConfigSchema.parse({});
@@ -59,8 +37,7 @@ export default function qol(pi: ExtensionAPI, facts?: SessionFacts): void {
   };
 
   const jobs = createBackgroundJobs();
-  const refreshers = [registerBashqol(pi, () => config.bashqol, jobs.add), registerPowerShellqol(pi, () => config.bashqol)];
-  const refreshShellqol = () => refreshers.forEach((refresh) => refresh());
+  const refreshShellqol = registerShellQol(pi, () => config.bashqol, jobs);
   registerJobsCommand(pi, jobs);
   const guard = registerRepeatGuard(pi, () => config.repeatGuard);
   registerAutoResume(pi, () => config.autoResume, facts);
@@ -86,7 +63,6 @@ export default function qol(pi: ExtensionAPI, facts?: SessionFacts): void {
     },
   })));
 
-  pi.on("agent_settled", () => void jobs.killAll());
   pi.on("session_start", (_event, ctx) => {
     tui = ctx.mode === "tui";
     guard.reset();
@@ -104,7 +80,6 @@ export default function qol(pi: ExtensionAPI, facts?: SessionFacts): void {
   pi.on("session_shutdown", () => {
     tui = false;
     guard.reset();
-    jobs.killAll();
     dispose?.();
     dispose = undefined;
     disposeCopy?.();

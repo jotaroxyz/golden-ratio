@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { isolateAgentDir } from "./isolate.ts";
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from "@earendil-works/pi-ai";
@@ -379,6 +380,89 @@ test("child sessions inherit parent resolved resources, extensions, skills, and 
   } finally {
     await agents?.close();
     parent?.dispose();
+    await restore();
+  }
+});
+
+test("real child sessions apply qol shell tweaks", { timeout: 30000 }, async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-child-shellqol-");
+  let agents: Subagents | undefined;
+  try {
+    type RequestTool = { name: string; parameters?: { properties?: { timeout?: { description?: string } } } };
+    const requests: { timeout: string; result?: string }[] = [];
+    const provider: ProviderConfig = {
+      api: "openai-completions", apiKey: "fixture", baseUrl: "http://unused.invalid",
+      models: [{
+        id: "mock", name: "mock", reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 2048,
+      }],
+      streamSimple(model, context) {
+        const bash = (getCurrentTools(context.messages) as unknown as RequestTool[]).find((tool) => tool.name === "bash");
+        const timeout = bash?.parameters?.properties?.timeout?.description ?? "";
+        const last = context.messages.at(-1);
+        const stream = createAssistantMessageEventStream();
+        const usage = {
+          input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        };
+        if (last?.role === "toolResult") {
+          const text = last.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+          requests.push({ timeout, result: text });
+          const message: AssistantMessage = {
+            role: "assistant", content: [{ type: "text", text: "done" }],
+            api: model.api, provider: model.provider, model: model.id,
+            stopReason: "stop", usage, timestamp: Date.now(),
+          };
+          queueMicrotask(() => { stream.push({ type: "done", reason: "stop", message }); stream.end(message); });
+          return stream;
+        }
+        requests.push({ timeout });
+        const command = `printf '\\033[32mDownloading 10%%\\rDownloading 100%%\\033[0m\\n\\033[31mWARN\\033[0m\\nWARN\\n'`;
+        const message: AssistantMessage = {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "shell-tweak", name: "bash", arguments: { cmd: command } }],
+          api: model.api, provider: model.provider, model: model.id,
+          stopReason: "toolUse", usage, timestamp: Date.now(),
+        };
+        queueMicrotask(() => { stream.push({ type: "done", reason: "toolUse", message }); stream.end(message); });
+        return stream;
+      },
+    };
+    const runtime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, refreshOnCreate: false });
+    runtime.registerProvider("fixture", provider);
+    const model = runtime.getModel("fixture", "mock");
+    assert.ok(model);
+    const settingsManager = SettingsManager.inMemory({
+      packages: [resolve(dirname(fileURLToPath(import.meta.url)), "..")],
+      cacheWarming: "off", retry: { enabled: false }, compaction: { enabled: false },
+    });
+    const parentManager = SessionManager.create(root, root);
+    const context = {
+      cwd: root, sessionManager: parentManager, model, thinkingLevel: "off",
+      modelRegistry: {
+        getRegisteredProviderIds: () => ["fixture"],
+        getRegisteredNativeProvider: () => undefined,
+        getRegisteredProviderConfig: () => provider,
+      },
+      isProjectTrusted: () => false,
+      abort: () => {},
+    } as unknown as ExtensionContext;
+    const pi = {
+      getSettings: () => settingsManager.getSettings(),
+      appendEntry: (customType: string, data: unknown) => { parentManager.appendCustomEntry(customType, data); },
+    } as unknown as ExtensionAPI;
+    agents = new Subagents(pi, () => context);
+    const childPersona = parsePersona("worker", "---\nmode: all\ntools: bash\n---\nCHILD");
+    const result = await agents.delegate({ id: "a", persona: "worker", task: "run" }, [childPersona]);
+    assert.equal(result.status, "done");
+    assert.equal(requests.length, 2);
+    assert.match(requests[0]!.timeout, /default 300/);
+    assert.equal(requests[1]!.result, "Downloading 100%\n[2x] WARN\n");
+    const child = agents.list()[0]!;
+    const extensionPaths = child.session!.resourceLoader.getExtensions().extensions.map((extension) => extension.resolvedPath);
+    assert.ok(extensionPaths.every((path) => !isOwnExtension(path)));
+  } finally {
+    await agents?.close();
     await restore();
   }
 });

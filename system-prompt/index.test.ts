@@ -327,6 +327,9 @@ test("real SDK previews live inputs before a run and keeps global composition ac
       assert.match(composedPrompt, /CUSTOM_RESPONSE/);
       assert.deepEqual(requests.at(-1)!.tools, tools, "removing prompt guidance must not remove executable tools");
       assert.equal((await stateAt(url)).applied!.prompt, composedPrompt);
+      await first.extensionRunner.emit({ type: "agent_start" });
+      assert.equal((await stateAt(url)).applied!.prompt, composedPrompt, "a run that stops before its first request must not replace the applied prompt");
+      await first.extensionRunner.emit({ type: "agent_end", messages: [] });
       await first.prompt("late section");
       assert.match(requests.at(-1)!.prompt, /LATE_SECTION_TEXT/, "a section added after system-prompt must reach the provider");
       assert.ok((await stateAt(url)).snapshot.sources.some((source) => source.id === "late_section" && source.text.includes("LATE_SECTION_TEXT")), "the preview must read the finalized sections");

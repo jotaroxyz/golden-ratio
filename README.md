@@ -82,7 +82,7 @@ Personas are markdown files in the agent-files directory with frontmatter (`desc
 
 A selected persona replaces the active tool set and its prompt joins the system prompt. `delegate` runs child agents in parallel, keyed by id; reuse an id to resume it. `/subagents` shows the same agents with keys to resume and interrupt.
 
-Child sessions inherit host extensions except golden-ratio's own entry modules. `subagentComposition` in `agents/policy.ts` is the single child composition rule: it filters synthetic wake messages, applies the child persona, delegation block, and active system-prompt profile (prompt and disabled tools) through the shared prompt pipeline, and declares the tools excluded from children.
+Child sessions inherit host extensions except golden-ratio's own entry modules. `subagentComposition` in `agents/policy.ts` is the single child composition rule: it filters synthetic wake messages, applies qol shell tweaks, layers the child persona, delegation block, and active system-prompt profile (prompt and disabled tools) through the shared prompt pipeline, and declares the tools excluded from children.
 
 ## themes
 

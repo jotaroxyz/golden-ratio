@@ -6,7 +6,7 @@ import { readTextFile, readTextFileSync, withFileLock, withPathMutationQueue, wr
 import type { AgentsConfig } from "./agents/index.ts";
 import type { FlexConfig } from "./flex/config.ts";
 import type { PiutifyConfig } from "./piutify/index.ts";
-import type { QolConfig } from "./qol/index.ts";
+import type { QolConfig } from "./qol/config.ts";
 import type { SystemPromptSection } from "./system-prompt/config.ts";
 import { isRecord } from "./util.ts";
 

@@ -3,12 +3,14 @@ import {
   createBashToolDefinition,
   createLocalPowerShellOperations,
   createPowerShellToolDefinition,
+  defineTool,
   type BashToolInput,
   type ExtensionAPI,
+  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import { isRecord } from "../util.ts";
-import { createBashqolOperations, type BackgroundJob } from "./bash-process.ts";
+import { createBashqolOperations, type BackgroundJob, type BackgroundJobs } from "./bash-process.ts";
 import { withShellOutput } from "./output.ts";
 import { DEFAULT_TIMEOUT_SECONDS, normalizeShellArguments } from "./shell-args.ts";
 
@@ -65,12 +67,15 @@ function registerOnce(pi: ExtensionAPI, enabled: () => boolean, create: () => Sh
   return register;
 }
 
-/** Replace the built-in bash tool with one that normalizes arguments, defaults timeouts, and preserves background jobs. */
-export function registerBashqol(pi: ExtensionAPI, enabled: () => boolean, onSurvivors?: (job: BackgroundJob) => void): () => void {
+export function createBashqolDefinition(
+  getSettings: () => ReturnType<ExtensionAPI["getSettings"]>,
+  enabled: () => boolean,
+  onSurvivors?: (job: BackgroundJob) => void,
+): ShellDefinition {
   const definitionFor = memoizeBy(
     (cwd: string) => {
       const active = enabled();
-      const settings = pi.getSettings();
+      const settings = getSettings();
       const shellPath = active ? settings.shellPath?.replace(/^~(?=$|[\\/])/, homedir()) : settings.shellPath;
       return [cwd, shellPath, settings.shellCommandPrefix, active] as const;
     },
@@ -81,7 +86,12 @@ export function registerBashqol(pi: ExtensionAPI, enabled: () => boolean, onSurv
         ...(active ? { operations: createBashqolOperations({ shellPath, onSurvivors }) } : {}),
       }),
   );
-  return registerOnce(pi, enabled, () => qolDefinition(createBashToolDefinition(process.cwd()), "bash", enabled, definitionFor));
+  return qolDefinition(createBashToolDefinition(process.cwd()), "bash", enabled, definitionFor);
+}
+
+/** Replace the built-in bash tool with one that normalizes arguments, defaults timeouts, and preserves background jobs. */
+export function registerBashqol(pi: ExtensionAPI, enabled: () => boolean, onSurvivors?: (job: BackgroundJob) => void): () => void {
+  return registerOnce(pi, enabled, () => createBashqolDefinition(() => pi.getSettings(), enabled, onSurvivors));
 }
 
 export function createPowerShellqolDefinition(template: ShellDefinition, enabled: () => boolean): ShellDefinition {
@@ -102,4 +112,30 @@ export function createPowerShellqolDefinition(template: ShellDefinition, enabled
 export function registerPowerShellqol(pi: ExtensionAPI, enabled: () => boolean): () => void {
   if (process.platform !== "win32") return () => {};
   return registerOnce(pi, enabled, () => createPowerShellqolDefinition(createPowerShellToolDefinition(process.cwd()), enabled));
+}
+
+/** Shell tool definitions for a session that supplies its tools without registering an extension. */
+export function createShellQolDefinitions(
+  getSettings: () => ReturnType<ExtensionAPI["getSettings"]>,
+  enabled: () => boolean,
+  jobs: BackgroundJobs,
+): ToolDefinition[] {
+  if (!enabled()) return [];
+  return [
+    defineTool(createBashqolDefinition(getSettings, enabled, jobs.add)),
+    ...(process.platform === "win32" ? [defineTool(createPowerShellqolDefinition(createPowerShellToolDefinition(process.cwd()), enabled))] : []),
+  ];
+}
+
+/** Kill background shell jobs when the session settles or shuts down. */
+export function registerShellQolCleanup(pi: ExtensionAPI, jobs: BackgroundJobs): void {
+  pi.on("agent_settled", () => void jobs.killAll());
+  pi.on("session_shutdown", () => { jobs.killAll(); });
+}
+
+/** Register the shell overrides and background-job cleanup for one session. */
+export function registerShellQol(pi: ExtensionAPI, enabled: () => boolean, jobs: BackgroundJobs): () => void {
+  const refreshers = [registerBashqol(pi, enabled, jobs.add), registerPowerShellqol(pi, enabled)];
+  registerShellQolCleanup(pi, jobs);
+  return () => refreshers.forEach((refresh) => refresh());
 }

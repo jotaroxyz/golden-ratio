@@ -17,6 +17,10 @@ function fakeTui(children: Component[], mode: "regular" | "fullscreen" = "fullsc
   return { children, mode } as unknown as TUI;
 }
 
+function mainScreen(children: Component[], mode: "regular" | "fullscreen" = "fullscreen"): TuiMainScreen {
+  return Object.assign(Object.create(TuiMainScreen.prototype) as TuiMainScreen, { children, mode });
+}
+
 test("host discovery uses structural identity instead of fixed child indices", () => {
   const document = new Container();
   const pending = new Container();
@@ -101,7 +105,7 @@ test("render listener failures fall back to the native renderer", () => {
   const editorContainer = new Container();
   editorContainer.addChild(editorComponent());
   const filler = () => new Container();
-  const tui = fakeTui([filler(), editorContainer, filler(), filler(), filler()], "regular") as unknown as TuiMainScreen;
+  const tui = mainScreen([filler(), editorContainer, filler(), filler(), filler()], "regular");
   const original = Object.getOwnPropertyDescriptor(TuiMainScreen.prototype, "render");
   const unwatch = watchDockRender(editorContainer, () => { throw new Error("broken listener"); });
   try {
@@ -117,7 +121,7 @@ test("render hook locates its listener by editor identity when children are reor
   const editorContainer = new Container();
   editorContainer.addChild(editorComponent());
   const filler = () => new Container();
-  const tui = fakeTui([filler(), editorContainer, filler(), filler(), filler()], "regular") as unknown as TuiMainScreen;
+  const tui = mainScreen([filler(), editorContainer, filler(), filler(), filler()], "regular");
   const original = Object.getOwnPropertyDescriptor(TuiMainScreen.prototype, "render");
   const unwatch = watchDockRender(editorContainer, () => ["marker"]);
   try {

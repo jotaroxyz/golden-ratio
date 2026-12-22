@@ -119,11 +119,8 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
     try { state.runRevision = loadActiveConfigSync().revision; } catch { state.runRevision = undefined; }
   });
 
-  pi.on("agent_start", (_event, ctx) => {
+  pi.on("agent_start", () => {
     state.running = true;
-    if (state.applied && state.contextToken && guard.isCurrent(state.contextToken)) {
-      state.applied = { ...state.applied, prompt: ctx.getSystemPrompt() };
-    }
   });
 
   pi.on("agent_end", () => {

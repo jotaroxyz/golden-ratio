@@ -9,7 +9,7 @@ import {
 	type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { readConfig, updateConfig } from "../config.ts";
-import { subagentSessionsDir } from "../paths.ts";
+import { subagentDir } from "../paths.ts";
 import { isolated } from "../tests/isolate.ts";
 import settings from "../settings/index.ts";
 import flex from "./index.ts";
@@ -22,6 +22,18 @@ type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
 const required = <T>(value: T | null | undefined): T => {
 	assert.ok(value !== undefined && value !== null);
 	return value;
+};
+const waitFor = async (check: () => void, timeoutMs = 2000): Promise<void> => {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		try {
+			check();
+			return;
+		} catch (error) {
+			if (Date.now() >= deadline) throw error;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+	}
 };
 
 function harness() {
@@ -229,7 +241,7 @@ test("live session totals include delegated child files and refresh on tree chan
 	await isolated("flex-integration-", async (root) => {
 		const time = "2026-01-10T01:00:00.000Z";
 		const parentFile = join(root, "sessions", "parent.jsonl");
-		const childDir = join(subagentSessionsDir(), "parent-id", "nested");
+		const childDir = subagentDir("fixture");
 		await mkdir(join(root, "sessions"), { recursive: true });
 		await mkdir(childDir, { recursive: true });
 		const usage = (total: number, cost: number) => ({
@@ -253,14 +265,14 @@ test("live session totals include delegated child files and refresh on tree chan
 		app.entries.push({ type: "message", timestamp: time, message: { role: "assistant", provider: "p", model: "m", usage: usage(100, 0.01) } });
 		try {
 			await app.emit("session_start");
-			assert.equal(required(listProcesses()[0]).sessionTokens, 300);
+			await waitFor(() => assert.equal(required(listProcesses()[0]).sessionTokens, 300));
 			await writeFile(childFile, [
 				JSON.stringify({ type: "session", version: 3, id: "child", timestamp: time, cwd: "/child", parentSession: parentFile }),
 				assistant(200, 0.02),
 				assistant(50, 0.005),
 			].join("\n"));
 			await app.emit("session_tree", { newLeafId: null, oldLeafId: null });
-			assert.equal(required(listProcesses()[0]).sessionTokens, 350);
+			await waitFor(() => assert.equal(required(listProcesses()[0]).sessionTokens, 350));
 			await app.emit("agent_start");
 			assert.equal(required(listProcesses()[0]).streaming, true);
 		} finally { await app.emit("session_shutdown"); }

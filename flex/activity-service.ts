@@ -1,9 +1,10 @@
-import { closeSync, existsSync, openSync, readFileSync, readdirSync, readSync, statSync } from "node:fs";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { openBrowser } from "../web.ts";
 import { clockTime } from "../format.ts";
-import { configPath, hostSessionsDir, subagentSessionsDir, usageCachePath } from "../paths.ts";
+import { configPath, hostSessionsDir, subagentDir, subagentSessionsDir, usageCachePath } from "../paths.ts";
 import type { SessionFacts } from "../session-facts.ts";
 import { isRecord } from "../util.ts";
 import { buildPanelState, type PanelState } from "./panel-state.ts";
@@ -11,9 +12,10 @@ import { applyConfigPatch, generateWidgetKey, isValidClientId, loadConfigSnapsho
 import { createPresenceLock, listProcesses, presenceLockPath, publish, removeProcess, selectProcess, type PresenceState, type ProcessInfo } from "./processes.ts";
 import { buildActivity, DiscordPresence } from "./presence.ts";
 import { gitBranch } from "./runtime.ts";
-import { addTotals, emptyTotals, sessionHeader, transcriptTotals, type UsageTotals } from "../session.ts";
+import { addTotals, emptyTotals, transcriptTotals, type UsageTotals } from "../session.ts";
+import { mapConcurrent, READ_CONCURRENCY } from "./sessions.ts";
 import { createUsageStore, type UsageStore } from "./usage.ts";
-import { parseSessionBuffer } from "./usage-parser.ts";
+import { parseSessionFile, type SessionParseCursor } from "./usage-parser.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 import { buildVariables, type VariableContext } from "./variables.ts";
 import { buildWidgetPayload, widgetLocalUrl, startWidgetServer, type WidgetServer } from "./widget.ts";
@@ -24,48 +26,8 @@ type PanelResponse = { ok: boolean; error?: string; key?: string };
 const contains = (directory: string, path: string): boolean =>
 	!relative(directory, path).startsWith("..") && !isAbsolute(relative(directory, path));
 
-type CachedChildSession = { size: number; mtimeMs: number; parent?: string; totals?: UsageTotals };
-
-function sessionParentOf(path: string): string | undefined {
-	let fd: number | undefined;
-	try {
-		fd = openSync(path, "r");
-		const buffer = Buffer.alloc(16 * 1024);
-		const count = readSync(fd, buffer, 0, buffer.length, 0);
-		for (const line of buffer.subarray(0, count).toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/)) {
-			if (!line.trim()) continue;
-			try {
-				return sessionHeader(JSON.parse(line) as unknown)?.parentSession;
-			} catch {
-				return undefined;
-			}
-		}
-	} catch {
-		return undefined;
-	} finally {
-		if (fd !== undefined) try { closeSync(fd); } catch {}
-	}
-	return undefined;
-}
-
-function listChildSessionFiles(root: string): string[] {
-	const files: string[] = [];
-	const walk = (directory: string): void => {
-		let entries;
-		try {
-			entries = readdirSync(directory, { withFileTypes: true });
-		} catch {
-			return;
-		}
-		for (const entry of entries) {
-			const path = resolve(directory, entry.name);
-			if (entry.isDirectory()) walk(path);
-			else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(path);
-		}
-	};
-	walk(root);
-	return files.sort((a, b) => a.localeCompare(b));
-}
+const CHILD_REFRESH_MS = 5000;
+type CachedChildSession = { size: number; mtimeMs: number; totals: UsageTotals; cursor?: SessionParseCursor };
 
 export interface FlexCoordinatorDeps {
 	facts: SessionFacts;
@@ -95,8 +57,9 @@ export class FlexCoordinator {
 	private self?: ProcessInfo;
 	private presenceEpoch = 0;
 	private pendingTotals?: UsageTotals;
-	private totalsCache?: { manager: unknown; key: string; count: number; parentFile?: string; children: string; childrenAt: number; totals: UsageTotals };
-	private readonly childSessionCache = new Map<string, CachedChildSession>();
+	private readonly childSessions = new Map<string, CachedChildSession>();
+	private readonly sessionChildren = new Map<string, { totals: UsageTotals; refreshedAt: number }>();
+	private readonly childRefreshes = new Map<string, Promise<void>>();
 	private branchCache?: { cwd: string; branch: string; at: number };
 	private publishedSelf?: { signature: string; at: number };
 	private selectionCache?: FlexSelection;
@@ -123,7 +86,10 @@ export class FlexCoordinator {
 			facts.on("before_agent_start", ({ messageType }) => void (messageType === "user" && this.touch(400))),
 			facts.on("agent_start", () => this.refreshRunState()),
 			facts.on("session_tree", ({ ctx }) => this.sessionTreeChanged(ctx)),
-			facts.on("agent_settled", () => this.touch(500)),
+			facts.on("agent_settled", () => {
+				this.invalidateChildTotals();
+				this.touch(500);
+			}),
 			facts.on("model_select", () => this.touch(300)),
 			facts.on("thinking_level_select", () => this.touch(300)),
 			facts.on("session_info_changed", () => this.touch(300)),
@@ -229,70 +195,70 @@ export class FlexCoordinator {
 		};
 	}
 
-	private childTotals(parentFile: string | undefined): { totals: UsageTotals; revision: string } {
+	private invalidateChildTotals(sessionId = this.deps.facts.snapshot().sessionId): void {
+		const cached = this.sessionChildren.get(sessionId);
+		if (cached) cached.refreshedAt = 0;
+	}
+
+	private async scanChildTotals(sessionId: string): Promise<UsageTotals> {
+		const directory = subagentDir(sessionId);
+		const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw error;
+		});
+		const files = entries
+			.filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+			.map((entry) => join(directory, entry.name))
+			.sort((left, right) => left.localeCompare(right));
+		const present = new Set(files);
+		for (const path of this.childSessions.keys()) {
+			if (path.startsWith(`${directory}${sep}`) && !present.has(path)) this.childSessions.delete(path);
+		}
+		const parsed = await mapConcurrent(files, READ_CONCURRENCY, async (path) => {
+			const info = await stat(path).catch(() => undefined);
+			if (!info?.isFile()) return undefined;
+			const cached = this.childSessions.get(path);
+			if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return cached;
+			const { parsed: session, cursor } = await parseSessionFile({ path, size: info.size, mtimeMs: info.mtimeMs }, cached?.cursor);
+			if (!session) return undefined;
+			const totals = emptyTotals();
+			for (const bucket of Object.values(session.days)) addTotals(totals, bucket);
+			const next: CachedChildSession = { size: info.size, mtimeMs: info.mtimeMs, totals, ...(cursor ? { cursor } : {}) };
+			this.childSessions.set(path, next);
+			return next;
+		});
 		const totals = emptyTotals();
-		if (!parentFile) return { totals, revision: "" };
-		const parent = resolve(parentFile);
-		const root = subagentSessionsDir();
-		if (!existsSync(root)) return { totals, revision: "" };
-		const seen = new Set<string>();
-		for (const path of listChildSessionFiles(root)) {
-			seen.add(path);
-			let info;
-			try {
-				info = statSync(path);
-			} catch {
-				continue;
-			}
-			const entry = this.childSessionCache.get(path);
-			if (entry && entry.size === info.size && entry.mtimeMs === info.mtimeMs) continue;
-			const parentSession = sessionParentOf(path);
-			let childTotals: UsageTotals | undefined;
-			if (parentSession) {
-				try {
-					const parsed = parseSessionBuffer(readFileSync(path));
-					childTotals = emptyTotals();
-					for (const bucket of Object.values(parsed.days)) addTotals(childTotals, bucket);
-				} catch {}
-			}
-			this.childSessionCache.set(path, { size: info.size, mtimeMs: info.mtimeMs, ...(parentSession ? { parent: parentSession } : {}), ...(childTotals ? { totals: childTotals } : {}) });
-		}
-		for (const path of this.childSessionCache.keys()) if (!seen.has(path)) this.childSessionCache.delete(path);
-		const included = new Set<string>([parent]);
-		const revisions: string[] = [];
-		let added = true;
-		while (added) {
-			added = false;
-			for (const [path, entry] of this.childSessionCache) {
-				if (included.has(path) || !entry.parent || !entry.totals || !included.has(resolve(entry.parent))) continue;
-				included.add(path);
-				addTotals(totals, entry.totals);
-				revisions.push(`${path}:${entry.size}:${entry.mtimeMs}`);
-				added = true;
-			}
-		}
-		return { totals, revision: revisions.join("|") };
+		for (const file of parsed) if (file) addTotals(totals, file.totals);
+		return totals;
+	}
+
+	private scheduleChildRefresh(sessionId: string): void {
+		if (!sessionId) return;
+		const cached = this.sessionChildren.get(sessionId);
+		if (cached && Date.now() - cached.refreshedAt < CHILD_REFRESH_MS) return;
+		if (this.childRefreshes.has(sessionId)) return;
+		const run = this.scanChildTotals(sessionId).then((totals) => {
+			const previous = this.sessionChildren.get(sessionId)?.totals;
+			this.sessionChildren.set(sessionId, { totals, refreshedAt: Date.now() });
+			const changed = previous ? JSON.stringify(previous) !== JSON.stringify(totals) : Object.values(totals).some((value) => value !== 0);
+			if (!changed || this.stopped || this.deps.facts.snapshot().sessionId !== sessionId) return;
+			this.publishSelfProcess();
+			if (this.deps.facts.snapshot().interactive) this.scheduleUpdate(500);
+		}).catch((error) => {
+			this.deps.reportError(error);
+		}).finally(() => {
+			if (this.childRefreshes.get(sessionId) === run) this.childRefreshes.delete(sessionId);
+		});
+		this.childRefreshes.set(sessionId, run);
 	}
 
 	private sessionTotals(ctx: ExtensionContext): UsageTotals {
-		const manager = ctx.sessionManager as ExtensionContext["sessionManager"] & Partial<{ getEntryCount: () => number; getSessionFile: () => string | undefined }>;
-		const identity = this.deps.facts.identity();
-		const key = `${identity.key}:${identity.generation}`;
-		const count = typeof manager.getEntryCount === "function" ? manager.getEntryCount() : undefined;
-		const parentFile = typeof manager.getSessionFile === "function" ? manager.getSessionFile() : this.deps.facts.snapshot().sessionFile;
-		const cached = this.totalsCache;
-		const now = Date.now();
-		if (count !== undefined && cached?.manager === manager && cached.key === key && cached.count === count
-			&& cached.parentFile === parentFile && now - cached.childrenAt < 5000) return cached.totals;
-		const children = this.childTotals(parentFile);
-		if (count !== undefined && cached?.manager === manager && cached.key === key && cached.count === count
-			&& cached.parentFile === parentFile && cached.children === children.revision) {
-			cached.childrenAt = now;
-			return cached.totals;
-		}
+		const manager = ctx.sessionManager;
+		const sessionId = manager.getSessionId();
 		const totals = transcriptTotals(manager.getEntries());
-		addTotals(totals, children.totals);
-		if (count !== undefined) this.totalsCache = { manager, key, count, parentFile, children: children.revision, childrenAt: now, totals };
+		const children = this.sessionChildren.get(sessionId)?.totals;
+		if (children) addTotals(totals, children);
+		this.scheduleChildRefresh(sessionId);
 		return totals;
 	}
 
@@ -341,7 +307,7 @@ export class FlexCoordinator {
 
 	async sessionTreeChanged(ctx: ExtensionContext): Promise<void> {
 		this.deps.facts.setContext(ctx);
-		this.totalsCache = undefined;
+		this.invalidateChildTotals(ctx.sessionManager.getSessionId());
 		this.reloadConfig();
 		await this.refreshRunState();
 	}
@@ -406,11 +372,9 @@ export class FlexCoordinator {
 		this.clearTimers();
 		this.stopPresence();
 		this.self = undefined;
-		this.totalsCache = undefined;
 		this.branchCache = undefined;
 		this.publishedSelf = undefined;
 		this.selectionCache = undefined;
-		this.childSessionCache.clear();
 		this.widgetStop();
 		this.closePanel();
 	}
@@ -421,6 +385,7 @@ export class FlexCoordinator {
 		this.stopped = false;
 		this.reloadConfig();
 		if (!this.deps.facts.snapshot().interactive) return;
+		this.invalidateChildTotals();
 		this.publishSelfProcess();
 		this.startTimers();
 		void this.syncWidget().catch(this.deps.reportError);

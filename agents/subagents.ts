@@ -610,6 +610,7 @@ export class Subagents {
       cwd: child.manager.getCwd(), agentDir: getAgentDir(), resourceLoader: resources, settingsManager,
       modelRuntime: runtime, model: ctx.model, thinkingLevel: ctx.thinkingLevel, sessionManager: child.manager,
       tools, excludeTools: [...composition.excludedTools],
+      customTools: composition.shellTools(() => settingsManager.getSettings()),
     })).session;
     child.session = session;
     await session.bindExtensions({
