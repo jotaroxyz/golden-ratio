@@ -236,6 +236,24 @@ function seedEntries(adapter: HistoryAdapter): string[] {
   return adapter.history;
 }
 
+function mergeHistory(existing: readonly string[], journal: readonly string[]): string[] {
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  for (const value of [...existing, ...[...journal].reverse()]) {
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    merged.push(trimmed);
+    if (merged.length === HISTORY_LIMIT) break;
+  }
+  return merged;
+}
+
+function editorHistory(editor: CustomEditor): string[] {
+  const history = (editor as unknown as { history?: unknown }).history;
+  return Array.isArray(history) ? history.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
 function ensureEditorPatch(): void {
   if (registry.uninstallEditorPatch !== undefined) return;
   registry.uninstallEditorPatch = patchEditorHistory({
@@ -249,10 +267,10 @@ function ensureEditorPatch(): void {
       const owner = ownerFor(editor);
       if (owner && !owner.seeded.has(editor) && navigatesHistory(editor, data)) {
         owner.seeded.add(editor);
-        const entries = seedEntries(owner);
+        const merged = mergeHistory(editorHistory(editor), seedEntries(owner));
         registry.seedingDepth++;
         try {
-          for (const text of entries) original.addToHistory(text);
+          for (let index = merged.length - 1; index >= 0; index--) original.addToHistory(merged[index]!);
         } finally {
           registry.seedingDepth--;
         }

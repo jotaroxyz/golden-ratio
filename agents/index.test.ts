@@ -11,7 +11,7 @@ import { type PromptInputs } from "../prompt.ts";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
 import { parsePersona } from "./personas.ts";
 import { pickPersona } from "./picker.ts";
-import agents, { agentsConfigSchema } from "./index.ts";
+import agents, { agentsConfigSchema, TOOL_BASELINE } from "./index.ts";
 
 type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
@@ -75,7 +75,7 @@ test("main persona selection reconciles catalog edits, directory changes, and to
     assert.deepEqual(activeTools, ["bash"], "cancelling the picker still reconciles the loaded catalog");
     assert.match(prompt().sections["golden_ratio_persona"]!, /second draft/);
     assert.match(toolCall({ toolName: "read", input: {} })?.reason ?? "", /not allowed by this persona/);
-    assert.equal(entries.length, 0, "cancelling selection must not persist a new selection");
+    assert.equal(entries.filter((entry) => entry.customType === PERSONA_STATE).length, 0, "cancelling selection must not persist a new selection");
 
     await unlink(join(root, "agents", "writer.md"));
     await commands.get("persona")!.handler("", ctx);
@@ -257,6 +257,29 @@ test("branch navigation restores the host baseline and ignores stale persisted t
     branch.push({ type: "custom", customType: PERSONA_STATE, data: { name: "free" } });
     await h.tree();
     assert.deepEqual(h.active, ["read", "bash", "delegate"]);
+  } finally {
+    await restore();
+  }
+});
+
+test("branch switch without its own tool baseline does not reuse the previous branch baseline", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-branch-no-baseline-");
+  try {
+    await mkdir(join(root, "agents"));
+    await writeFile(join(root, "agents", "writer.md"), personaFile("WRITER", "read"));
+    const branch: unknown[] = [
+      { type: "custom", customType: PERSONA_STATE, data: { name: "writer" } },
+      { type: "custom", customType: TOOL_BASELINE, data: { tools: ["read", "bash", "delegate"] } },
+    ];
+    const h = makeHarness(root, branch);
+    await h.start();
+    assert.deepEqual(h.active, ["read"]);
+    branch.length = 0;
+    h.active = ["read", "bash"];
+    await h.tree();
+    assert.deepEqual(h.active, ["read", "bash"], "a branch without a baseline must not replay the stale baseline");
+    const baseline = h.entries.findLast((entry) => entry.customType === TOOL_BASELINE);
+    assert.deepEqual(baseline?.data, { tools: ["read", "bash"] });
   } finally {
     await restore();
   }

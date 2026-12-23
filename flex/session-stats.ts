@@ -41,6 +41,7 @@ const TOTAL_KEYS = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "
 const SESSION_STRING_KEYS = ["id", "project", "label"] as const;
 const SESSION_NUMBER_KEYS = ["startedAt", "endedAt", "userMessages", "assistantMs", "longestRun", "peakContext", "compactions", "activeDays"] as const;
 const EMPTY_TOOL: SessionToolUsage = { calls: 0, errors: 0, durationMs: 0 };
+const emptyRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
 
 const isToolUsage = (value: unknown): value is SessionToolUsage =>
 	isRecord(value) && typeof value.calls === "number" && typeof value.errors === "number" && typeof value.durationMs === "number";
@@ -180,10 +181,10 @@ type ScopeAccumulator = {
 const newScope = (): ScopeAccumulator => ({
 	sessions: 0,
 	totals: emptyTotals(),
-	tools: {},
-	projects: {},
-	models: {},
-	stops: {},
+	tools: emptyRecord(),
+	projects: emptyRecord(),
+	models: emptyRecord(),
+	stops: emptyRecord(),
 	assistantMs: 0,
 	userMessages: 0,
 	longestRun: 0,

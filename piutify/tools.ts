@@ -102,12 +102,20 @@ const labelHeader = (label: ToolLabel, theme: Theme, context: RenderContext): st
   return toolLine(theme, context, toolTitle(theme, singleLine(label.name) || "Tool"), detail ? colorCounts(detail, theme) : "");
 };
 
+const firstText = (...values: unknown[]): string => {
+  for (const value of values) {
+    const text = singleLine(value);
+    if (text) return text;
+  }
+  return "";
+};
+
 const subject = (name: string, args: unknown): string => {
-  const path = field(args, "path") ?? field(args, "file_path");
-  if (!builtinNames.has(name)) return singleLine(field(args, "command") ?? path ?? field(args, "query") ?? field(args, "pattern") ?? field(args, "action"));
-  if (isShell(name)) return singleLine(field(args, "command") ?? field(args, "cmd") ?? field(args, "script")) || "…";
-  const query = singleLine(field(args, "pattern")) || "…";
-  return name === "grep" || name === "find" ? query + (singleLine(path) ? ` in ${singleLine(path)}` : "") : singleLine(path) || (name === "ls" ? "." : "…");
+  const path = firstText(field(args, "path"), field(args, "file_path"));
+  if (!builtinNames.has(name)) return firstText(field(args, "command"), path, field(args, "query"), field(args, "pattern"), field(args, "action"));
+  if (isShell(name)) return firstText(field(args, "command"), field(args, "cmd"), field(args, "script")) || "…";
+  const query = firstText(field(args, "pattern"), field(args, "query")) || "…";
+  return name === "grep" || name === "find" ? query + (path ? ` in ${path}` : "") : path || (name === "ls" ? "." : "…");
 };
 
 const textOutput = (result: Result): string => Array.isArray(result.content)
@@ -256,44 +264,78 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
     receiptFor: () => undefined,
   };
   const editCounts = new WeakMap<RenderContext["state"], string>();
-  pi.on("session_start", () => bestEffort(() => Object.assign(providers, {
-    labelFor: collectToolLabels(pi),
-    receiptFor: collectShellReceipts(pi),
-  }))); // keep the built-in labels when a contributor cannot be collected.
+  pi.on("session_start", () => {
+    // keep the built-in labels when a contributor cannot be collected.
+    bestEffort(() => Object.assign(providers, { labelFor: collectToolLabels(pi) }));
+    bestEffort(() => Object.assign(providers, { receiptFor: collectShellReceipts(pi) }));
+  });
   pi.registerToolRenderer((name, next) => {
     const downstream = next();
     const resolve = (args: unknown, allowed: boolean): [ShellEditReceipt | undefined, ToolLabel | undefined] => {
       const receipt = allowed ? attempt(() => providers.receiptFor(name, args), undefined) : undefined;
       return [receipt, receipt || !allowed ? undefined : attempt(() => providers.labelFor(name, args), undefined)];
     };
-    if (!enabled()) {
-      if (!isShell(name)) return downstream;
-      return {
-        ...downstream,
-        renderCall(args: unknown, theme, context: RenderContext) {
-          const view = shellArgumentView(name, args);
-          const component = context.lastComponent instanceof NativeShellCall ? context.lastComponent : new NativeShellCall();
-          component.native = attempt(() => downstream?.renderCall?.(view, theme, { ...context, args: view, lastComponent: component.native }), undefined);
-          const [receipt, label] = resolve(view, context.argsComplete && !context.expanded);
-          component.clear();
-          component.addChild(receipt
-            ? new Text(receiptHeader(receipt, theme, context), 0, 0)
-            : label ? new Text(labelHeader(label, theme, context), 0, 0)
-              : component.native ?? new Text(theme.fg("toolTitle", theme.bold(name)), 0, 0));
-          return component;
-        },
-      };
-    }
+    type CallRenderer = NonNullable<ToolRenderers["renderCall"]>;
+    type ResultRenderer = NonNullable<ToolRenderers["renderResult"]>;
+    type FallbackSlot<T> = { toolCallId: string; component: T };
+    const fallbackState = (context: RenderContext): object | undefined => {
+      const state: unknown = context.state;
+      return state !== null && (typeof state === "object" || typeof state === "function") ? state : undefined;
+    };
+    const disabledShells = new WeakMap<object, FallbackSlot<NativeShellCall>>();
+    const disabledCalls = new WeakMap<object, FallbackSlot<Component>>();
+    const disabledResults = new WeakMap<object, FallbackSlot<Component>>();
+    const disabledShellCall: CallRenderer = (args: unknown, theme, context: RenderContext) => {
+      const view = shellArgumentView(name, args);
+      const state = fallbackState(context);
+      const cached = state ? disabledShells.get(state) : undefined;
+      const sameExecution = cached === undefined || cached.toolCallId === context.toolCallId;
+      const previous = sameExecution && context.lastComponent instanceof NativeShellCall
+        ? context.lastComponent
+        : cached?.toolCallId === context.toolCallId ? cached.component : undefined;
+      const component = previous ?? new NativeShellCall();
+      if (state) disabledShells.set(state, { toolCallId: context.toolCallId, component });
+      component.native = attempt(() => downstream?.renderCall?.(view, theme, { ...context, args: view, lastComponent: component.native }), undefined);
+      const [receipt, label] = resolve(view, context.argsComplete && !context.expanded);
+      component.clear();
+      component.addChild(receipt
+        ? new Text(receiptHeader(receipt, theme, context), 0, 0)
+        : label ? new Text(labelHeader(label, theme, context), 0, 0)
+          : component.native ?? new Text(theme.fg("toolTitle", theme.bold(name)), 0, 0));
+      return component;
+    };
+    const disabledCall: CallRenderer | undefined = !isShell(name) && downstream?.renderCall
+      ? (args, theme, context) => {
+        const state = fallbackState(context);
+        const cached = state ? disabledCalls.get(state) : undefined;
+        const previous = cached?.toolCallId === context.toolCallId ? cached.component : state ? undefined : context.lastComponent;
+        const component = downstream.renderCall!(args, theme, { ...context, lastComponent: previous });
+        if (state) disabledCalls.set(state, { toolCallId: context.toolCallId, component });
+        return component;
+      }
+      : undefined;
+    const downstreamResult = downstream?.renderResult;
+    const disabledResult: ResultRenderer | undefined = downstreamResult
+      ? (result, options, theme, context) => {
+        const view = isShell(name) ? shellArgumentView(name, context.args) : context.args;
+        const state = fallbackState(context);
+        const cached = state ? disabledResults.get(state) : undefined;
+        const previous = cached?.toolCallId === context.toolCallId ? cached.component : state ? undefined : context.lastComponent;
+        const component = downstreamResult(result, options, theme, { ...context, args: view, lastComponent: previous });
+        if (state) disabledResults.set(state, { toolCallId: context.toolCallId, component });
+        return component;
+      }
+      : isShell(name)
+        ? (result) => new Text(sanitizeTerminal(textOutput(result)), 0, 0)
+        : undefined;
     const builtin = builtinNames.has(name);
     const nativeCall = usesNativeBuiltinRenderer(name, "renderCall", downstream);
     const nativeResult = usesNativeBuiltinRenderer(name, "renderResult", downstream);
     const editCount = (context: RenderContext): string | undefined =>
       context.state && typeof context.state === "object" ? editCounts.get(context.state) : undefined;
-    return {
-      renderShell: "self",
-      renderCall(args: unknown, theme, context: RenderContext) {
+    const previewCall: CallRenderer = (args: unknown, theme, context: RenderContext) => {
         const view = shellArgumentView(name, args);
-        const detail = subject(name, view);
+        const detail = subject(name, args);
         const [receipt, label] = resolve(view, context.argsComplete);
         const header = (): string => {
           if (receipt) return receiptHeader(receipt, theme, context);
@@ -311,8 +353,8 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
         return rescue(() => preview(context, theme, () => [], header, !nativeCall && (!builtin || context.expanded)
           ? (lastComponent: Component | undefined) => downstream?.renderCall?.(view, theme, { ...context, args: view, lastComponent })
           : undefined, version), () => errorPreview(context, theme, name));
-      },
-      renderResult(result: Result, options, theme, context: RenderContext) {
+    };
+    const previewResult: ResultRenderer = (result: Result, options, theme, context: RenderContext) => {
         const view = shellArgumentView(name, context.args);
         if (name === "edit" && context.state && typeof context.state === "object") {
           const diff: unknown = field(result.details, "diff");
@@ -350,11 +392,12 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
             const displayLines = bodyLines.length ? bodyLines : context.isError ? ["tool failed"] : hasImage ? ["Image"] : [];
             const start = name === "read" ? count(field(args, "offset")) || 1 : 1;
             const digits = String(start + Math.max(0, displayLines.length - 1)).length;
+            const path = firstText(field(args, "path"), field(args, "file_path"));
             const rendered = diffText !== undefined ? linesOf(renderDiff(diffText, {
-              filePath: singleLine(field(args, "path") ?? field(args, "file_path")),
+              filePath: path,
             }))
               : isCode && displayLines.length ? highlightCode(displayLines.join("\n"),
-                getLanguageFromPath(singleLine(field(args, "path") ?? field(args, "file_path")))).map((line, index) =>
+                getLanguageFromPath(path)).map((line, index) =>
                 `${theme.fg("dim", String(start + index).padStart(digits) + "  ")}${line}`)
               : displayLines.map((line) => theme.fg(context.isError ? "error" : "toolOutput", line));
             const unsupportedBy = name === "read" ? singleLine(field(result.details, "imageUnsupportedByModel")) : "";
@@ -370,7 +413,11 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
           : undefined, version), () => errorPreview(context, theme, name));
         component.drawState = drawState;
         return component;
-      },
+    };
+    return {
+      renderShell: enabled() ? "self" : downstream?.renderShell,
+      get renderCall() { return enabled() ? previewCall : isShell(name) ? disabledShellCall : disabledCall; },
+      get renderResult() { return enabled() ? previewResult : disabledResult; },
     };
   });
 }

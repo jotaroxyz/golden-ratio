@@ -1,6 +1,6 @@
 import {createHash, randomUUID} from "node:crypto";
 import {open, readdir, rm, stat} from "node:fs/promises";
-import {dirname, join, win32} from "node:path";
+import {join, win32} from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {isAlive, processIdentity, processState} from "../fs.ts";
 import {sessionBufferHeader} from "../session.ts";
@@ -365,7 +365,9 @@ export class SidebarProjects {
     };
     for (const [id, metadata] of this.projects) add(metadata, id);
     const processed = await mapLimited([...records.values()], 16, async (record) => {
-      let current: SessionRecord | undefined = await this.normalizeFutureRecord(record, now, this.sessions.get(record.id) === record);
+      const local = this.sessions.get(record.id) === record;
+      let current: SessionRecord | undefined = await this.normalizeFutureRecord(record, now, local);
+      if (local && current !== record) this.sessions.set(current.id, current);
       if (current.running && !processAlive(current.pid, current.identity, current.updatedAt, now)) {
         current = await this.recover(current, now);
       }
@@ -434,10 +436,15 @@ export class SidebarProjects {
 
   close(): Promise<void> {
     if (this.closing) return this.closing;
-    const { records, current: session, owner, sessions } = this;
+    const { records, owner, sessions } = this;
     records.close();
     this.acks.close();
-    this.closing = this.queue(async () => { if (session) await this.release(session, owner, sessions, records); });
+    this.closing = this.queue(async () => {
+      const ids = new Set<string>();
+      if (this.current) ids.add(this.current);
+      for (const [id, record] of sessions) if (record.owner === owner && record.running) ids.add(id);
+      for (const id of ids) await this.release(id, owner, sessions, records);
+    });
     return this.closing;
   }
 
@@ -578,25 +585,11 @@ export class SidebarProjects {
       } else this.rememberMetadata(value);
     }
     this.trimMetadata();
-    const knownByDirectory = new Map<string, ProjectMetadata>();
-    for (const value of this.projects.values()) {
-      if (!value.file) continue;
-      const directory = projectKey(dirname(value.file));
-      const known = knownByDirectory.get(directory);
-      if (!known || value.updatedAt > known.updatedAt) knownByDirectory.set(directory, value);
-    }
     const directories = new Map((await entries(this.historyRoot)).filter((entry) => entry.isDirectory()).map((entry) =>
       [projectKey(join(this.historyRoot, entry.name)), join(this.historyRoot, entry.name)] as const));
     for (const directory of this.directories) directories.set(projectKey(directory), directory);
     const discovered = [...directories].filter(([id]) => id !== this.childrenRoot && !id.startsWith(`${this.childrenRoot}/`));
-    const discoveredHistory = await mapLimited(discovered, 8, async ([id, directory]) => {
-      const known = knownByDirectory.get(id);
-      if (known?.file) {
-        const info = await stat(known.file).catch(() => undefined);
-        if (info?.isFile()) return info.mtimeMs > clampTimestamp(known.updatedAt, Date.now()) ? { ...known, updatedAt: info.mtimeMs } : undefined;
-      }
-      return historical(directory);
-    });
+    const discoveredHistory = await mapLimited(discovered, 8, async ([, directory]) => historical(directory));
     for (const value of discoveredHistory) {
       if (value && this.rememberMetadata(value)) await this.saveMetadata(value).catch(() => {});
     }

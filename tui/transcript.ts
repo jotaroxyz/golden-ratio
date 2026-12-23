@@ -61,6 +61,11 @@ function userMessageText(message: TranscriptMessage): string {
   return content.map((part: unknown) => isRecord(part) && part.type === "text" && typeof part.text === "string" ? part.text : "[image]").join("\n");
 }
 
+/** Sanitized user prompt text, empty when the prompt renders nothing. */
+export function userPromptText(message: TranscriptMessage): string {
+  return stripTerminalControls(userMessageText(message));
+}
+
 function isAssistantPart(part: unknown): part is AssistantPart {
   if (!isRecord(part)) return false;
   if (part.type === "text") return typeof part.text === "string";
@@ -86,6 +91,11 @@ function normalizedParts<T>(raw: unknown[], isPart: (part: unknown) => part is T
     else if (!valid) valid = raw.slice(0, index) as unknown as T[];
   }
   return valid ?? (raw as unknown as T[]);
+}
+
+/** Object keys are terminal text too; after sanitization, collisions keep the later entry. */
+function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
 }
 
 function sanitizeValue<T>(value: T): T {
@@ -119,13 +129,21 @@ function sanitizeValue<T>(value: T): T {
     if (results.has(input)) return results.get(input);
     if (active.has(input)) return input;
     active.add(input);
+    const entries = Object.entries(input);
     let copy: Record<string, unknown> | undefined;
-    for (const [key, item] of Object.entries(input)) {
+    for (let index = 0; index < entries.length; index++) {
+      const [key, item] = entries[index]!;
+      const cleanKey = stripTerminalControls(key);
       const clean = visit(item);
       if (!copy) {
-        if (clean !== item) copy = { ...input };
+        if (cleanKey === key && clean === item) continue;
+        copy = {};
+        for (let prior = 0; prior < index; prior++) {
+          const [priorKey, priorItem] = entries[prior]!;
+          defineOwn(copy, priorKey, priorItem);
+        }
       }
-      if (copy) copy[key] = clean;
+      defineOwn(copy, cleanKey, clean);
     }
     const sanitized = copy ?? input;
     active.delete(input);
@@ -391,7 +409,7 @@ export class TranscriptRenderer {
       try {
         if (!isRenderableRole((message as { role?: unknown }).role)) continue;
         if (message.role === USER_ROLE) {
-          const text = stripTerminalControls(userMessageText(message));
+          const text = userPromptText(message);
           if (!text.trim()) continue;
           const ordinal = userPromptOrdinal++;
           const cached = this.users.get(index);

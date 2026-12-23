@@ -54,6 +54,16 @@ type UsageWindow = {
 	projects: Record<string, ProjectUsage>;
 };
 
+const emptyRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
+const plainRecord = <T>(record: Record<string, T>): Record<string, T> =>
+	Object.fromEntries(Object.entries(record));
+const plainNestedRecord = <T>(record: Record<string, Record<string, T>>): Record<string, Record<string, T>> =>
+	Object.fromEntries(Object.entries(record).map(([key, nested]) => [key, plainRecord(nested)]));
+const plainHourRecord = (record: Record<string, Record<number, HourBucket>>): Record<string, Record<number, HourBucket>> =>
+	Object.fromEntries(
+		Object.entries(record).map(([key, hours]) => [key, Object.fromEntries(Object.entries(hours))]),
+	);
+
 const ymd = (iso: string): [number, number, number] =>
 	iso.split("-").map(Number) as [number, number, number];
 
@@ -108,22 +118,23 @@ const localizeRecord = (record: FileRecord, now: number): LocalizedUsage & { hou
 	if (record.empty) return { days: {}, dayHours: {}, dayModels: {}, models: {} };
 	if (record.events !== undefined) return localizeUsageEvents(record.events, now);
 	const todayKey = dateKey(new Date(now));
-	const days: Record<string, UsageTotals> = {};
+	const days = emptyRecord<UsageTotals>();
 	for (const [key, bucket] of Object.entries(record.days ?? {})) if (key <= todayKey) days[key] = bucket;
-	const dayHours: Record<string, Record<number, HourBucket>> = {};
+	const dayHours = emptyRecord<Record<number, HourBucket>>();
 	for (const [key, map] of Object.entries(record.dayHours ?? {})) if (key <= todayKey) dayHours[key] = map;
-	const dayModels: Record<string, Record<string, ModelUsage>> = {};
+	const dayModels = emptyRecord<Record<string, ModelUsage>>();
 	for (const [key, map] of Object.entries(record.dayModels ?? {})) if (key <= todayKey) dayModels[key] = map;
-	let models = record.models ?? {};
-	if (!record.models && record.dayModels) {
-		models = {};
+	const models = emptyRecord<ModelUsage>();
+	if (record.models) {
+		for (const [model, usage] of Object.entries(record.models)) models[model] = usage;
+	} else if (record.dayModels) {
 		for (const map of Object.values(dayModels)) addModelMap(models, map);
 	}
 	return {
-		days,
-		dayHours,
-		dayModels,
-		models,
+		days: plainRecord(days),
+		dayHours: plainHourRecord(dayHours),
+		dayModels: plainNestedRecord(dayModels),
+		models: plainRecord(models),
 		...(record.hours ? { hours: record.hours } : {}),
 	};
 };
@@ -145,7 +156,7 @@ export const aggregateLight = (records: Iterable<FileRecord>, sessions: number, 
 	const monthSet = new Set(monthKeys);
 	const weekSet = new Set(monthKeys.slice(-7));
 	const todayKey = dateKey(now);
-	const byDay: Record<string, UsageTotals> = {};
+	const byDay = emptyRecord<UsageTotals>();
 	const allTime = emptyTotals();
 	const month = emptyTotals();
 	const week = emptyTotals();
@@ -154,7 +165,10 @@ export const aggregateLight = (records: Iterable<FileRecord>, sessions: number, 
 	for (const record of records) {
 		if (record.empty || !isMeaningfulSession(record.session)) continue;
 		const localized = localizeRecord(record, nowMs);
+		const activeDays = new Set<string>();
 		for (const [key, bucket] of Object.entries(localized.days)) {
+			if (key > todayKey) continue;
+			activeDays.add(key);
 			activityDays.add(key);
 			addTotals((byDay[key] ??= emptyTotals()), bucket);
 			addTotals(allTime, bucket);
@@ -163,9 +177,20 @@ export const aggregateLight = (records: Iterable<FileRecord>, sessions: number, 
 			if (key === todayKey) addTotals(today, bucket);
 		}
 		for (const key of activityTimesFor(record, nowMs)) {
+			if (key > todayKey) continue;
+			activeDays.add(key);
 			activityDays.add(key);
 			byDay[key] ??= emptyTotals();
 		}
+		if (activeDays.size === 0) {
+			const key = validLocalDate(record.session.endedAt, nowMs) ?? validLocalDate(record.session.startedAt, nowMs);
+			if (key) {
+				activeDays.add(key);
+				activityDays.add(key);
+				byDay[key] ??= emptyTotals();
+			}
+		}
+		if (activeDays.size === 0) continue;
 	}
 	return {
 		allTime,
@@ -184,8 +209,8 @@ export function aggregate(records: Iterable<FileRecord>, sessions: number, updat
 	const recordList = [...records];
 	const now = new Date();
 	const nowMs = now.getTime();
-	const byDay: Record<string, UsageTotals> = {};
-	const byDayHour: Record<string, Record<number, HourBucket>> = {};
+	const byDay = emptyRecord<UsageTotals>();
+	const byDayHour = emptyRecord<Record<number, HourBucket>>();
 	const rhythm: UsageRhythm = { hours: new Array<number>(24).fill(0), weekdays: new Array<number>(7).fill(0) };
 	const summary = { allTime: emptyTotals(), month: emptyTotals(), week: emptyTotals(), today: emptyTotals() };
 	let biggestSession: UsageStreaks["biggestSession"] = null;
@@ -196,10 +221,10 @@ export function aggregate(records: Iterable<FileRecord>, sessions: number, updat
 	const monthSet = new Set(monthKeys);
 	const weekSet = new Set(weekKeys);
 	const windows: ByPeriod<UsageWindow> = {
-		allTime: { keys: null, models: {}, projects: {} },
-		today: { keys: new Set([todayKey]), models: {}, projects: {} },
-		week: { keys: weekSet, models: {}, projects: {} },
-		month: { keys: monthSet, models: {}, projects: {} },
+		allTime: { keys: null, models: emptyRecord(), projects: emptyRecord() },
+		today: { keys: new Set([todayKey]), models: emptyRecord(), projects: emptyRecord() },
+		week: { keys: weekSet, models: emptyRecord(), projects: emptyRecord() },
+		month: { keys: monthSet, models: emptyRecord(), projects: emptyRecord() },
 	};
 	const reviewSessions: SessionSummary[] = [];
 	const activityDayKeys = new Set<string>();
@@ -282,7 +307,7 @@ export function aggregate(records: Iterable<FileRecord>, sessions: number, updat
 			if (monthSet.has(key)) addModelMap(windows.month.models, models);
 		}
 		for (const [key, map] of Object.entries(localized.dayHours)) {
-			const targetDay = (byDayHour[key] ??= {});
+			const targetDay = (byDayHour[key] ??= emptyRecord<HourBucket>());
 			for (const [hKey, bucket] of Object.entries(map)) {
 				const h = Number(hKey);
 				if (Number.isInteger(h) && h >= 0 && h <= 23) {
@@ -348,16 +373,18 @@ export function aggregate(records: Iterable<FileRecord>, sessions: number, updat
 		messages: byDay[date]?.messages ?? 0,
 	});
 	const streaks = computeStreaks(byDay, todayKey, activityDayKeys);
+	const modelsByPeriod = byPeriod((win) => plainRecord(win.models));
+	const projectsByPeriod = byPeriod((win) => plainRecord(win.projects));
 
 	return {
 		allTime: summary.allTime,
 		month: summary.month,
 		week: summary.week,
 		today: summary.today,
-		models: windows.allTime.models,
-		modelsByPeriod: byPeriod((win) => win.models),
-		projects: windows.allTime.projects,
-		projectsByPeriod: byPeriod((win) => win.projects),
+		models: plainRecord(windows.allTime.models),
+		modelsByPeriod,
+		projects: plainRecord(windows.allTime.projects),
+		projectsByPeriod,
 		streaks: { ...streaks, biggestSession },
 		rhythm,
 		rhythmByPeriod: byPeriod((win) => rhythmFor(win.keys)),

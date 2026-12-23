@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
 import { join, posix, win32 } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 interface NormalizedPath {
   /** Canonical identity: host-independent lexical form, case-folded only for Windows paths. */
   readonly key: string;
+  /** Lexically normalized path preserving original case for display labels. */
+  readonly display: string;
   readonly windows: boolean;
 }
 
@@ -40,31 +41,19 @@ const isWindowsSyntax = (value: string): boolean =>
 const normalizeProjectPath = (directory: string): NormalizedPath | undefined => {
   if (directory.trim() === "" || directory.includes("\0")) return undefined;
   if (isWindowsSyntax(directory)) {
-    let display = formatWindows(directory);
-    if (display === undefined) return undefined;
-    if (process.platform === "win32") {
-      try {
-        const canonical = realpathSync.native(win32.normalize(stripWindowsPrefix(directory)));
-        display = formatWindows(canonical) ?? display;
-      } catch {}
-    }
-    return { key: display.toLowerCase(), windows: true };
+    const display = formatWindows(directory);
+    if (display !== undefined) return { key: display.toLowerCase(), display, windows: true };
   }
   if (!directory.startsWith("/")) return undefined;
-  let display = formatPosix(directory);
-  if (process.platform !== "win32") {
-    try {
-      display = formatPosix(realpathSync.native(display));
-    } catch {}
-  }
-  return { key: display, windows: false };
+  const display = formatPosix(directory);
+  return { key: display, display, windows: false };
 };
 
 const labelOf = (path: NormalizedPath): string => {
-  const { key, windows } = path;
-  if (key === "/") return "/";
-  if (windows && /^[a-z]:\/$/.test(key)) return key;
-  const trimmed = key.replace(/\/+$/, "");
+  const { display, windows } = path;
+  if (display === "/") return "/";
+  if (windows && /^[A-Za-z]:\/$/.test(display)) return display;
+  const trimmed = display.replace(/\/+$/, "");
   const index = trimmed.lastIndexOf("/");
   const label = index >= 0 ? trimmed.slice(index + 1) : trimmed;
   return label || "unknown";

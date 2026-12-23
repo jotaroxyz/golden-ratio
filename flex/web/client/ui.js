@@ -60,6 +60,10 @@ export function createUi(env, store) {
 	let pages = /** @type {DashboardPage[]} */ ([]);
 	/** @type {(index: number) => void} */
 	let onPageActivate = () => {};
+	/** @type {((index: number) => void)[]} */
+	const pageChangeListeners = [];
+	/** @param {(index: number) => void} listener */
+	const onPageChange = (listener) => { pageChangeListeners.push(listener); };
 	const reducedMotion = env.window.matchMedia("(prefers-reduced-motion: reduce)");
 	for (const radio of chartTypeRadios) radio.checked = radio.value === store.chartType;
 	store.lastTarget = $("details");
@@ -342,8 +346,13 @@ export function createUi(env, store) {
 		} else {
 			settlePageVisibility();
 		}
-		for (const tab of pageTabs) tab.setAttribute("aria-selected", String(Number(tab.dataset.pageTab) === store.currentPage));
+		for (const tab of pageTabs) {
+			if (Number(tab.dataset.pageTab) === store.currentPage) tab.setAttribute("aria-current", "page");
+			else if (typeof tab.removeAttribute === "function") tab.removeAttribute("aria-current");
+			else tab.setAttribute("aria-current", "false");
+		}
 		if (store.initialLoaded) onPageActivate(store.currentPage);
+		for (const listener of pageChangeListeners) listener(store.currentPage);
 		syncInk(pageTabsNav, pageTabs[store.currentPage] ?? null, animate);
 		syncPageInks(false);
 		const hash = animate ? pages[store.currentPage]?.hash : "";
@@ -379,7 +388,6 @@ export function createUi(env, store) {
 			tab.type = "button";
 			const view = doc.getElementById(page.viewId);
 			tab.dataset.pageTab = String(index);
-			tab.setAttribute("aria-selected", "false");
 			tab.append(el("span", "tab-num", String(index + 1).padStart(2, "0")), el("span", "", page.label));
 			tab.addEventListener("click", () => applyPage(index, true));
 			pageTabsNav?.append(tab);
@@ -458,7 +466,7 @@ export function createUi(env, store) {
 
 	return {
 		$, el, node, fields, fieldOf, editables, targets, radios, sourceRadios, chartTypeRadios, breakdownRadios, sessionBreakdownRadios, reducedMotion, breakdownColumns,
-		meterCell, emptyRow, headerRow, recCards, periodCard, paintPeriod, segmentLegend, syncInk, syncSegInk, syncAllInks, applyPage, configurePages,
+		meterCell, emptyRow, headerRow, recCards, periodCard, paintPeriod, segmentLegend, syncInk, syncSegInk, syncAllInks, applyPage, configurePages, onPageChange,
 		setBar, edit, substitute, updateHero, flush, onRadios, onSeg, renderChrome,
 	};
 }

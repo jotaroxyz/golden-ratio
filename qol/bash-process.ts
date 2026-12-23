@@ -16,6 +16,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createShellOutput, withShellOutput } from "./output.ts";
 import { MAX_TIMEOUT_MS } from "./shell-args.ts";
+import { singleLine } from "../tui/text.ts";
 
 const TIMING = { exitOutputGraceMs: 100, sigintGraceMs: 2000, pollIntervalMs: 50, maxPollIntervalMs: 250 } as const;
 const JOB_MARKER_ENV = "GOLDEN_RATIO_BASH_JOB";
@@ -211,6 +212,11 @@ interface LiveMember {
   startTime: string;
   command?: string;
 }
+interface RetainedProcess {
+  pid: number;
+  startTime: string;
+  pgid: number;
+}
 
 function anchorFor(member: JobMember | { pid: number; startTime: string; command?: string }): Anchor {
   return { pid: member.pid, startTime: member.startTime, ...(member.command === undefined ? {} : { command: member.command }) };
@@ -365,7 +371,7 @@ export function registerJobsCommand(pi: ExtensionAPI, jobs: BackgroundJobs): voi
       const tokens = args.trim().split(/\s+/).filter(Boolean);
       if (tokens.length === 0) {
         const lines = jobs.list().flatMap((job) => job.members.map((member) => {
-          const line = (member.command ?? job.command).replace(/\s+/g, " ").trim();
+          const line = singleLine(member.command ?? job.command);
           return `  ${member.pid} ${line.length > 160 ? `${line.slice(0, 159)}…` : line}`;
         }));
         ctx.ui.notify(
@@ -379,7 +385,7 @@ export function registerJobsCommand(pi: ExtensionAPI, jobs: BackgroundJobs): voi
         ctx.ui.notify(killed === 0 ? "no background jobs" : `killed ${killed} background process${killed === 1 ? "" : "es"}`, "info");
       } else {
         const pid = Number(tokens[1]);
-        if (!Number.isSafeInteger(pid) || pid <= 0) ctx.ui.notify(`invalid pid: ${tokens[1]}`, "warning");
+        if (!Number.isSafeInteger(pid) || pid <= 0) ctx.ui.notify(`invalid pid: ${singleLine(tokens[1])}`, "warning");
         else {
           const killed = jobs.kill(pid);
           ctx.ui.notify(
@@ -649,12 +655,20 @@ async function collectTargets(
   marker: string,
   excludePid: number | undefined,
   minStartTime: string | undefined,
+  retained: ReadonlyMap<number, RetainedProcess> | undefined,
 ): Promise<ProcessEntry[]> {
   const selected = new Map<number, ProcessEntry>();
   if (shellPid !== undefined) {
     for (const entry of entries) {
       if (entry.pid === excludePid) continue;
       if (entry.stat.session === shellPid && isLive(entry.stat.state)) selected.set(entry.pid, entry);
+    }
+  }
+  if (retained !== undefined) {
+    for (const entry of entries) {
+      if (entry.pid === excludePid || selected.has(entry.pid) || !isLive(entry.stat.state)) continue;
+      const target = retained.get(entry.pid);
+      if (target !== undefined && target.startTime === entry.stat.startTime) selected.set(entry.pid, entry);
     }
   }
   const candidates = entries.filter((entry) =>
@@ -672,16 +686,23 @@ async function killSessionTree(
   shellStartTime: string | undefined,
   marker: string,
   fallbackGroupPid: number,
+  retained: ReadonlyMap<number, RetainedProcess> | undefined,
 ): Promise<void> {
   const deadline = Date.now() + 1500;
   while (Date.now() < deadline) {
     const entries = await processListAsync();
     if (entries === undefined) {
       for (const group of fallbackGroups(shellPid, [shellPid, fallbackGroupPid])) killQuietly(-group, "SIGKILL");
+      for (const target of retained?.values() ?? []) {
+        const stat = readProcessStat(target.pid);
+        if (stat === undefined || stat.startTime !== target.startTime || !isLive(stat.state)) continue;
+        if (target.pgid > 0 && target.pgid === stat.pgrp) killQuietly(-target.pgid, "SIGKILL");
+        killQuietly(target.pid, "SIGKILL");
+      }
       killQuietly(shellPid, "SIGKILL");
       return;
     }
-    const targets = await collectTargets(entries, shellPid, marker, undefined, shellStartTime);
+    const targets = await collectTargets(entries, shellPid, marker, undefined, shellStartTime, retained);
     if (targets.length === 0) return;
     const verified = await Promise.all(targets.map(({ pid, stat }) =>
       isSameLiveProcessAsync(pid, stat.pgrp, stat.startTime)));
@@ -774,6 +795,7 @@ export function createBashqolOperations(
       const spawnStartTime = spawnPid === undefined ? undefined : readProcessStat(spawnPid)?.startTime;
       const trackedByHost = new Set<number>();
       const dynamicHostGroups = new Set<number>();
+      const retainedDescendants = new Map<number, RetainedProcess>();
       const trackHost = (pid: number) => {
         if (!trackedByHost.has(pid)) {
           trackedByHost.add(pid);
@@ -785,15 +807,36 @@ export function createBashqolOperations(
       const refreshHostGroups = () => {
         if (process.platform !== "linux" || session.shellPid === undefined) return;
         const groups = new Set<number>();
-        const shellStat = readProcessStat(session.shellPid);
-        if (shellStat !== undefined && isLive(shellStat.state) && shellStat.tpgid > 0 && shellStat.tpgid !== session.shellPid) {
+        const shellPid = session.shellPid;
+        const shellStat = readProcessStat(shellPid);
+        if (shellStat !== undefined && isLive(shellStat.state) && shellStat.tpgid > 0 && shellStat.tpgid !== shellPid) {
           groups.add(shellStat.tpgid);
         }
-        const children = readProcResult(`/proc/${session.shellPid}/task/${session.shellPid}/children`);
-        for (const token of (children.ok ? children.text ?? "" : "").trim().split(/\s+/)) {
-          if (!token) continue;
-          const stat = readProcessStat(Number(token));
-          if (stat !== undefined && isLive(stat.state) && stat.pgrp > 0 && stat.pgrp !== session.shellPid) groups.add(stat.pgrp);
+        const seen = new Set<number>([shellPid]);
+        let frontier = [shellPid];
+        for (let depth = 0; frontier.length > 0 && depth < 64; depth++) {
+          const next: number[] = [];
+          for (const parent of frontier) {
+            for (const child of childPids(parent)) {
+              if (seen.has(child)) continue;
+              seen.add(child);
+              const stat = readProcessStat(child);
+              if (stat === undefined || !isLive(stat.state)) continue;
+              retainedDescendants.set(child, { pid: child, startTime: stat.startTime, pgid: stat.pgrp });
+              if (stat.pgrp > 0 && stat.pgrp !== shellPid) groups.add(stat.pgrp);
+              next.push(child);
+            }
+          }
+          frontier = next;
+        }
+        for (const [pid, target] of retainedDescendants) {
+          const stat = readProcessStat(pid);
+          if (stat === undefined || !isLive(stat.state) || stat.startTime !== target.startTime) {
+            retainedDescendants.delete(pid);
+            continue;
+          }
+          if (target.pgid !== stat.pgrp) retainedDescendants.set(pid, { pid, startTime: target.startTime, pgid: stat.pgrp });
+          if (stat.pgrp > 0 && stat.pgrp !== shellPid) groups.add(stat.pgrp);
         }
         for (const group of groups) {
           if (!trackedByHost.has(group)) {
@@ -918,6 +961,7 @@ export function createBashqolOperations(
               pidReady,
               sleep(200).then(() => session.shellPid),
             ]) ?? session.shellPid;
+            refreshHostGroups();
             if (shellPid === undefined) {
               if (spawnPid !== undefined) await killTreeFromRoot(spawnPid, marker, spawnStartTime);
               return new Set<number>();
@@ -938,13 +982,14 @@ export function createBashqolOperations(
         if (abortState.started) return;
         abortState.started = true;
         abortState.termination = (async () => {
+          refreshHostGroups();
           const shellPid = session.shellPid;
           if (shellPid !== undefined) {
-            await killSessionTree(shellPid, session.shellStartTime, marker, spawnPid ?? shellPid);
+            await killSessionTree(shellPid, session.shellStartTime, marker, spawnPid ?? shellPid, retainedDescendants);
           } else if (spawnPid !== undefined) {
             await killTreeFromRoot(spawnPid, marker, spawnStartTime);
             if (session.shellPid !== undefined) {
-              await killSessionTree(session.shellPid, session.shellStartTime, marker, spawnPid);
+              await killSessionTree(session.shellPid, session.shellStartTime, marker, spawnPid, retainedDescendants);
             }
           }
         })();
@@ -970,7 +1015,14 @@ export function createBashqolOperations(
             // Keep host shutdown tracking active as the fallback for an unreadable process table.
             survivorScanComplete = false;
           } else {
-            const survivors = (await collectTargets(entries, session.shellPid, marker, session.shellPid, session.shellStartTime))
+            const survivors = (await collectTargets(
+              entries,
+              session.shellPid,
+              marker,
+              session.shellPid,
+              session.shellStartTime,
+              retainedDescendants,
+            ))
               .filter(({ pid, stat }) =>
                 isLive(stat.state) && stat.pgrp > 0 && !killedGroups.has(stat.pgrp) && pid !== session.shellPid);
             const commands = await Promise.all(survivors.map(({ pid }) => readCommandAsync(pid)));

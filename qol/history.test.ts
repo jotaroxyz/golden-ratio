@@ -439,3 +439,37 @@ test("cleanup restores inherited and existing own methods idempotently and leave
     else Reflect.deleteProperty(prototype, "handleInput");
   }
 });
+
+test("journal seeding appends older entries behind hydrated editor history", (t) => {
+  const f = fixture(t, '"older journal prompt"\n');
+  const prototype = InteractiveMode.prototype;
+  const original = Object.getOwnPropertyDescriptor(prototype, "renderSessionEntries");
+  assert.ok(original);
+  const render = function (
+    this: { editor: { addToHistory(text: string): void } },
+    _entries: unknown,
+    options?: { populateHistory?: boolean },
+  ) {
+    if (options?.populateHistory) this.editor.addToHistory("hydrated current prompt");
+  };
+  Object.defineProperty(prototype, "renderSessionEntries", { ...original, value: render });
+  let stop: (() => void) | undefined;
+  try {
+    stop = f.install();
+    const input = editors.CustomEditor();
+    const patchedRender = (prototype as unknown as Record<string, unknown>).renderSessionEntries as (
+      this: { editor: CustomEditor },
+      entries: unknown[],
+      options: { populateHistory: boolean },
+    ) => void;
+    patchedRender.call({ editor: input }, [], { populateHistory: true });
+    assert.equal(press(input, up), "hydrated current prompt");
+    assert.equal(press(input, up), "older journal prompt");
+    assert.equal(press(input, down), "hydrated current prompt");
+    assert.equal(readFileSync(f.path, "utf8"), '"older journal prompt"\n');
+    assert.deepEqual(f.errors, []);
+  } finally {
+    stop?.();
+    Object.defineProperty(prototype, "renderSessionEntries", original);
+  }
+});

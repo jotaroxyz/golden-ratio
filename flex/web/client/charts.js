@@ -8,7 +8,7 @@ const [BAR_ZERO_RATIO, RH_ZERO_RATIO] = [2 / 151, 2 / 111];
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WEEKDAY_ORDER = /** @type {readonly (readonly [number, string])[]} */ ([[1, "Mon"], [2, "Tue"], [3, "Wed"], [4, "Thu"], [5, "Fri"], [6, "Sat"], [0, "Sun"]]);
 
-/** @typedef {{ chart: HTMLElement; svg: SVGSVGElement; area: SVGPathElement; line: SVGPathElement; overlay: HTMLElement; crosshair: HTMLElement; dotAccent: HTMLElement; hits: HTMLElement; hitsN: number; focus: (index: number) => void; defaultIdx: number; series: ChartPoint[] | null; n: number }} CumulativeState */
+/** @typedef {{ chart: HTMLElement; svg: SVGSVGElement; area: SVGPathElement; line: SVGPathElement; overlay: HTMLElement; crosshair: HTMLElement; dotAccent: HTMLElement; hits: HTMLElement; hitsN: number; focus: (index: number) => void; defaultIdx: number; activeIdx: number; series: ChartPoint[] | null; n: number }} CumulativeState */
 
 /** @param {number} n */
 const pad2 = (n) => String(n).padStart(2, "0");
@@ -25,9 +25,11 @@ export function createCharts(ctx) {
 	let barsSeries = /** @type {ChartPoint[] | null} */ (null);
 	let barsDensity = "";
 	let barsMaxVal = 0;
+	let barActiveIdx = 0;
+	let barDefaultIdx = 0;
 	/** @type {CumulativeState | null} */
 	let cumulative = null;
-	/** @type {{ scroll: HTMLElement; cellBox: HTMLElement; dates: string[]; days: ReadoutPoint[]; slotDays: number[]; cellNodes: (HTMLElement | null)[]; totals: number[]; costs: number[]; maxVal: number } | null} */
+	/** @type {{ scroll: HTMLElement; cellBox: HTMLElement; dates: string[]; days: ReadoutPoint[]; slotDays: number[]; cellNodes: (HTMLElement | null)[]; totals: number[]; costs: number[]; maxVal: number; activeDay: number } | null} */
 	let heatmapView = null;
 	/** @type {HTMLElement | null} */
 	let heatmapScale = null;
@@ -37,12 +39,16 @@ export function createCharts(ctx) {
 	let mixItems = [];
 	let recordsSignature = "";
 	let ledgerSignature = "";
-	/** @type {{ period: string; points: ChartPoint[] } | null} */
+	/** @type {{ period: string; nowHour: number; points: ChartPoint[] } | null} */
 	let seriesCache = null;
 	/** @type {WeakMap<HTMLElement, string>} */
 	const rhythmReadouts = new WeakMap();
 	let rhythmDefaultReadout = () => {};
 	let rhythmSignature = "";
+	let rhythmHourIdx = 0;
+	let rhythmHourDefault = 0;
+	let rhythmRowIdx = 0;
+	let rhythmRowDefault = 0;
 	const rangeMeta = () => rangeForPeriod(store.activePeriod);
 
 	/** @template {keyof SVGElementTagNameMap} Tag @param {Tag} tag @param {Record<string, string | number>} [attrs] */
@@ -67,18 +73,29 @@ export function createCharts(ctx) {
 	/** @template {{ total: number }} T @param {T[]} list @returns {T | undefined} */
 	const peakOf = (list) => list.reduce((best, point) => (num(point.total) > num(best?.total) ? point : best), /** @type {T | undefined} */ (list[0]));
 
+	const mixMeasurable = () => {
+		if (env.document.hidden || store.currentPage !== 0) return false;
+		const view = $("page-usage");
+		return !view.inert && view.getAttribute("aria-hidden") !== "true";
+	};
+
 	/** @param {boolean} [animate] */
 	const renderMix = (animate = false) => {
 		const stats = store.panel?.stats;
 		if (!stats) return;
+		if (!mixMeasurable()) return;
 		const entry = periodDefinition(store.activePeriod);
 		const totals = stats.periods[entry.key] || stats.periods.allTime;
 		const periodSessions = stats.sessionsByPeriod?.[entry.key] ?? stats.sessions;
 		const mix = mixBreakdown(totals);
 		const values = mix.map((item) => item.value);
 		const [bar, grid] = [$("mix-bar"), $("mix-grid")];
-		if (mixBarWidth === null) mixBarWidth = bar.clientWidth;
-		const barW = mixBarWidth || 1;
+		if (mixBarWidth === null || mixBarWidth <= 0) {
+			const width = bar.clientWidth;
+			if (!(width > 0)) return;
+			mixBarWidth = width;
+		}
+		const barW = mixBarWidth;
 		const signature = `${entry.key}\u0000${entry.label}\u0000${periodSessions}\u0000${values.join(",")}\u0000${barW}`;
 		if (mixSignature === signature && bar.classList.contains("ready") && bar.children.length === mix.length
 			&& grid.children.length === mix.length && mixItems.length === mix.length) return;
@@ -190,6 +207,13 @@ export function createCharts(ctx) {
 			: "";
 	};
 
+	/** @param {ChartPoint} point */
+	const barLabel = (point) => `${point.label} · ${full(point.total)} tokens · ${cost(point.cost)}`;
+
+	/** @param {ReadoutPoint} day */
+	const heatCellLabel = (day) =>
+		`${day.date} · ${full(day.total)} tokens · ${cost(day.cost)} · ${full(day.messages)} ${num(day.messages) === 1 ? "message" : "messages"}`;
+
 	/** @param {boolean} [animate] */
 	const renderLedger = (animate = false) => {
 		const stats = store.panel?.stats;
@@ -239,26 +263,45 @@ export function createCharts(ctx) {
 		const stats = store.panel?.stats;
 		if (!stats) return [];
 		const period = store.activePeriod;
+		const nowHour = new Date(Date.now()).getHours();
+		const cache = seriesCache;
 
 		if (period === "today") {
 			const hrs = /** @type {{ hour: number; total: number; cost: number; messages: number }[]} */ (Array.isArray(stats.todayHours) && stats.todayHours.length === 24
 				? stats.todayHours : Array.from({ length: 24 }, (_, hour) => ({ hour, total: 0, cost: 0, messages: 0 })));
-			const nowHour = new Date().getHours();
-			return hrs.map((h) => ({ label: `${pad2(h.hour)}:00`, date: `${pad2(h.hour)}:00`, total: num(h.total),
+			if (cache && cache.period === period && cache.nowHour === nowHour && cache.points.length === hrs.length) {
+				let same = true;
+				for (let i = 0; i < hrs.length; i++) {
+					const [h, point] = [hrs[i], cache.points[i]];
+					const label = `${pad2(h?.hour ?? i)}:00`;
+					const current = h?.hour === nowHour;
+					if (!h || !point || point.label !== label || point.date !== label || num(h.total) !== num(point.total)
+						|| (Number(h.cost) || 0) !== (Number(point.cost) || 0) || num(h.messages) !== num(point.messages)
+						|| Boolean(point.current) !== current) {
+						same = false;
+						break;
+					}
+				}
+				if (same) return cache.points;
+			}
+			const points = hrs.map((h) => ({ label: `${pad2(h.hour)}:00`, date: `${pad2(h.hour)}:00`, total: num(h.total),
 				cost: Number(h.cost) || 0, messages: num(h.messages), current: h.hour === nowHour }));
+			seriesCache = { period, nowHour, points };
+			return points;
 		}
 
 		const recent = stats.recentDays || [];
 		const days = period === "week" ? recent.slice(-7)
 			: period === "allTime" ? (stats.allDays?.length ? stats.allDays : (stats.yearDays?.length ? stats.yearDays : recent))
 			: recent;
-		const cache = seriesCache;
-		if (cache && cache.period === period && cache.points.length === days.length) {
+		if (cache && cache.period === period && cache.nowHour === nowHour && cache.points.length === days.length) {
 			let same = true;
 			for (let i = 0; i < days.length; i++) {
 				const [day, point] = [days[i], cache.points[i]];
+				const current = i === days.length - 1;
 				if (!day || !point || day.date !== point.date || num(day.total) !== num(point.total)
-					|| (Number(day.cost) || 0) !== (Number(point.cost) || 0) || num(day.messages) !== num(point.messages)) {
+					|| (Number(day.cost) || 0) !== (Number(point.cost) || 0) || num(day.messages) !== num(point.messages)
+					|| Boolean(point.current) !== current) {
 					same = false;
 					break;
 				}
@@ -266,8 +309,22 @@ export function createCharts(ctx) {
 			if (same) return cache.points;
 		}
 		const points = days.map((d, i) => ({ ...d, label: d.date, current: i === days.length - 1 }));
-		seriesCache = { period, points };
+		seriesCache = { period, nowHour, points };
 		return points;
+	};
+
+	const setBarTabindex = () => {
+		barEntries.forEach((entry, i) => entry.node.setAttribute("tabindex", i === barActiveIdx ? "0" : "-1"));
+	};
+
+	/** @param {number} index */
+	const focusBar = (index) => {
+		const entry = barEntries[index];
+		if (!entry) return;
+		barActiveIdx = index;
+		setBarTabindex();
+		setReadout(entry.point);
+		entry.node.focus?.();
 	};
 
 	/** @param {HTMLElement} chart @param {ChartPoint[]} series @param {boolean} animate */
@@ -284,6 +341,12 @@ export function createCharts(ctx) {
 		}
 		const className = `chart chart-bars${density}${shouldAnimate ? " ready" : ""}`;
 		if (chart.className !== className) chart.className = className;
+		const previousDefault = barDefaultIdx;
+		const previousCount = barEntries.length;
+		const currentIdx = series.findIndex((point) => point.current);
+		const defaultIdx = currentIdx >= 0 ? currentIdx : Math.max(0, series.length - 1);
+		if (previousCount !== series.length || barActiveIdx >= series.length || barActiveIdx === previousDefault) barActiveIdx = defaultIdx;
+		barDefaultIdx = defaultIdx;
 		for (const entry of barEntries.splice(series.length)) entry.node.remove();
 		const entering = series.length > barEntries.length;
 		const maxChanged = maxVal !== barsMaxVal;
@@ -294,14 +357,37 @@ export function createCharts(ctx) {
 				const [barNode, fill] = [el("div", "bar"), el("i")];
 				fill.style.transform = `scaleY(${BAR_ZERO_RATIO.toFixed(5)})`;
 				barNode.append(fill);
-				barNode.setAttribute("aria-hidden", "true");
+				barNode.setAttribute("role", "img");
+				barNode.setAttribute("tabindex", "-1");
+				barNode.setAttribute("aria-label", barLabel(point));
 				entry = { node: barNode, fill, point };
-				barNode.title = `${point.label} · ${full(point.total)} tokens · ${cost(point.cost)}`;
+				barNode.title = barLabel(point);
 				barNode.classList.toggle("zero", num(point.total) <= 0);
 				barNode.classList.toggle("today", point.current);
 				const current = entry;
 				barNode.addEventListener("pointerenter", () => setReadout(current.point));
 				barNode.addEventListener("pointerleave", () => setReadout(barDefaultPoint));
+				barNode.addEventListener("focus", () => {
+					const index = barEntries.indexOf(current);
+					if (index >= 0) {
+						barActiveIdx = index;
+						setBarTabindex();
+					}
+					setReadout(current.point);
+				});
+				barNode.addEventListener("blur", () => setReadout(barDefaultPoint));
+				barNode.addEventListener("keydown", (event) => {
+					const index = barEntries.indexOf(current);
+					if (index < 0) return;
+					let next = index;
+					if (event.key === "ArrowLeft") next = Math.max(0, index - 1);
+					else if (event.key === "ArrowRight") next = Math.min(barEntries.length - 1, index + 1);
+					else if (event.key === "Home") next = 0;
+					else if (event.key === "End") next = barEntries.length - 1;
+					else return;
+					event.preventDefault?.();
+					focusBar(next);
+				});
 				chart.append(barNode);
 				barEntries.push(entry);
 			} else {
@@ -310,13 +396,16 @@ export function createCharts(ctx) {
 				const wasZero = num(previous.total) <= 0;
 				const isZero = num(point.total) <= 0;
 				if (previous.label !== point.label || num(previous.total) !== num(point.total) || (Number(previous.cost) || 0) !== (Number(point.cost) || 0)) {
-					entry.node.title = `${point.label} · ${full(point.total)} tokens · ${cost(point.cost)}`;
+					const label = barLabel(point);
+					entry.node.title = label;
+					entry.node.setAttribute("aria-label", label);
 				}
 				if (wasZero !== isZero) entry.node.classList.toggle("zero", isZero);
 				if (Boolean(previous.current) !== Boolean(point.current)) entry.node.classList.toggle("today", point.current);
 			}
 		});
 
+		setBarTabindex();
 		if (shouldAnimate && entering) void chart.offsetWidth;
 		for (const entry of barEntries) {
 			const next = `scaleY(${(num(entry.point.total) > 0 ? Math.max(0.02, num(entry.point.total) / maxVal) : BAR_ZERO_RATIO).toFixed(5)})`;
@@ -356,10 +445,18 @@ export function createCharts(ctx) {
 		chart.append(svg, overlay, hits);
 		const state = /** @type {CumulativeState} */ ({
 			chart, svg, area, line, overlay, crosshair, dotAccent, hits, hitsN: 0,
-			focus: () => {}, defaultIdx: 0, series: null, n: 0,
+			focus: () => {}, defaultIdx: 0, activeIdx: 0, series: null, n: 0,
 		});
 		hits.addEventListener("pointerleave", () => state.focus(state.defaultIdx));
 		return state;
+	};
+
+	/** @param {CumulativeState} state @param {number} activeIdx */
+	const setCumulativeTabindex = (state, activeIdx) => {
+		for (let i = 0; i < state.hits.children.length; i++) {
+			const hit = state.hits.children.item(i);
+			if (hit) hit.setAttribute("tabindex", i === activeIdx ? "0" : "-1");
+		}
 	};
 
 	/** @param {CumulativeState} state @param {number} n */
@@ -369,7 +466,26 @@ export function createCharts(ctx) {
 		state.hits.replaceChildren();
 		for (let i = 0; i < n; i++) {
 			const hit = el("div", "svg-hit");
+			hit.setAttribute("role", "img");
+			hit.setAttribute("tabindex", "0");
 			hit.addEventListener("pointerenter", () => state.focus(i));
+			hit.addEventListener("focus", () => {
+				state.activeIdx = i;
+				setCumulativeTabindex(state, i);
+				state.focus(i);
+			});
+			hit.addEventListener("blur", () => state.focus(state.defaultIdx));
+			hit.addEventListener("keydown", (event) => {
+				let next = i;
+				if (event.key === "ArrowLeft") next = Math.max(0, i - 1);
+				else if (event.key === "ArrowRight") next = Math.min(n - 1, i + 1);
+				else if (event.key === "Home") next = 0;
+				else if (event.key === "End") next = n - 1;
+				else return;
+				event.preventDefault?.();
+				const target = /** @type {HTMLElement | null} */ (state.hits.children.item(next));
+				target?.focus();
+			});
 			state.hits.append(hit);
 		}
 	};
@@ -423,19 +539,33 @@ export function createCharts(ctx) {
 		const curIdx = series.findIndex((d) => d.current);
 		const defaultIdx = curIdx >= 0 ? curIdx : n - 1;
 		/** @param {number} i */
+		const cumulativeText = (i) => {
+			const [point, cumulativeValue] = [series[i], cumVals[i]];
+			if (!point || cumulativeValue === undefined) return "";
+			return `${point.label} · ${compact(cumulativeValue)} cumulative (+${compact(stepVals[i])})`;
+		};
+		/** @param {number} i */
 		const focusIndex = (i) => {
 			const [point, cumulativeValue] = [series[i], cumVals[i]];
 			if (!point || cumulativeValue === undefined) return;
 			const xPct = `${(xRatioAt(i) * 100).toFixed(3)}%`;
 			Object.assign(current.crosshair.style, { left: xPct });
 			Object.assign(current.dotAccent.style, { left: xPct, top: `${((yAt(cumulativeValue) / H) * 100).toFixed(3)}%` });
-			$("chart-readout").textContent = `${point.label} · ${compact(cumulativeValue)} cumulative (+${compact(stepVals[i])})`;
+			$("chart-readout").textContent = cumulativeText(i);
 		};
+		const previousDefault = current.defaultIdx;
+		const countChanged = current.n !== n;
 		current.focus = focusIndex;
 		current.defaultIdx = defaultIdx;
+		if (countChanged || current.activeIdx >= n || current.activeIdx === previousDefault) current.activeIdx = defaultIdx;
 		current.series = series;
 		current.n = n;
 		syncCumulativeHits(current, n);
+		for (let i = 0; i < current.hits.children.length; i++) {
+			const hit = /** @type {HTMLElement | null} */ (current.hits.children.item(i));
+			if (hit) hit.setAttribute("aria-label", cumulativeText(i));
+		}
+		setCumulativeTabindex(current, current.activeIdx);
 
 		if (animate) {
 			current.svg.classList.remove("reveal");
@@ -455,6 +585,19 @@ export function createCharts(ctx) {
 		const unitLabel = meta.unit === "hour" ? "hours" : "days";
 		$("chart-summary").textContent = running > 0 ? `${meta.margin} total ${compact(running)} · ${active}/${n} active ${unitLabel}` : meta.empty;
 		chart.setAttribute("aria-label", `cumulative tokens for ${meta.margin}, ${full(running)} tokens total`);
+	};
+
+	/** @param {{ cellNodes: (HTMLElement | null)[]; slotDays: number[]; activeDay: number; days: ReadoutPoint[] }} view @param {number} dayIndex @param {boolean} [moveFocus] */
+	const focusHeatDay = (view, dayIndex, moveFocus = true) => {
+		const slot = view.slotDays.indexOf(dayIndex);
+		const sq = slot >= 0 ? view.cellNodes[slot] : null;
+		if (!sq) return;
+		view.activeDay = dayIndex;
+		view.cellNodes.forEach((cell, index) => {
+			if (cell) cell.setAttribute("tabindex", index === slot ? "0" : "-1");
+		});
+		setReadout(view.days[dayIndex]);
+		if (moveFocus) sq.focus?.();
 	};
 
 	/** @returns {HTMLElement} */
@@ -536,7 +679,9 @@ export function createCharts(ctx) {
 			const costs = /** @type {number[]} */ (new Array(days.length).fill(0));
 			slots.forEach((entry) => {
 				if (!entry) {
-					cellBox.append(el("div", "hm-sq empty"));
+					const empty = el("div", "hm-sq empty");
+					empty.setAttribute("aria-hidden", "true");
+					cellBox.append(empty);
 					slotDays.push(-1);
 					cellNodes.push(null);
 					return;
@@ -545,6 +690,9 @@ export function createCharts(ctx) {
 				const val = num(day.total);
 				const dayCost = Number(day.cost) || 0;
 				const sq = Object.assign(el("div", "hm-sq"), { title: `${day.date} · ${full(day.total)} tokens · ${cost(day.cost)}` });
+				sq.setAttribute("role", "img");
+				sq.setAttribute("tabindex", index === days.length - 1 ? "0" : "-1");
+				sq.setAttribute("aria-label", heatCellLabel(day));
 				sq.dataset.level = String(heatmapLevel(val, maxVal));
 				sq.dataset.day = String(index);
 				if (index === days.length - 1) sq.classList.add("today");
@@ -559,16 +707,44 @@ export function createCharts(ctx) {
 			wrap.append(scroll);
 			const created = {
 				scroll, cellBox, dates: days.map((day) => day.date), days, slotDays, cellNodes, totals, costs, maxVal,
+				activeDay: days.length - 1,
 			};
-			/** @param {Event} event @returns {ReadoutPoint | null} */
-			const dayFromEvent = (event) => {
-				const target = /** @type {HTMLElement | null} */ (event.target);
-				const sq = /** @type {HTMLElement | null} */ (target?.closest(".hm-sq") ?? null);
+			/** @param {HTMLElement | null} sq @returns {ReadoutPoint | null} */
+			const dayFromNode = (sq) => {
 				const idx = sq?.dataset.day;
 				if (idx === undefined) return null;
 				return created.days[Number(idx)] ?? null;
 			};
+			/** @param {Event} event @returns {ReadoutPoint | null} */
+			const dayFromEvent = (event) => {
+				const target = /** @type {HTMLElement | null} */ (event.target);
+				return dayFromNode(/** @type {HTMLElement | null} */ (target?.closest(".hm-sq") ?? null));
+			};
 			const lastDay = () => created.days[created.days.length - 1] ?? null;
+			for (let slot = 0; slot < created.cellNodes.length; slot++) {
+				const sq = created.cellNodes[slot];
+				if (!sq) continue;
+				sq.addEventListener("focus", () => {
+					const idx = sq.dataset.day;
+					if (idx === undefined) setReadout(lastDay() ?? undefined);
+					else focusHeatDay(created, Number(idx), false);
+				});
+				sq.addEventListener("blur", () => setReadout(lastDay() ?? undefined));
+				sq.addEventListener("keydown", (event) => {
+					let target = -1;
+					if (event.key === "ArrowLeft") target = slot - 7;
+					else if (event.key === "ArrowRight") target = slot + 7;
+					else if (event.key === "ArrowUp") target = slot % 7 === 0 ? -1 : slot - 1;
+					else if (event.key === "ArrowDown") target = slot % 7 === 6 ? -1 : slot + 1;
+					else if (event.key === "Home") target = created.slotDays.findIndex((day) => day >= 0);
+					else if (event.key === "End") target = created.slotDays.findLastIndex((day) => day >= 0);
+					else return;
+					event.preventDefault?.();
+					const nextDay = target >= 0 && target < created.slotDays.length ? created.slotDays[target] : undefined;
+					if (nextDay === undefined || nextDay < 0) return;
+					focusHeatDay(created, nextDay);
+				});
+			}
 			cellBox.addEventListener("pointerover", (event) => setReadout(dayFromEvent(event) ?? lastDay() ?? undefined));
 			cellBox.addEventListener("pointerout", (event) => {
 				const next = /** @type {Node | null} */ (event.relatedTarget);
@@ -592,6 +768,7 @@ export function createCharts(ctx) {
 					|| day.label !== oldDay?.label || num(day.messages) !== num(oldDay?.messages);
 				if (changed) {
 					sq.title = `${day.date} · ${full(day.total)} tokens · ${cost(day.cost)}`;
+					sq.setAttribute("aria-label", heatCellLabel(day));
 					view.totals[dayIndex] = val;
 					view.costs[dayIndex] = dayCost;
 				}
@@ -602,6 +779,10 @@ export function createCharts(ctx) {
 			}
 			view.days = days;
 			view.maxVal = maxVal;
+			if (view.activeDay < 0 || view.activeDay >= days.length) view.activeDay = days.length - 1;
+			view.cellNodes.forEach((cell, slot) => {
+				if (cell) cell.setAttribute("tabindex", view.slotDays[slot] === view.activeDay ? "0" : "-1");
+			});
 		}
 
 		const scale = ensureHeatmapScale();
@@ -623,6 +804,19 @@ export function createCharts(ctx) {
 		if (summaryNode.textContent !== summary) summaryNode.textContent = summary;
 		const axisRight = $("axis-right");
 		if (axisRight.textContent !== "today") axisRight.textContent = "today";
+	};
+
+	/** @param {"hour" | "row"} group @param {number} index @param {boolean} [moveFocus] */
+	const focusRhythmItem = (group, index, moveFocus = true) => {
+		const wrap = $("rhythm-wrap");
+		const items = /** @type {HTMLElement[]} */ ([...wrap.querySelectorAll(group === "hour" ? "div.rh-bar" : "div.rd-row")]);
+		const item = items[index];
+		if (!item) return;
+		if (group === "hour") rhythmHourIdx = index;
+		else rhythmRowIdx = index;
+		items.forEach((node, i) => node.setAttribute("tabindex", i === index ? "0" : "-1"));
+		$("chart-readout").textContent = rhythmReadouts.get(item) || "";
+		if (moveFocus) item.focus?.();
 	};
 
 	/** @param {boolean} animate */
@@ -650,10 +844,31 @@ export function createCharts(ctx) {
 		rhythmSignature = signature;
 
 		const [shouldAnimate, firstBuild] = [animate && !reducedMotion.matches, !wrap.querySelector(".rhythm-grid")];
-		/** @param {HTMLElement} item */
-		const onHover = (item) => {
+		const [defaultHour, defaultRow] = [peakHour, Math.max(0, WEEKDAY_ORDER.findIndex(([idx]) => idx === peakDayIdx))];
+		const [previousHourDefault, previousRowDefault] = [rhythmHourDefault, rhythmRowDefault];
+		if (firstBuild || rhythmHourIdx === previousHourDefault || rhythmHourIdx < 0) rhythmHourIdx = defaultHour;
+		if (firstBuild || rhythmRowIdx === previousRowDefault || rhythmRowIdx < 0) rhythmRowIdx = defaultRow;
+		rhythmHourDefault = defaultHour;
+		rhythmRowDefault = defaultRow;
+		/** @param {HTMLElement} item @param {"hour" | "row"} group @param {number} index */
+		const prepareRhythmItem = (item, group, index) => {
+			item.setAttribute("role", "img");
+			item.setAttribute("tabindex", "-1");
 			item.addEventListener("pointerenter", () => ($("chart-readout").textContent = rhythmReadouts.get(item) || ""));
 			item.addEventListener("pointerleave", () => rhythmDefaultReadout());
+			item.addEventListener("focus", () => focusRhythmItem(group, index, false));
+			item.addEventListener("blur", () => rhythmDefaultReadout());
+			item.addEventListener("keydown", (event) => {
+				const total = group === "hour" ? 24 : WEEKDAY_ORDER.length;
+				let next = index;
+				if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = Math.max(0, index - 1);
+				else if (event.key === "ArrowRight" || event.key === "ArrowDown") next = Math.min(total - 1, index + 1);
+				else if (event.key === "Home") next = 0;
+				else if (event.key === "End") next = total - 1;
+				else return;
+				event.preventDefault?.();
+				focusRhythmItem(group, next);
+			});
 		};
 
 		if (firstBuild) {
@@ -664,7 +879,7 @@ export function createCharts(ctx) {
 				const [bar, fill] = [el("div", "rh-bar"), el("i")];
 				fill.style.transform = `scaleY(${RH_ZERO_RATIO.toFixed(5)})`;
 				bar.append(fill);
-				onHover(bar);
+				prepareRhythmItem(bar, "hour", h);
 				barsBox.append(bar);
 			}
 			for (const tick of ["00", "06", "12", "18", "23"]) hourAxis.append(el("span", "", tick));
@@ -672,12 +887,12 @@ export function createCharts(ctx) {
 			grid.append(hourPanel);
 
 			const [dayPanel, daysBox] = [el("div", "rhythm-panel"), el("div", "rhythm-days")];
-			WEEKDAY_ORDER.forEach(([, label]) => {
+			WEEKDAY_ORDER.forEach(([, label], orderIndex) => {
 				const [row, track, fill] = [el("div", "rd-row"), el("div", "rd-track"), el("span", "rd-fill")];
 				fill.style.transform = "scaleX(0)";
 				track.append(fill);
 				row.append(el("span", "", label), track, el("span", "rd-val", "0"));
-				onHover(row);
+				prepareRhythmItem(row, "row", orderIndex);
 				daysBox.append(row);
 			});
 			dayPanel.append(el("span", "rhythm-label", "day of week"), daysBox);
@@ -695,11 +910,14 @@ export function createCharts(ctx) {
 
 		rhBars.forEach((bar, h) => {
 			const [v, fill] = [num(hours[h]), node(bar, "i")];
+			bar.setAttribute("tabindex", h === rhythmHourIdx ? "0" : "-1");
 			bar.classList.toggle("zero", v <= 0);
 			bar.classList.toggle("peak", v > 0 && h === peakHour);
 			const pct = totalHours > 0 ? ((v / totalHours) * 100).toFixed(1) : "0.0";
+			const readout = `${pad2(h)}:00–${pad2(h)}:59 · ${compact(v)} tokens (${pct}%)`;
 			bar.title = `${pad2(h)}:00–${pad2(h)}:59 · ${full(v)} tokens (${pct}%)`;
-			rhythmReadouts.set(bar, `${pad2(h)}:00–${pad2(h)}:59 · ${compact(v)} tokens (${pct}%)`);
+			bar.setAttribute("aria-label", readout);
+			rhythmReadouts.set(bar, readout);
 			Object.assign(fill.style, {
 				transitionDelay: stagger ? `${Math.round((h / 23) * 70)}ms` : "",
 				transform: `scaleY(${(v > 0 ? Math.max(0.03, v / maxHour) : RH_ZERO_RATIO).toFixed(5)})`,
@@ -709,12 +927,15 @@ export function createCharts(ctx) {
 		WEEKDAY_ORDER.forEach(([idx, label], orderIndex) => {
 			const [v, row] = [num(weekdays[idx]), rdRows[orderIndex]];
 			if (!row) return;
+			row.setAttribute("tabindex", orderIndex === rhythmRowIdx ? "0" : "-1");
 			const fill = node(row, ".rd-fill");
 			row.classList.toggle("peak", v > 0 && idx === peakDayIdx);
 			node(row, ".rd-val").textContent = v > 0 ? compact(v) : "0";
 			const pct = totalDays > 0 ? ((v / totalDays) * 100).toFixed(1) : "0.0";
+			const readout = `${label} · ${compact(v)} tokens (${pct}%)`;
 			row.title = `${label} · ${full(v)} tokens (${pct}%)`;
-			rhythmReadouts.set(row, `${label} · ${compact(v)} tokens (${pct}%)`);
+			row.setAttribute("aria-label", readout);
+			rhythmReadouts.set(row, readout);
 			Object.assign(fill.style, { transitionDelay: stagger ? `${orderIndex * 20}ms` : "", transform: `scaleX(${(v > 0 ? Math.max(0.03, v / maxDay) : 0).toFixed(5)})` });
 		});
 
@@ -845,6 +1066,18 @@ export function createUsagePage(ctx) {
 				});
 			};
 			env.window.addEventListener("resize", relayout);
+			env.document.addEventListener("visibilitychange", () => {
+				if (env.document.hidden) return;
+				charts.invalidateMixWidth();
+				charts.renderMix(false);
+			});
+			ui.onPageChange((index) => {
+				if (index !== 0) return;
+				charts.invalidateMixWidth();
+				charts.renderMix(false);
+			});
+			const MixResizeObserver = env.window.ResizeObserver;
+			if (typeof MixResizeObserver === "function") new MixResizeObserver(relayout).observe($("mix-bar"));
 			if (env.document.fonts) env.document.fonts.ready.then(relayout);
 		},
 	};

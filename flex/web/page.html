@@ -85,9 +85,9 @@
 									<label><input type="radio" name="chartType" value="heatmap"><span>calendar</span></label>
 									<label><input type="radio" name="chartType" value="rhythm"><span>rhythm</span></label>
 								</div>
-								<span class="chart-readout" id="chart-readout"></span>
+								<span class="chart-readout" id="chart-readout" aria-live="polite" aria-atomic="true"></span>
 							</div>
-							<div class="chart-wrap" id="chart-wrap">
+							<div class="chart-wrap" id="chart-wrap" role="group" aria-label="token usage chart">
 								<div class="chart-scale" aria-hidden="true">
 									<span id="guide-max"></span>
 									<span id="guide-mid"></span>
@@ -98,11 +98,11 @@
 										<div class="chart-guide chart-guide-max"></div>
 										<div class="chart-guide chart-guide-mid"></div>
 									</div>
-									<div class="chart" id="chart" role="img" aria-label="daily token usage for the last 30 days"></div>
+									<div class="chart" id="chart" role="group" aria-label="daily token usage for the last 30 days"></div>
 								</div>
 							</div>
-							<div class="heatmap-wrap" id="heatmap-wrap" hidden></div>
-							<div class="rhythm-wrap" id="rhythm-wrap" hidden></div>
+							<div class="heatmap-wrap" id="heatmap-wrap" role="group" aria-label="daily token usage calendar" hidden></div>
+							<div class="rhythm-wrap" id="rhythm-wrap" role="group" aria-label="token usage by hour and weekday" hidden></div>
 							<div class="chart-axis" id="chart-axis">
 								<span id="axis-left">30d ago</span>
 								<span id="chart-summary"></span>
@@ -408,7 +408,7 @@
 </div>
 
 <div class="modal-backdrop" id="card-modal" hidden>
-	<div class="modal" role="dialog" aria-modal="true" aria-label="Shareable flex card">
+	<div class="modal" role="dialog" aria-modal="true" aria-label="Shareable flex card" tabindex="-1">
 		<div class="modal-head">
 			<span class="modal-title">flex card · 1200×630 png</span>
 			<button type="button" class="tbtn" id="card-close">close</button>

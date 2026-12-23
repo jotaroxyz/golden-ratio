@@ -2,11 +2,11 @@ import {spawn} from "node:child_process";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai";
 import {getSupportedThinkingLevels} from "@earendil-works/pi-ai/models";
-import {colorToHex, truncateToWidth, visibleWidth, type RgbColor, type Terminal, type TerminalColors, type TUI} from "@earendil-works/pi-tui";
+import {colorToHex, stripTerminalSequences, truncateToWidth, visibleWidth, type RgbColor, type Terminal, type TerminalColors, type TUI} from "@earendil-works/pi-tui";
 import {dockHost, dockSlots} from "../host.ts";
 import {contributeSettings, toggleSetting} from "../settings.ts";
 import {entryUsage, METRICS_ENTRY, sessionTranscriptEntries, usageCost, type SessionHeader} from "../session.ts";
-import type { SessionFactEvents, SessionFacts, SessionGuard } from "../session-facts.ts";
+import {sessionKey, type SessionFactEvents, type SessionFacts, type SessionGuard } from "../session-facts.ts";
 import {PiutifyConfigStore, parseConversationWidth, type PiutifyConfig} from "./config.ts";
 import {installConversationColumn} from "./conversation.ts";
 import {installCompactDock, sidebarWidth} from "./dock.ts";
@@ -46,9 +46,10 @@ export function footerLine(left: string, right: string, width: number): string[]
 let shimmerText: string | undefined;
 let shimmerCells: string[] = [];
 export function footerShimmer(text: string, theme: Theme, frame: number): string {
-  if (shimmerText !== text) {
-    shimmerText = text;
-    shimmerCells = Array.from(FOOTER_SEGMENTER.segment(text), ({ segment }) => segment);
+  const visible = stripTerminalSequences(text);
+  if (shimmerText !== visible) {
+    shimmerText = visible;
+    shimmerCells = Array.from(FOOTER_SEGMENTER.segment(visible), ({ segment }) => segment);
   }
   const cells = shimmerCells;
   if (!cells.length) return "";
@@ -381,7 +382,7 @@ export class SessionService {
       facts.on("session_shutdown", () => this.cleanup()),
     );
     const offCompact = attempt(() => pi.on("session_compact", (_event, ctx?: ExtensionContext) => {
-      if (!this.currentContext || (ctx !== undefined && ctx !== this.currentContext) || !facts.snapshot().tracking) return;
+      if (!this.currentContext || (ctx !== undefined && sessionKey(ctx) !== sessionKey(this.currentContext)) || !facts.snapshot().tracking) return;
       this.resetAccounting();
       this.guard(refresh);
     }), () => {});
@@ -418,8 +419,8 @@ export class SessionService {
     if (!tui || !terminalCanvas) return;
     const epoch = this.sessionEpoch;
     const applyColors = (colors: TerminalColors): void => {
-      terminalCanvas.setOriginal(colors);
       if (epoch !== this.sessionEpoch || this.activeTui !== tui || this.canvasInstance !== terminalCanvas) return;
+      terminalCanvas.setOriginal(colors);
       this.terminalReady = true;
       terminalCanvas.apply(this.getRenderTheme());
     };
@@ -547,6 +548,13 @@ export class SessionService {
     rescue(() => this.pi.appendEntry(METRICS_ENTRY, { elapsed: snapshot.elapsedMs, turns: snapshot.turns }), this.reportError);
   };
 
+  private restoreEditor(): void {
+    const ctx = this.currentContext;
+    const previous = this.previousEditor;
+    this.previousEditor = undefined;
+    if (ctx && ctx.ui.getEditorComponent() === this.editorFactory) ctx.ui.setEditorComponent(previous?.factory);
+  }
+
   private applyEditor(minimalPrompt = this.config.cached().minimalPrompt): void {
     const ctx = this.currentContext;
     if (!ctx) return;
@@ -555,8 +563,7 @@ export class SessionService {
       ctx.ui.setEditorComponent(this.editorFactory);
       this.previousEditor = { factory: current };
     } else if (!minimalPrompt && this.previousEditor) {
-      if (current === this.editorFactory) ctx.ui.setEditorComponent(this.previousEditor.factory);
-      this.previousEditor = undefined;
+      this.restoreEditor();
     }
   }
 
@@ -619,6 +626,7 @@ export class SessionService {
     Object.assign(this.timer, { cadence: undefined, animation: undefined, ticks: 0 });
     bestEfforts(this.trackerOffs.splice(0).reverse()); // teardown must still release every other resource.
     this.unfocusSidebar();
+    bestEffort(() => this.restoreEditor()); // restore the host editor while the session context is still available.
     bestEffort(() => this.sidebar?.update(undefined)); // cleanup must still release the component.
     this.sidebar = undefined;
     bestEffort(() => { this.renderTheme = this.currentContext?.ui.theme ?? this.renderTheme; }); // retain the last usable render theme.
@@ -651,6 +659,11 @@ export class SessionService {
       this.requestRender();
     };
     const setWidth = async (value: string): Promise<void> => setConversation({ conversationWidth: parseConversationWidth(value) });
+    const setPreviews = async (enabled: boolean): Promise<void> => {
+      await config.set({ toolPreviews: enabled });
+      this.invalidateTerminal();
+      this.requestRender();
+    };
     const toggle = (id: string, key: BoolKey, label: (on: boolean) => string, set?: (enabled: boolean) => Promise<void>) =>
       toggleSetting({ id, label, get: () => config.cached()[key], set: set ?? ((enabled) => config.set({ [key]: enabled })) });
     contributeSettings(pi, () => [
@@ -675,7 +688,7 @@ export class SessionService {
         await config.set({ minimalPrompt: enabled });
         this.applyEditor();
       }),
-      toggle("piutify.previews", "toolPreviews", (on) => `tool previews ${on ? "on" : "off"}`),
+      toggle("piutify.previews", "toolPreviews", (on) => `tool previews ${on ? "on" : "off"}`, setPreviews),
     ]);
     pi.registerShortcut("ctrl+shift+b", {
       description: "focus piutify sidebar",
@@ -770,7 +783,7 @@ export class SessionService {
   private transcriptEntries(ctx: ExtensionContext): readonly unknown[] {
     const manager = ctx.sessionManager as typeof ctx.sessionManager & { getHeader?: () => SessionHeader | null };
     const header = typeof manager.getHeader === "function" ? manager.getHeader() : undefined;
-    return sessionTranscriptEntries(manager.getEntries(), header);
+    return sessionTranscriptEntries(manager.getBranch(), header);
   }
 
   private transcriptCost(ctx: ExtensionContext): number {

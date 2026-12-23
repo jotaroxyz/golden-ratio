@@ -144,6 +144,14 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
       widget: DEFAULT_FLEX_CONFIG.widget,
       usage: { extraSessionDirs: ["/kept"] },
     });
+    await updateConfig("qol", () => ({ history: "no", shellEdits: 0, bashqol: null, repeatGuard: "yes", autoResume: 1 }));
+    assert.deepEqual(await readSection("qol"), {
+      history: true, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false,
+    });
+    await updateConfig("qol", () => "not-an-object" as unknown as Record<string, unknown>);
+    assert.deepEqual(await readSection("qol"), {
+      history: true, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false,
+    });
     await updateConfig("agents", () => ({ persona: 42 }));
     await assert.rejects(readSection("agents"), /agents\.persona must be a string/);
     await assert.rejects(updateSection("agents", { persona: "fixed" }), /agents\.persona must be a string/);
@@ -187,6 +195,15 @@ test("section updates validate and canonicalize object and function patches befo
     assert.deepEqual(flex, expectedFlex);
     assert.deepEqual(await readSection("flex"), expectedFlex);
     assert.deepEqual((await readConfig()).flex, expectedFlex);
+
+    const qol = await updateSection("qol", {
+      history: "no", shellEdits: 0, bashqol: null, repeatGuard: "yes", autoResume: 1,
+    } as never);
+    assert.deepEqual(qol, {
+      history: true, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false,
+    });
+    assert.deepEqual(await readSection("qol"), qol);
+    assert.deepEqual((await readConfig()).qol, qol);
 
     const first = promptConfig(["write"]);
     assert.deepEqual(await updateSection("system-prompt", { config: first }), { config: first });

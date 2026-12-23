@@ -19,7 +19,8 @@ import {
 } from "../session.ts";
 import { usePromptPipeline } from "../prompt.ts";
 import { isRecord } from "../util.ts";
-import { parseCapabilities, parsePersona, type Persona } from "./personas.ts";
+import { singleLine } from "../tui/text.ts";
+import { parsePersona, type Capabilities, type Persona } from "./personas.ts";
 import { isOwnExtension, personaToolSelection, subagentComposition, type SubagentComposition } from "./policy.ts";
 
 export { CHILD_STATE };
@@ -48,6 +49,7 @@ export interface ChildResult {
   status: ChildState["status"];
   output: string;
   sessionFile: string;
+  extensionErrors?: string[];
 }
 
 export interface Task {
@@ -169,6 +171,38 @@ function quarantineFile(file: string): void {
   renameSync(file, target);
 }
 
+const TRANSIENT_SESSION_CODES = new Set([
+  "EACCES", "EPERM", "EIO", "EMFILE", "ENFILE", "EBUSY", "ENOMEM", "ETIMEDOUT",
+  "EAGAIN", "EWOULDBLOCK", "EINTR", "ENOSPC", "ENXIO", "ESTALE", "EOVERFLOW", "EFBIG", "EROFS",
+]);
+
+function isTransientSessionError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 3 && isRecord(current); depth++) {
+    const code = current.code;
+    if (typeof code === "string" && TRANSIENT_SESSION_CODES.has(code)) return true;
+    current = current.cause;
+  }
+  return false;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function notifyParent(ctx: ExtensionContext, message: string, type: "warning" | "error" = "warning"): boolean {
+  const text = singleLine(message);
+  if (!text) return false;
+  try {
+    const ui = ctx.ui as Partial<ExtensionContext["ui"]> | undefined;
+    if (!ui || typeof ui.notify !== "function") return false;
+    ui.notify(text, type);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function agentsDirectory(): string {
   let directory: string | undefined;
   try {
@@ -180,57 +214,98 @@ function agentsDirectory(): string {
   return isAbsolute(directory) ? directory : resolve(getAgentDir(), directory);
 }
 
-function installedChildPersonas(): Map<string, Persona> {
+interface ChildPersonaCatalog {
+  personas: Map<string, Persona>;
+  errors: Map<string, string>;
+  unavailable?: string;
+}
+
+function installedChildPersonas(): ChildPersonaCatalog {
   const directory = agentsDirectory();
   let entries;
   try {
     entries = readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return new Map();
+  } catch (error) {
+    return {
+      personas: new Map(),
+      errors: new Map(),
+      unavailable: `subagent persona catalog unavailable: ${errorMessage(error)}`,
+    };
   }
   const personas = new Map<string, Persona>();
+  const errors = new Map<string, string>();
   const files = entries
     .filter((entry) => /\.md$/i.test(entry.name) && (entry.isFile() || entry.isSymbolicLink()))
     .sort((left, right) => left.name.localeCompare(right.name));
   for (const file of files) {
+    const name = basename(file.name, file.name.slice(-3));
     try {
-      const name = basename(file.name, file.name.slice(-3));
       const persona = parsePersona(name, readFileSync(join(directory, file.name), "utf8"));
-      if (persona.mode === "agent" || personas.has(persona.name)) continue;
+      if (persona.mode === "agent") {
+        errors.set(persona.name, "persona mode does not allow subagents");
+        continue;
+      }
+      if (personas.has(persona.name)) continue;
       personas.set(persona.name, persona);
-    } catch { /* Unreadable or malformed installed personas cannot authorize a restored child. */ }
+    } catch (error) {
+      errors.set(name, errorMessage(error));
+    }
   }
-  return personas;
+  return { personas, errors };
 }
 
-function restoredChildPersona(stored: unknown, installed: Map<string, Persona>): Persona | undefined {
-  if (!isRecord(stored) || typeof stored.name !== "string") return undefined;
-  if (installed.size > 0) {
-    const persona = installed.get(stored.name);
-    return persona && persona.mode !== "agent" ? persona : undefined;
+function restoredChildPersona(stored: unknown, catalog: ChildPersonaCatalog): { persona?: Persona; warning?: string } {
+  if (!isRecord(stored) || typeof stored.name !== "string" || !stored.name) {
+    return { warning: "subagent persona record is invalid" };
   }
-  if (stored.mode !== "subagent" && stored.mode !== "all") return undefined;
-  const tools = stored.tools;
-  const bash = stored.bash;
-  if (tools !== null && (!Array.isArray(tools) || !tools.every((tool) => typeof tool === "string"))) return undefined;
-  if (bash !== null && (!Array.isArray(bash) || !bash.every((command) => typeof command === "string"))) return undefined;
-  if (bash !== null && (!tools || !tools.includes("bash"))) return undefined;
-  const capabilities = tools === null
-    ? { tools: null, bash: null }
-    : tools.length === 0
-      ? { tools: [], bash: null }
-      : (() => {
-          const source = tools.map((tool) => tool === "bash" && bash !== null ? `bash(${bash.join(" ")})` : tool).join(" ");
-          try { return parseCapabilities(source); } catch { return undefined; }
-        })();
-  if (!capabilities) return undefined;
+  if (catalog.unavailable) return { warning: catalog.unavailable };
+  const persona = catalog.personas.get(stored.name);
+  if (persona && persona.mode !== "agent") return { persona };
+  const detail = catalog.errors.get(stored.name);
   return {
-    name: stored.name,
-    description: typeof stored.description === "string" ? stored.description : "",
-    mode: stored.mode,
-    prompt: typeof stored.prompt === "string" ? stored.prompt : "",
-    ...capabilities,
+    warning: detail
+      ? `subagent persona unavailable: ${stored.name}: ${detail}`
+      : `subagent persona unavailable: ${stored.name}`,
   };
+}
+
+function sameStringList(left: readonly string[] | null, right: readonly string[] | null): boolean {
+  if (left === null || right === null) return left === right;
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function samePersona(left: Persona, right: Persona): boolean {
+  return left.name === right.name
+    && left.description === right.description
+    && left.mode === right.mode
+    && left.prompt === right.prompt
+    && sameStringList(left.tools, right.tools)
+    && sameStringList(left.bash, right.bash);
+}
+
+function abortError(signal: AbortSignal): Error {
+  try {
+    signal.throwIfAborted();
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+  return new Error("subagent execution aborted");
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const finish = (settle: () => void) => {
+      signal.removeEventListener("abort", onAbort);
+      settle();
+    };
+    const onAbort = () => finish(() => reject(abortError(signal)));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (error: unknown) => finish(() => reject(error instanceof Error ? error : new Error(String(error)))),
+    );
+  });
 }
 
 class HostCredentials implements CredentialStore {
@@ -407,6 +482,7 @@ export class Subagents {
   private listeners = new Set<() => void>();
   private runtimePromise?: Promise<ModelRuntime>;
   private fallbackRuntime?: ModelRuntime;
+  private runtimeGeneration = 0;
   private runtimeTail: Promise<void> = Promise.resolve();
   private providers = new Map<string, { native: unknown; config: unknown }>();
   private authKeys = new Map<string, string>();
@@ -419,6 +495,7 @@ export class Subagents {
     private pi: ExtensionAPI,
     private context: () => ExtensionContext,
     private autoResume: () => boolean = () => false,
+    private parentCapabilities: () => Capabilities | undefined = () => undefined,
   ) {
     const on = (pi as unknown as { on?: unknown }).on;
     if (typeof on === "function") {
@@ -446,6 +523,34 @@ export class Subagents {
     this.notify();
   }
 
+  private currentParentCapabilities(): Capabilities | undefined {
+    try {
+      return this.parentCapabilities();
+    } catch {
+      return { tools: [], bash: null };
+    }
+  }
+
+  private notifyHost(message: string, type: "warning" | "error" = "warning"): void {
+    try {
+      notifyParent(this.context(), message, type);
+    } catch { /* a missing parent context cannot block child lifecycle decisions */ }
+  }
+
+  private extensionErrorSummary(child: Child): string {
+    const errors = child.extensionErrors;
+    if (!errors || errors.length === 0) return "";
+    return `extension error${errors.length === 1 ? "" : "s"}: ${errors.map((error) => singleLine(error)).filter(Boolean).join("; ")}`;
+  }
+
+  private recordExtensionError(child: Child, error: string): void {
+    const message = singleLine(error) || "extension error";
+    (child.extensionErrors ??= []).push(message);
+    child.error = this.extensionErrorSummary(child);
+    this.notifyHost(`subagent ${child.id} extension error: ${message}`, "warning");
+    this.changed(child);
+  }
+
   private save(child: Child): void {
     const data: Record<string, unknown> = Object.fromEntries(
       ["id", "parentId", "persona", "sessionFile", "status", "error", "elapsedMs", "startedAt", "finishedAt", "lastToolAt"]
@@ -456,18 +561,41 @@ export class Subagents {
     this.changed(child);
   }
 
-  private async getFallbackRuntime(): Promise<ModelRuntime> {
-    if (this.fallbackRuntime) return this.fallbackRuntime;
-    this.runtimePromise ??= ModelRuntime.create({
+  private resetFallbackRuntime(): void {
+    this.runtimeGeneration++;
+    this.runtimePromise = undefined;
+    this.fallbackRuntime = undefined;
+    this.runtimeTail = Promise.resolve();
+    this.providers.clear();
+    this.authKeys.clear();
+  }
+
+  private discardRuntime(runtime: ModelRuntime): void {
+    const dispose = (runtime as unknown as { dispose?: unknown }).dispose;
+    if (typeof dispose !== "function") return;
+    try { void (dispose as () => unknown).call(runtime); } catch { /* late runtime cleanup is best effort */ }
+  }
+
+  private getFallbackRuntime(): Promise<ModelRuntime> {
+    if (this.fallbackRuntime) return Promise.resolve(this.fallbackRuntime);
+    if (this.runtimePromise) return this.runtimePromise;
+    const generation = this.runtimeGeneration;
+    const pending = ModelRuntime.create({
       credentials: new HostCredentials(hostAuthPath()), modelsPath: hostModelsPath(), refreshOnCreate: false,
     }).then((runtime) => {
+      if (this.runtimeGeneration !== generation) {
+        this.discardRuntime(runtime);
+        throw new Error("subagent fallback runtime was invalidated before creation completed");
+      }
       this.fallbackRuntime = runtime;
+      this.runtimePromise = undefined;
       return runtime;
     }, (error: unknown) => {
-      this.runtimePromise = undefined;
+      if (this.runtimeGeneration === generation) this.runtimePromise = undefined;
       throw error;
     });
-    return this.runtimePromise;
+    this.runtimePromise = pending;
+    return pending;
   }
 
   private readProviderRegistry(registry: unknown): { ids: string[]; current: Map<string, { native: unknown; config: unknown }> } {
@@ -511,7 +639,9 @@ export class Subagents {
 
   private syncFallbackRuntime(
     runtime: ModelRuntime, registry: unknown, extraProviders: readonly string[] = [],
+    generation = this.runtimeGeneration,
   ): Promise<void> | undefined {
+    if (this.runtimeGeneration !== generation) return undefined;
     const { current } = this.readProviderRegistry(registry);
     let changed = current.size !== this.providers.size;
     if (!changed) {
@@ -529,7 +659,10 @@ export class Subagents {
       if (changed) this.applyProviderChanges(runtime, current);
       return undefined;
     }
-    const task = this.runtimeTail.catch(() => {}).then(() => this.applyFallbackSync(runtime, registry, extraProviders, current));
+    const task = this.runtimeTail.catch(() => {}).then(() => {
+      if (this.runtimeGeneration !== generation) return;
+      return this.applyFallbackSync(runtime, registry, extraProviders, current, generation);
+    });
     this.runtimeTail = task.catch(() => {});
     return task;
   }
@@ -537,7 +670,9 @@ export class Subagents {
   private async applyFallbackSync(
     runtime: ModelRuntime, registry: unknown, extraProviders: readonly string[],
     current: Map<string, { native: unknown; config: unknown }>,
+    generation: number,
   ): Promise<void> {
+    if (this.runtimeGeneration !== generation) return;
     const record = isRecord(registry) ? registry : {};
     const call = (method: string): unknown => {
       const fn = record[method];
@@ -556,13 +691,16 @@ export class Subagents {
     for (const provider of extraProviders) if (provider) providerIds.add(provider);
     for (const provider of this.authKeys.keys()) providerIds.add(provider);
     for (const provider of providerIds) {
+      if (this.runtimeGeneration !== generation) return;
       let status: unknown;
       if (typeof record.getProviderAuthStatus === "function") {
         try { status = (record.getProviderAuthStatus as (provider: string) => unknown).call(registry, provider); } catch { status = undefined; }
       }
       if (isRecord(status) && status.configured === false) {
         if (this.authKeys.has(provider)) {
+          if (this.runtimeGeneration !== generation) return;
           try { await runtime.removeRuntimeApiKey(provider); } catch { /* auth cleanup is best effort */ }
+          if (this.runtimeGeneration !== generation) return;
           this.authKeys.delete(provider);
         }
         continue;
@@ -570,16 +708,21 @@ export class Subagents {
       if (typeof record.getProviderAuth !== "function") continue;
       let auth: unknown;
       try { auth = await (record.getProviderAuth as (provider: string) => Promise<unknown>).call(registry, provider); } catch { continue; }
+      if (this.runtimeGeneration !== generation) return;
       const apiKey = isRecord(auth) && isRecord(auth.auth) && typeof auth.auth.apiKey === "string" && auth.auth.apiKey
         ? auth.auth.apiKey : undefined;
       if (apiKey) {
         if (this.authKeys.get(provider) === apiKey) continue;
+        if (this.runtimeGeneration !== generation) return;
         try {
           await runtime.setRuntimeApiKey(provider, apiKey);
+          if (this.runtimeGeneration !== generation) return;
           this.authKeys.set(provider, apiKey);
         } catch { /* keep trying on the next run */ }
       } else if (this.authKeys.has(provider)) {
+        if (this.runtimeGeneration !== generation) return;
         try { await runtime.removeRuntimeApiKey(provider); } catch { /* auth cleanup is best effort */ }
+        if (this.runtimeGeneration !== generation) return;
         this.authKeys.delete(provider);
       }
     }
@@ -619,17 +762,25 @@ export class Subagents {
     const { file, directory } = location;
     let manager: SessionManager | undefined;
     let corrupt = false;
-    if (existsSync(file)) {
-      let info;
-      try { info = statSync(file); } catch { throw new Error(`could not inspect subagent session ${stored.id}`); }
-      if (!info.isFile()) throw new Error(`subagent session path is not a file: ${stored.id}`);
-      if (info.size === 0) {
+    let fileInfo: ReturnType<typeof statSync> | undefined;
+    try {
+      fileInfo = statSync(file);
+    } catch (error) {
+      if (!isRecord(error) || error.code !== "ENOENT") {
+        if (isTransientSessionError(error)) throw error;
+        throw new Error(`could not inspect subagent session ${stored.id}: ${errorMessage(error)}`, { cause: error });
+      }
+    }
+    if (fileInfo) {
+      if (!fileInfo.isFile()) throw new Error(`subagent session path is not a file: ${stored.id}`);
+      if (fileInfo.size === 0) {
         if (!sessionFileForId(file, stored.id)) throw new Error(`empty subagent session file has unexpected identity: ${stored.id}`);
         corrupt = true;
       } else {
         try {
           manager = SessionManager.open(file, directory);
         } catch (error) {
+          if (isTransientSessionError(error)) throw error;
           if (!sessionFileForId(file, stored.id)) throw error;
           corrupt = true;
         }
@@ -677,24 +828,63 @@ export class Subagents {
   }
 
   private adoptChild(existing: Child, state: ChildState, sessionFile: string, manager: SessionManager): void {
-    if (existing.session && existing.manager !== manager) {
+    const managerChanged = existing.manager !== manager;
+    if (existing.session && managerChanged) {
       const old = existing.session;
       existing.session = undefined;
       void this.shutdownSession(old, "reload");
     }
+    if (managerChanged) existing.extensionErrors = undefined;
     const keep = new Set(["manager", "session", "streaming", "run", "revision", "extensionErrors"]);
     for (const key of Object.keys(existing)) {
       if (!(key in state) && !keep.has(key)) delete (existing as unknown as Record<string, unknown>)[key];
     }
     Object.assign(existing, state, { sessionFile, manager, streaming: undefined });
-    if (existing.status !== "error") delete existing.error;
+    if (existing.status !== "error") existing.error = this.extensionErrorSummary(existing) || undefined;
     existing.revision++;
+  }
+
+  private persistChildIndex(child: Child): void {
+    try {
+      this.pi.appendEntry(CHILD_STATE, {
+        id: child.id, parentId: child.parentId, persona: child.persona, sessionFile: child.sessionFile,
+      });
+    } catch { /* the child still runs; the next successful save rewrites the index */ }
+  }
+
+  private adoptChildPersona(child: Child, persona: Persona): void {
+    if (samePersona(child.persona, persona)) return;
+    const oldSession = child.session;
+    child.persona = persona;
+    child.session = undefined;
+    child.streaming = undefined;
+    child.extensionErrors = undefined;
+    if (child.status !== "error") child.error = undefined;
+    if (oldSession) void this.shutdownSession(oldSession, "reload");
+    this.persistChildIndex(child);
+    this.changed(child);
+  }
+
+  private retireChild(child: Child, reason: "new" | "reload"): void {
+    if (this.retired.has(child)) return;
+    this.retired.add(child);
+    if (child.run) void child.run.cancel().catch(() => {});
+    const session = child.session;
+    child.session = undefined;
+    child.streaming = undefined;
+    if (session) void this.shutdownSession(session, reason);
+  }
+
+  private cancelRunAndAdoptPersona(child: Child, persona: Persona): void {
+    if (child.run) void child.run.cancel().catch(() => {});
+    this.adoptChildPersona(child, persona);
   }
 
   restore(): void {
     const ctx = this.context();
     this.closing = false;
     this.composition = undefined;
+    this.resetFallbackRuntime();
     const previous = this.children;
     const next = new Map<string, Child>();
     const indexes = new Map<string, ChildIndex>();
@@ -703,57 +893,102 @@ export class Subagents {
       const index = childIndexOf(customEntryOf(entry, CHILD_STATE)?.data);
       if (index && (sessionId ??= ctx.sessionManager.getSessionId()) === index.parentId) indexes.set(index.id, index);
     }
-    const personas = installedChildPersonas();
+    const catalog = installedChildPersonas();
+    if (catalog.unavailable && indexes.size > 0) notifyParent(ctx, catalog.unavailable, "warning");
+    let transientError: Error | undefined;
     for (const stored of indexes.values()) {
       const existing = previous.get(stored.id);
-      if (existing?.run) {
+      const restored = restoredChildPersona(stored.persona, catalog);
+      if (!restored.persona) {
+        if (restored.warning && !catalog.unavailable) {
+          notifyParent(ctx, `subagent ${stored.id}: ${restored.warning}`, "warning");
+        }
+        continue;
+      }
+      const persona = restored.persona;
+      const personaChanged = !samePersona(stored.persona, persona)
+        || (existing !== undefined && !samePersona(existing.persona, persona));
+      if (existing?.run && !personaChanged) {
         next.set(stored.id, existing);
         continue;
       }
-      const persona = restoredChildPersona(stored.persona, personas);
-      if (!persona) continue;
+      const rebuildRunning = existing?.run !== undefined && personaChanged;
       let manager: SessionManager;
       let sessionFile: string;
+      let skipRestore = false;
       try {
-        const reusable = existing
-          && existing.parentId === stored.parentId
-          && existing.manager.getSessionId() === stored.id
-          && existing.manager.getSessionFile()
-          && samePath(existing.manager.getSessionFile()!, stored.sessionFile)
-          && containedSessionPath(stored.parentId, stored.sessionFile)
-          && samePath(existing.manager.getCwd(), ctx.cwd);
-        if (reusable) {
-          manager = existing.manager;
-          sessionFile = existing.manager.getSessionFile()!;
+        if (rebuildRunning) {
+          const existingFile = existing.manager.getSessionFile();
+          const sameFile = !!existingFile && samePath(existingFile, stored.sessionFile);
+          const reusable = existing.parentId === stored.parentId
+            && existing.manager.getSessionId() === stored.id
+            && sameFile
+            && containedSessionPath(stored.parentId, stored.sessionFile)
+            && samePath(existing.manager.getCwd(), ctx.cwd);
+          if (reusable) {
+            manager = existing.manager;
+            sessionFile = existingFile!;
+          } else if (sameFile) {
+            // Another manager on the same file would race the retiring run; retire this child instead.
+            skipRestore = true;
+            manager = existing.manager;
+            sessionFile = existingFile!;
+          } else {
+            ({ manager, sessionFile } = this.openStoredChild(stored));
+          }
         } else {
-          ({ manager, sessionFile } = this.openStoredChild(stored));
+          const reusable = !personaChanged
+            && existing
+            && existing.parentId === stored.parentId
+            && existing.manager.getSessionId() === stored.id
+            && existing.manager.getSessionFile()
+            && samePath(existing.manager.getSessionFile()!, stored.sessionFile)
+            && containedSessionPath(stored.parentId, stored.sessionFile)
+            && samePath(existing.manager.getCwd(), ctx.cwd);
+          if (reusable) {
+            manager = existing.manager;
+            sessionFile = existing.manager.getSessionFile()!;
+          } else {
+            ({ manager, sessionFile } = this.openStoredChild(stored));
+          }
         }
-      } catch {
+      } catch (error) {
+        if (isTransientSessionError(error)) {
+          notifyParent(ctx, `subagent ${stored.id} session read failed: ${errorMessage(error)}`, "warning");
+          transientError ??= error instanceof Error ? error : new Error(errorMessage(error));
+          if (existing) {
+            if (!samePersona(existing.persona, persona)) this.cancelRunAndAdoptPersona(existing, persona);
+            next.set(stored.id, existing);
+          }
+          continue;
+        }
         continue;
       }
+      if (skipRestore) continue;
       if (!manager.getCwd() || !samePath(manager.getCwd(), ctx.cwd)) continue;
       const state = this.childStateFromBranch(stored, manager.getBranch(), persona);
       state.sessionFile = sessionFile;
-      if (!samePath(sessionFile, stored.sessionFile)) {
+      if (personaChanged || !samePath(sessionFile, stored.sessionFile)) {
         try {
           this.pi.appendEntry(CHILD_STATE, { id: stored.id, parentId: stored.parentId, persona, sessionFile });
         } catch { /* the child still restores; the next successful save rewrites the index */ }
       }
-      const child = existing ?? { ...state, sessionFile, manager, revision: 1 };
-      if (existing) this.adoptChild(existing, state, sessionFile, manager);
+      let child: Child;
+      if (existing && !rebuildRunning) {
+        this.adoptChild(existing, state, sessionFile, manager);
+        child = existing;
+      } else {
+        child = { ...state, sessionFile, manager, revision: 1 };
+      }
       next.set(stored.id, child);
     }
     for (const [id, child] of previous) {
-      if (next.has(id)) continue;
-      this.retired.add(child);
-      if (child.run) void child.run.cancel().catch(() => {});
-      const session = child.session;
-      child.session = undefined;
-      child.streaming = undefined;
-      if (session) void this.shutdownSession(session, "new");
+      if (next.get(id) === child) continue;
+      this.retireChild(child, "new");
     }
     this.children = next;
     this.notify();
+    if (transientError !== undefined) throw transientError;
   }
 
   async delegate(task: Task, personas: Persona[], signal?: AbortSignal): Promise<ChildResult> {
@@ -771,7 +1006,16 @@ export class Subagents {
       child = { id: task.id, parentId, persona, manager, sessionFile: manager.getSessionFile()!, status: "idle", revision: 0 };
       this.children.set(task.id, child);
       this.save(child);
-      this.pi.appendEntry(CHILD_STATE, { id: child.id, parentId, persona, sessionFile: child.sessionFile });
+      this.persistChildIndex(child);
+    } else if (!child.run) {
+      const current = child;
+      const fresh = personas.find((candidate) => candidate.name === current.persona.name && candidate.mode !== "agent");
+      if (!fresh) {
+        const message = `subagent persona unavailable: ${current.persona.name}`;
+        this.notifyHost(message, "warning");
+        throw new Error(message);
+      }
+      this.adoptChildPersona(current, fresh);
     }
     if (task.persona && task.persona !== child.persona.name) throw new Error(`${task.id} already uses persona ${child.persona.name}`);
     if (child.status === "paused") throw new Error(`${task.id} is paused by the user; only manual resume in /subagents can release it`);
@@ -780,6 +1024,21 @@ export class Subagents {
 
   async resume(child: Child, task: string): Promise<ChildResult> {
     if (child.run) throw new Error(`${child.id} is running`);
+    const catalog = installedChildPersonas();
+    if (catalog.unavailable) {
+      this.notifyHost(catalog.unavailable, "warning");
+      throw new Error(catalog.unavailable);
+    }
+    const persona = catalog.personas.get(child.persona.name);
+    if (!persona || persona.mode === "agent") {
+      const detail = catalog.errors.get(child.persona.name);
+      const message = detail
+        ? `subagent persona unavailable: ${child.persona.name}: ${detail}`
+        : `subagent persona unavailable: ${child.persona.name}`;
+      this.notifyHost(message, "warning");
+      throw new Error(message);
+    }
+    this.adoptChildPersona(child, persona);
     return this.start(child, task);
   }
 
@@ -797,6 +1056,7 @@ export class Subagents {
   private async start(child: Child, task?: string, signal?: AbortSignal): Promise<ChildResult> {
     if (this.retired.has(child) || this.children.get(child.id) !== child) throw new Error(`${child.id} is no longer attached to this session`);
     if (child.run || this.closing) throw new Error(child.run ? `${child.id} is already running` : "subagent session is closing");
+    child.extensionErrors = undefined;
     const controller = new AbortController();
     async function cancel() {
       controller.abort();
@@ -840,12 +1100,16 @@ export class Subagents {
         attempt = await this.run(child, pendingTask, controller.signal);
         delay = Math.min(RETRY_MAX_DELAY_MS, delay * 2);
       }
+      const output = attempt.outcome.status === "error" && child.status === "error" ? attempt.outcome.error : attempt.outcome.output;
+      const extensionSummary = this.extensionErrorSummary(child);
+      const extensionErrors = child.extensionErrors?.length ? [...child.extensionErrors] : undefined;
       return {
         id: child.id,
         persona: child.persona.name,
         status: child.status,
-        output: attempt.outcome.status === "error" && child.status === "error" ? attempt.outcome.error : attempt.outcome.output,
+        output: extensionSummary ? `${output}${output ? "\n" : ""}${extensionSummary}` : output,
         sessionFile: child.sessionFile,
+        ...(extensionErrors ? { extensionErrors } : {}),
       };
     }).finally(() => {
       signal?.removeEventListener("abort", abort);
@@ -947,19 +1211,34 @@ export class Subagents {
     return result;
   }
 
-  private childTools(child: Child, composition: SubagentComposition, parent: ParentComposition): string[] | undefined {
+  private childTools(
+    child: Child,
+    composition: SubagentComposition,
+    parent: ParentComposition,
+    parentCapabilities: Capabilities | undefined,
+  ): string[] | undefined {
     const personaTools = personaToolSelection(child.persona, true);
-    if (parent.allowedTools === undefined) return personaTools;
-    const allowed = new Set(parent.allowedTools);
     const blocked = new Set(composition.excludedTools);
-    const desired = personaTools ?? parent.activeTools ?? parent.allowedTools;
-    return desired.filter((name) => allowed.has(name) && !blocked.has(name));
+    let desired = personaTools;
+    if (parent.allowedTools !== undefined) {
+      const allowed = new Set(parent.allowedTools);
+      const base = desired ?? parent.activeTools ?? parent.allowedTools;
+      desired = base.filter((name) => allowed.has(name));
+    }
+    if (Array.isArray(parentCapabilities?.tools)) {
+      const allowed = new Set(parentCapabilities.tools);
+      const base = desired ?? parent.activeTools ?? parentCapabilities.tools;
+      desired = base.filter((name) => allowed.has(name));
+    }
+    return desired?.filter((name) => !blocked.has(name));
   }
 
-  private async open(child: Child): Promise<AgentSession> {
+  private async open(child: Child, signal?: AbortSignal): Promise<AgentSession> {
+    if (signal?.aborted) throw abortError(signal);
     if (child.session) return child.session;
     const ctx = this.context();
-    const composition = subagentComposition(child.persona);
+    const composition = subagentComposition(child.persona, () => this.currentParentCapabilities());
+    const parentCapabilities = this.currentParentCapabilities();
     const parent = this.snapshotParentComposition(ctx);
     const trusted = parent.projectTrusted ?? attempt(() => ctx.isProjectTrusted()) ?? false;
     const settingsManager = SettingsManager.inMemory(
@@ -1013,6 +1292,7 @@ export class Subagents {
     if (appendSystemPrompt) loaderOptions.appendSystemPromptOverride = () => appendSystemPrompt;
     const resources = new DefaultResourceLoader(loaderOptions);
     await resources.reload();
+    if (signal?.aborted) throw abortError(signal);
     if (resources.getExtensions().errors.length) {
       throw new Error(resources.getExtensions().errors.map((error) => `${error.path}: ${error.error}`).join("\n"));
     }
@@ -1022,29 +1302,38 @@ export class Subagents {
     if (sharedRuntime) {
       runtime = sharedRuntime;
     } else {
-      runtime = await this.getFallbackRuntime();
-      const pending = this.syncFallbackRuntime(runtime, registry, ctx.model?.provider ? [ctx.model.provider] : []);
-      if (pending) await pending;
+      const generation = this.runtimeGeneration;
+      const runtimePromise = this.getFallbackRuntime();
+      runtime = signal ? await raceAbort(runtimePromise, signal) : await runtimePromise;
+      if (this.runtimeGeneration !== generation) throw new Error("subagent fallback runtime was invalidated before use");
+      const pending = this.syncFallbackRuntime(runtime, registry, ctx.model?.provider ? [ctx.model.provider] : [], generation);
+      if (pending) await (signal ? raceAbort(pending, signal) : pending);
+      if (this.runtimeGeneration !== generation) throw new Error("subagent fallback runtime was invalidated during sync");
     }
-    const tools = this.childTools(child, composition, parent);
+    if (signal?.aborted) throw abortError(signal);
+    const tools = this.childTools(child, composition, parent, parentCapabilities);
     const session = (await createAgentSession({
       cwd: child.manager.getCwd(), agentDir: getAgentDir(), resourceLoader: resources, settingsManager,
       modelRuntime: runtime, model: ctx.model, thinkingLevel: ctx.thinkingLevel, sessionManager: child.manager,
       tools, excludeTools: [...composition.excludedTools],
       customTools: composition.shellTools(() => settingsManager.getSettings()),
     })).session;
-    child.session = session;
-    await session.bindExtensions({
-      mode: "json",
-      onError: (error) => {
-        (child.extensionErrors ??= []).push(error.error);
-        this.changed(child);
-      },
-    }).catch((error: unknown) => {
+    if (signal?.aborted) {
       session.dispose();
-      child.session = undefined;
+      throw abortError(signal);
+    }
+    child.session = session;
+    try {
+      const binding = session.bindExtensions({
+        mode: "json",
+        onError: (error) => this.recordExtensionError(child, error.error),
+      });
+      await (signal ? raceAbort(binding, signal) : binding);
+    } catch (error) {
+      session.dispose();
+      if (child.session === session) child.session = undefined;
       throw error;
-    });
+    }
     session.subscribe((event) => {
       if (event.type === "tool_execution_start") {
         child.lastToolAt = Date.now();
@@ -1064,7 +1353,7 @@ export class Subagents {
     const registry = ctx.modelRegistry as unknown;
     const runtime = session.modelRuntime;
     if (modelRuntimeFromRegistry(registry) === runtime) return undefined;
-    return this.syncFallbackRuntime(runtime, registry, ctx.model?.provider ? [ctx.model.provider] : []);
+    return this.syncFallbackRuntime(runtime, registry, ctx.model?.provider ? [ctx.model.provider] : [], this.runtimeGeneration);
   }
 
   private async run(child: Child, task: string | undefined, signal: AbortSignal): Promise<RunAttempt> {
@@ -1074,16 +1363,19 @@ export class Subagents {
     try {
       signal.throwIfAborted();
       const ctx = this.context();
-      const session = await this.open(child);
+      const session = await this.open(child, signal);
       signal.throwIfAborted();
       const syncing = this.syncRuntimeFor(child, ctx);
-      if (syncing) await syncing;
+      if (syncing) await raceAbort(syncing, signal);
+      signal.throwIfAborted();
       const entryCount = child.manager.getEntryCount();
       retryable = true;
       if (task?.trim()) {
+        signal.throwIfAborted();
         await session.prompt(task, { expandPromptTemplates: false, source: "extension" });
         taskSent = true;
       } else {
+        signal.throwIfAborted();
         await session.sendCustomMessage({ customType: WAKE, content: "", display: false }, { triggerTurn: true });
         taskSent = true;
       }
@@ -1112,7 +1404,7 @@ export class Subagents {
         : { status: "error", error: caught instanceof Error ? caught.message : String(caught), output: "" };
     } finally {
       if (!signal.aborted && outcome.status === "error") child.error = outcome.error;
-      else child.error = undefined;
+      else child.error = this.extensionErrorSummary(child) || undefined;
       child.status = child.status === "paused" ? "paused" : signal.aborted ? "interrupted" : outcome.status;
       const finishedAt = child.status === "paused" && child.finishedAt !== undefined ? child.finishedAt : Date.now();
       Object.assign(child, { streaming: undefined, finishedAt });
@@ -1129,6 +1421,7 @@ export class Subagents {
   async close(): Promise<void> {
     this.closing = true;
     this.composition = undefined;
+    this.resetFallbackRuntime();
     await Promise.all(this.list().map(async (child) => {
       const run = child.run;
       if (run) {
@@ -1140,9 +1433,5 @@ export class Subagents {
       child.streaming = undefined;
       if (session) await this.shutdownSession(session, "quit");
     }));
-    this.fallbackRuntime = undefined;
-    this.runtimePromise = undefined;
-    this.providers.clear();
-    this.authKeys.clear();
   }
 }

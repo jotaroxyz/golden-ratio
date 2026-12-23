@@ -254,9 +254,9 @@ export function entryUsage(entry: unknown): UsageRecord | undefined {
   };
 }
 
-export function transcriptTotals(entries: Iterable<unknown>): UsageTotals {
+export function transcriptTotals(entries: Iterable<unknown>, header?: SessionHeader | null): UsageTotals {
   const totals = emptyTotals();
-  for (const entry of sessionTranscriptEntries(entries)) {
+  for (const entry of sessionTranscriptEntries(entries, header)) {
     const found = entryUsage(entry);
     if (found) addUsage(totals, found.usage, found.turn);
   }

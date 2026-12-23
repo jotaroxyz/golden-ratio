@@ -19,7 +19,7 @@ import { processIdentity, processState } from "./fs.ts";
  */
 export const lockToken = (pid = process.pid): string => `${pid}:${randomUUID()}:${processIdentity(pid)}`;
 
-const LEASE_MS = 15_000;
+const LEASE_MS = 8_000;
 const HEARTBEAT_MS = 3_000;
 
 export interface LockSnapshot {
@@ -484,6 +484,24 @@ interface GuardLease {
   readonly ownerFile: string;
 }
 
+function guardPathExists(directory: string): boolean {
+  try {
+    lstatSync(directory);
+    return true;
+  } catch (error) {
+    return !isCode(error, "ENOENT") && !isCode(error, "ENOTDIR");
+  }
+}
+
+async function guardPathExistsAsync(directory: string): Promise<boolean> {
+  try {
+    await lstatAsync(directory);
+    return true;
+  } catch (error) {
+    return !isCode(error, "ENOENT") && !isCode(error, "ENOTDIR");
+  }
+}
+
 function createGuardLease(directory: string, token: string, ownerFile: string): GuardLease | undefined {
   const temp = `${directory}.${process.pid}.${randomUUID()}.tmp`;
   let renamed = false;
@@ -496,7 +514,8 @@ function createGuardLease(directory: string, token: string, ownerFile: string): 
       return { directory, ownerFile };
     } catch (error) {
       if (isCode(error, "EEXIST") || isCode(error, "ENOTEMPTY") || isCode(error, "ENOTDIR")
-        || isCode(error, "EISDIR") || isCode(error, "EPERM")) return undefined;
+        || isCode(error, "EISDIR")) return undefined;
+      if (isCode(error, "EPERM") && guardPathExists(directory)) return undefined;
       throw error;
     }
   } finally {
@@ -516,7 +535,8 @@ async function createGuardLeaseAsync(directory: string, token: string, ownerFile
       return { directory, ownerFile };
     } catch (error) {
       if (isCode(error, "EEXIST") || isCode(error, "ENOTEMPTY") || isCode(error, "ENOTDIR")
-        || isCode(error, "EISDIR") || isCode(error, "EPERM")) return undefined;
+        || isCode(error, "EISDIR")) return undefined;
+      if (isCode(error, "EPERM") && await guardPathExistsAsync(directory)) return undefined;
       throw error;
     }
   } finally {
@@ -695,9 +715,19 @@ function acquireGuard(path: string, timeoutMs: number): GuardLease | undefined {
   const deadline = Date.now() + timeoutMs;
   let delay = 1;
   for (;;) {
-    const lease = createGuardLease(directory, token, ownerFile);
+    let lease: GuardLease | undefined;
+    try {
+      lease = createGuardLease(directory, token, ownerFile);
+    } catch (error) {
+      if (!isCode(error, "EPERM")) throw error;
+    }
     if (lease !== undefined) return lease;
-    if (inspectGuard(directory) === "gone") continue;
+    if (inspectGuard(directory) === "gone") {
+      if (Date.now() >= deadline) return undefined;
+      sleepSync(delay);
+      delay = Math.min(delay * 2, 10);
+      continue;
+    }
     if (Date.now() >= deadline) return undefined;
     sleepSync(delay);
     delay = Math.min(delay * 2, 10);
@@ -711,9 +741,19 @@ async function acquireGuardAsync(path: string, timeoutMs: number): Promise<Guard
   const deadline = Date.now() + timeoutMs;
   let delay = 1;
   for (;;) {
-    const lease = await createGuardLeaseAsync(directory, token, ownerFile);
+    let lease: GuardLease | undefined;
+    try {
+      lease = await createGuardLeaseAsync(directory, token, ownerFile);
+    } catch (error) {
+      if (!isCode(error, "EPERM")) throw error;
+    }
     if (lease !== undefined) return lease;
-    if (await inspectGuardAsync(directory) === "gone") continue;
+    if (await inspectGuardAsync(directory) === "gone") {
+      if (Date.now() >= deadline) return undefined;
+      await sleep(delay + Math.random() * delay);
+      delay = Math.min(delay * 2, 20);
+      continue;
+    }
     if (Date.now() >= deadline) return undefined;
     await sleep(delay + Math.random() * delay);
     delay = Math.min(delay * 2, 20);

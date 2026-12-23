@@ -46,9 +46,13 @@ export type DashboardPage = {
 	readConfig?(): Record<string, unknown>;
 	tick?(): void;
 };
+type ResizeObserverLike = {
+	observe(target: Element): void;
+	disconnect(): void;
+};
 export type FlexEnv = {
 	document: Document;
-	window: Window;
+	window: Window & { ResizeObserver?: new (callback: () => void) => ResizeObserverLike };
 	location: Location;
 	history: History;
 	localStorage: Storage;

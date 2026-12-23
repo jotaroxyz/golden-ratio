@@ -1,5 +1,5 @@
 import type { AssistantMessageComponent, Theme } from "@earendil-works/pi-coding-agent";
-import {Container, Markdown, MouseRegion, Text, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component} from "@earendil-works/pi-tui";
+import {Container, Markdown, MouseRegion, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component} from "@earendil-works/pi-tui";
 import {assistantRenderState, mouseRegionChild, patchAssistantUpdateContent, setMouseRegionChild} from "../host.ts";
 import {sanitizeTerminal} from "../tui/text.ts";
 import {attempt, bestEffort, columns} from "./support.ts";
@@ -9,19 +9,20 @@ type Message = Parameters<AssistantMessageComponent["updateContent"]>[0];
 const rule = (theme: Theme, length: number) => theme.fg("dim", "─".repeat(length));
 const ink = (theme: Theme, text: string) => theme.fg("thinkingText", text);
 
-const prefixSlice = (text: string, end: number): string => {
-  if (end >= text.length) return text;
-  let cut = end;
-  const code = text.charCodeAt(cut - 1);
-  if (code >= 0xd800 && code <= 0xdbff) cut--;
-  return text.slice(0, cut);
-};
+const graphemeSegmenter = new Intl.Segmenter(undefined, {granularity: "grapheme"});
 
-const tailSlice = (text: string, length: number): string => {
-  if (length >= text.length) return text;
-  let start = text.length - length;
-  const code = text.charCodeAt(start);
-  if (start > 0 && code >= 0xdc00 && code <= 0xdfff) start--;
+const tailByColumns = (text: string, width: number): string => {
+  if (width <= 0) return "";
+  let start = text.length;
+  let used = 0;
+  const segments = [...graphemeSegmenter.segment(text)];
+  for (let index = segments.length - 1; index >= 0; index--) {
+    const segment = segments[index]!.segment;
+    const segmentWidth = visibleWidth(segment);
+    if (used + segmentWidth > width) break;
+    used += segmentWidth;
+    start -= segment.length;
+  }
   return text.slice(start);
 };
 
@@ -65,10 +66,10 @@ class ThinkingPanel implements Component {
   }
 
   private collapsedLines(width: number, contentWidth: number, theme: Theme): string[] {
-    const budget = Math.max(160, contentWidth * 8 + 64);
     const safe = this.sanitizedText().replace(/\n+/g, " ");
-    const text = this.streaming ? tailSlice(safe, budget) : prefixSlice(safe, budget);
-    const preview = this.streaming ? sliceByColumn(text, Math.max(0, visibleWidth(text) - contentWidth), contentWidth, true) : truncateToWidth(text, contentWidth, "…");
+    const preview = this.streaming
+      ? tailByColumns(safe, contentWidth)
+      : truncateToWidth(safe, contentWidth, "…");
     const previewWidth = visibleWidth(preview);
     const left = Math.floor((width - previewWidth) / 2);
     const right = width - previewWidth - left;
@@ -108,6 +109,19 @@ function thinkingRuns(message: Message): string[] {
   return runs;
 }
 
+function visibleThinkingRuns(component: AssistantMessageComponent, message: Message): string[] {
+  const runs = thinkingRuns(message);
+  const label: unknown = Reflect.get(component, "hiddenThinkingLabel");
+  if (typeof label === "string" && label.trim()) return runs;
+  const hide = Reflect.get(component, "hideThinkingBlock") === true;
+  const overrides: unknown = Reflect.get(component, "thinkingVisibilityOverrides");
+  return runs.filter((_, index) => {
+    const override: unknown = overrides instanceof Map ? overrides.get(index) : undefined;
+    const hidden = override === undefined ? hide : override === true;
+    return !hidden;
+  });
+}
+
 // pi exposes no thinking renderer; adapt only its native thinking regions, retaining their click handlers.
 export function installThinkingPanels(getTheme: () => Theme): () => void {
   const panels = new WeakMap<AssistantMessageComponent, (ThinkingPanel | undefined)[]>();
@@ -118,7 +132,7 @@ export function installThinkingPanels(getTheme: () => Theme): () => void {
     bestEffort(() => {
       const container = component.children[0];
       if (!(container instanceof Container)) return;
-      const runs = thinkingRuns(message);
+      const runs = visibleThinkingRuns(component, message);
       const { padding, streaming } = assistantRenderState(component);
       const previous = panels.get(component) ?? [];
       const next: (ThinkingPanel | undefined)[] = [];

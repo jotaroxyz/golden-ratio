@@ -27,8 +27,8 @@ import {
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { getThemeByName, theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
-import { contributeShellReceipts, type ShellReceiptProvider } from "../qol/shell-receipts.ts";
-import { contributeToolLabels, type ToolLabelProvider } from "../tool-labels.ts";
+import { contributeShellReceipts, SHELL_RECEIPTS, type ShellReceiptProvider } from "../qol/shell-receipts.ts";
+import { contributeToolLabels, TOOL_LABELS, type ToolLabelProvider } from "../tool-labels.ts";
 import { installCollapsedToolImages, registerToolReceipts } from "./tools.ts";
 
 type Context = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
@@ -139,11 +139,13 @@ test("registers only a renderer, chains once, and frames every name unless disab
     if (name === "bash" || name === "powershell") {
       assert.notEqual(wrapped, downstream);
       assert.equal(wrapped?.renderShell, downstream.renderShell);
-      assert.equal(wrapped?.renderResult, downstream.renderResult);
+      assert.notEqual(wrapped?.renderResult, downstream.renderResult);
       assert.ok(resolve(name, () => undefined)?.renderCall);
     } else {
-      assert.equal(wrapped, downstream);
-      assert.equal(resolve(name, () => undefined), undefined);
+      assert.notEqual(wrapped, downstream);
+      assert.equal(wrapped?.renderShell, downstream.renderShell);
+      assert.equal(wrapped?.renderResult, downstream.renderResult);
+      assert.equal(resolve(name, () => undefined)?.renderCall, undefined);
     }
   }
   enabled = true;
@@ -194,6 +196,25 @@ test("headers retain tool subjects and styling while ordinary shell headers show
   assert.ok(read.call.render(100)[0]!.includes(theme.fg("dim", "src/a.ts")));
 });
 
+test("headers skip empty and non-string subjects to the next candidate", () => {
+  for (const [name, args, expected] of [
+    ["read", { path: "", file_path: "src/a.ts" }, "read src/a.ts"],
+    ["read", { path: 42, file_path: "src/a.ts" }, "read src/a.ts"],
+    ["edit", { path: "   ", file_path: "src/a.ts" }, "edit src/a.ts"],
+    ["write", { path: null, file_path: "src/a.ts" }, "write src/a.ts"],
+    ["grep", { pattern: "", query: "todo", path: "", file_path: "src" }, "grep todo in src"],
+    ["find", { pattern: 42, query: "*.ts", path: 42, file_path: "src" }, "find *.ts in src"],
+    ["grep", { pattern: "", query: "", path: "src" }, "grep … in src"],
+    ["mcp__docs__query", { command: "", path: "src/app.ts", query: "ignored" }, "mcp__docs__query src/app.ts"],
+    ["mcp__docs__query", { command: 42, path: "", file_path: "b.ts", query: "ignored" }, "mcp__docs__query b.ts"],
+    ["bash", { command: "", cmd: "echo cmd" }, "echo cmd"],
+    ["powershell", { command: 42, cmd: "", script: "Get-ChildItem" }, "Get-ChildItem"],
+  ] as const) {
+    const frame = row(name, args).update(output("ok"), { isPartial: false });
+    assert.deepEqual(plain(frame.call), [` ✓ ${expected}`]);
+  }
+});
+
 test("custom headers always use argument subjects even when downstream call renderers exist", () => {
   const downstream: ToolRenderers = { renderCall: () => new Text("specialized call", 0, 0) };
   for (const [args, detail] of [
@@ -212,6 +233,70 @@ test("custom headers always use argument subjects even when downstream call rend
       assert.equal(plain(frame.call).some((line) => line.trimEnd() === "   │ specialized call"), expanded);
     }
   }
+});
+
+test("tool labels and receipts collect independently and preserve prior providers on failure", () => {
+  const bus = createEventBus();
+  let failLabels = false;
+  let failReceipts = false;
+  let customDetail = "first";
+  let receiptPath = "a.txt";
+  const events = {
+    emit(channel: string, payload: unknown) {
+      if (failLabels && channel === TOOL_LABELS) throw new Error("label collection failed");
+      if (failReceipts && channel === SHELL_RECEIPTS) throw new Error("receipt collection failed");
+      bus.emit(channel, payload);
+    },
+    on: bus.on,
+    clear: bus.clear,
+  };
+  let renderers: ToolRendererResolver | undefined;
+  const starts: (() => void)[] = [];
+  const api = {
+    events,
+    registerToolRenderer(value: ToolRendererResolver) { renderers = value; },
+    on(event: string, handler: () => void) {
+      assert.equal(event, "session_start");
+      starts.push(handler);
+    },
+  } as unknown as ExtensionAPI;
+  registerToolReceipts(api, () => true);
+  assert.ok(renderers);
+  const resolve = renderers;
+  contributeToolLabels(api, (name) => name === "custom" ? { name: "custom", detail: customDetail } : undefined);
+  contributeShellReceipts(api, (name) => name === "bash" ? { kind: "edit", tool: "bash", path: receiptPath, added: 1 } : undefined);
+  const start = () => { for (const handler of starts) handler(); };
+  const header = (name: string, args: unknown) =>
+    plain(row(name, args, undefined, resolve).update(output(), { argsComplete: true, isPartial: false }).call)[0];
+
+  failReceipts = true;
+  start();
+  assert.equal(header("custom", { command: "run" }), " ✓ custom first");
+  assert.equal(header("bash", { command: "echo hi" }), " ✓ echo hi");
+
+  failReceipts = false;
+  start();
+  assert.equal(header("bash", { command: "echo hi" }), " ✓ edit a.txt ≈ +1 · via bash");
+
+  failReceipts = true;
+  customDetail = "second";
+  contributeToolLabels(api, (name) => name === "powershell" ? { name: "powershell", detail: "label" } : undefined);
+  start();
+  assert.equal(header("custom", { command: "run" }), " ✓ custom second");
+  assert.equal(header("powershell", { command: "Get-ChildItem" }), " ✓ powershell label");
+  assert.equal(header("bash", { command: "echo hi" }), " ✓ edit a.txt ≈ +1 · via bash");
+
+  failReceipts = false;
+  failLabels = true;
+  receiptPath = "b.txt";
+  contributeToolLabels(api, (name) => name === "find" ? { name: "find", detail: "new" } : undefined);
+  start();
+  assert.equal(header("find", { pattern: "*.ts" }), " ✓ find *.ts");
+  assert.equal(header("bash", { command: "echo hi" }), " ✓ edit b.txt ≈ +1 · via bash");
+
+  failLabels = false;
+  start();
+  assert.equal(header("find", { pattern: "*.ts" }), " ✓ find new");
 });
 
 test("contributed completed-call labels override shell and custom summaries without losing details", () => {
@@ -905,6 +990,71 @@ test("native built-in renderer slots compose independently with downstream overr
     }
   }
   assert.equal(callCalls, 2);
+});
+
+test("disabled shell result fallbacks sanitize terminal controls and preserve text lines", () => {
+  const injected = "\x1b[2J\x1b[31mred\x1b[0m\x1b]0;title\x07\u202eafter\x1b]8;;https://invalid\x1b\\link\x1b]8;;\x1b\\\n\u009b2Jsecond";
+  const frame = row("bash", { command: "echo ok >> out" }, undefined, resolver(() => false))
+    .update(output(`before ${injected}`), { isPartial: false, expanded: true });
+  const lines = frame.result!.render(200);
+  assert.deepEqual(lines.map((line) => line.trimEnd()), ["before redafterlink", "second"]);
+  const text = lines.join("\n");
+  assert.doesNotMatch(text, /[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
+  assert.doesNotMatch(text, /title|https:\/\/invalid/);
+});
+
+test("disabled shell fallback components stay isolated across concurrent rows", () => {
+  const downstream: ToolRenderers = {
+    renderCall(input, _theme, context) {
+      const text = context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
+      text.setText(`native ${(input as { command: string }).command}`);
+      return text;
+    },
+    renderResult(result, _options, _theme, context) {
+      const text = context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
+      text.setText(`result ${(result.content[0] as { text: string }).text}`);
+      return text;
+    },
+  };
+  const renderers = resolver(() => false)("bash", () => downstream)!;
+  const make = (toolCallId: string, command: string) => new ToolExecutionComponent(
+    "bash", toolCallId, { command }, { outputPad: 1 }, renderers, { requestRender() {} } as unknown as TUI, process.cwd(),
+  );
+  const first = make("first-call", "first");
+  const second = make("second-call", "second");
+  first.updateResult(output("first output"));
+  second.updateResult(output("second output"));
+  first.setExpanded(true);
+  second.setExpanded(true);
+  const firstText = plain(first, 120).join("\n");
+  const secondText = plain(second, 120).join("\n");
+  assert.match(firstText, /native first/);
+  assert.match(firstText, /result first output/);
+  assert.doesNotMatch(firstText, /native second|result second output/);
+  assert.match(secondText, /native second/);
+  assert.match(secondText, /result second output/);
+  assert.doesNotMatch(secondText, /native first|result first output/);
+});
+
+test("disabled shell result wrappers receive the same canonical argument view as calls", () => {
+  const alias = Object.freeze({ cmd: "echo hi > a.txt", timeout_seconds: "5" });
+  const expected = { command: "echo hi > a.txt", timeout: 5 };
+  const callViews: unknown[] = [];
+  const resultViews: unknown[] = [];
+  const downstream: ToolRenderers = {
+    renderCall(input, _theme, context) {
+      callViews.push(input, context.args);
+      return new Text(`native $ ${(input as { command: string }).command}`, 0, 0);
+    },
+    renderResult(_result, _options, _theme, context) {
+      resultViews.push(context.args);
+      return new Text(`result $ ${(context.args as { command: string }).command}`, 0, 0);
+    },
+  };
+  const frame = row("bash", alias, downstream, resolver(() => false)).update(output("done"), { isPartial: false, expanded: true });
+  assert.deepEqual(callViews, [expected, expected]);
+  assert.deepEqual(resultViews, [expected]);
+  assert.deepEqual(plain(frame.result!).map((line) => line.trimEnd()), ["result $ echo hi > a.txt"]);
 });
 
 test("shell aliases share one canonical view across headers, native slots, labels, and receipts", () => {

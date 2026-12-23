@@ -40,7 +40,8 @@ async function syncDirectory(directory: string): Promise<void> {
   let handle: FileHandle;
   try {
     handle = await open(directory, "r");
-  } catch {
+  } catch (error) {
+    if (!isUnsupportedSync(error)) throw error;
     return;
   }
   try {
@@ -56,7 +57,8 @@ function syncDirectorySync(directory: string): void {
   let fd: number;
   try {
     fd = openSync(directory, "r");
-  } catch {
+  } catch (error) {
+    if (!isUnsupportedSync(error)) throw error;
     return;
   }
   try {
@@ -198,7 +200,7 @@ export type ProcessState = "alive" | "dead" | "unverifiable";
 /**
  * Three-state liveness: local identity (host boot id, PID namespace, start ticks) is authoritative when observable;
  * a same-host prior boot is provably dead; unattributable foreign identities are `unverifiable` so callers apply a lease.
- * Platforms without start ticks cannot detect PID reuse and conservatively treat a live PID as alive.
+ * Platforms without start ticks cannot detect PID reuse, so a live PID is `unverifiable` and bounded by the lease.
  */
 export function processState(pid: number, identity?: string): ProcessState {
   if (!Number.isSafeInteger(pid) || pid <= 0) return "dead";
@@ -209,9 +211,9 @@ export function processState(pid: number, identity?: string): ProcessState {
   if ((parsed.host === undefined || parsed.host === environment.host)
     && parsed.boot === environment.boot && parsed.namespace === environment.namespace) {
     if (!isAlive(pid)) return "dead";
-    if (parsed.start === "-") return "alive";
+    if (parsed.start === "-") return "unverifiable";
     const current = startTicks(pid);
-    if (current === "-") return "alive";
+    if (current === "-") return "unverifiable";
     return current === parsed.start ? "alive" : "dead";
   }
   if (parsed.host !== undefined && parsed.host === environment.host

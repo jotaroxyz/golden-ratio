@@ -12,8 +12,8 @@ export interface TerminalStripperOptions {
 
 type State = "text" | "esc" | "escIntermediate" | "csi" | "osc" | "oscEsc" | "string" | "stringEsc";
 
-const PLAIN_TEXT = /(?:[\t\n\r\x20-\x7e]|[^\x00-\x9f\u202a-\u202e\u2066-\u2069\u2028\u2029\ufff9-\ufffb])+/y;
-const PLAIN_TEXT_WITH_CONTROLS = /[^\x1b\x80-\x9f\u202a-\u202e\u2066-\u2069\u2028\u2029\ufff9-\ufffb]+/y;
+const PLAIN_TEXT = /(?:[\t\n\r\x20-\x7e]|[^\x00-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029\ufff9-\ufffb])+/y;
+const PLAIN_TEXT_WITH_CONTROLS = /[^\x1b\x80-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029\ufff9-\ufffb]+/y;
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 
 /**

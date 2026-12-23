@@ -53,13 +53,7 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
       if (currentRevision !== undefined && currentRevision !== state.runRevision) delete inputs.forceSystemPrompt;
     }
     if (!guard.isCurrent(token) || !guard.isCurrent(state.contextToken)) throw new HttpError(410, "system prompt session is closed");
-    const snapshot = await capturePrompt(inputs, { model: live.model });
-    return {
-      ...snapshot,
-      toolSnippets: { ...(inputs.toolSnippets ?? {}) },
-      toolGuidelines: Object.fromEntries(Object.entries(inputs.toolGuidelines ?? {}).map(([name, guidelines]) => [name, [...guidelines]])),
-      promptGuidelines: [...(inputs.promptGuidelines ?? [])],
-    };
+    return await capturePrompt(inputs, { model: live.model });
   }
 
   function startEditorOnce(): Promise<Editor> {
@@ -117,7 +111,9 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
 
   pipeline.setProfile(createPromptProfileAdapter({
     guard,
-    baseOptions: () => state.context && state.contextToken && guard.isCurrent(state.contextToken) ? state.context.getSystemPromptOptions() : undefined,
+    baseOptions: () => state.context && state.contextToken && guard.isCurrent(state.contextToken)
+      ? structuredClone(state.context.getSystemPromptOptions())
+      : undefined,
     onApplied: (value) => {
       state.applied = value;
       errors.reset();

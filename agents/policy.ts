@@ -9,8 +9,8 @@ import { bashqolEnabled } from "../qol/config.ts";
 import { createPromptProfileAdapter } from "../system-prompt/profile.ts";
 import { WAKE } from "../session.ts";
 import { modelContextFilter } from "../session-facts.ts";
-import { checkTool } from "./capabilities.ts";
-import { capabilityPrompt, type Persona } from "./personas.ts";
+import { checkTool, guardToolCall, intersectCapabilities } from "./capabilities.ts";
+import { capabilityPrompt, type Capabilities, type Persona } from "./personas.ts";
 
 export const PERSONA_SECTION = "golden_ratio_persona";
 export const SUBAGENTS_SECTION = "golden_ratio_subagents";
@@ -76,6 +76,7 @@ export function personaToolSelection(persona: Persona, subagent = false): string
   return persona.tools ? (subagent ? persona.tools.filter((name) => !isSubagentTool(name)) : [...persona.tools]) : undefined;
 }
 
+/** Pure capability check for one persona; restricted bash input is not rewritten. */
 export function blockedToolReason(
   persona: Persona,
   name: string,
@@ -83,6 +84,71 @@ export function blockedToolReason(
   subagent = false,
 ): string | undefined {
   return subagent && isSubagentTool(name) ? "subagents cannot delegate" : checkTool(persona, name, input);
+}
+
+/**
+ * Enforce one persona for a live tool call: validate tools and bash allowlists, then rewrite
+ * allowed restricted bash input.command in place to use the sanitized trusted PATH.
+ */
+export function guardPersonaToolCall(
+  persona: Persona,
+  name: string,
+  input: Record<string, unknown>,
+  subagent = false,
+): string | undefined {
+  if (subagent && isSubagentTool(name)) return "subagents cannot delegate";
+  return guardToolCall(persona, name, input);
+}
+
+/** Effective capabilities after intersecting a parent's restrictions with a child persona's. */
+export function composedCapabilities(parent: Capabilities | undefined, child: Capabilities): Capabilities {
+  return intersectCapabilities(parent, child);
+}
+
+/**
+ * Tool names a delegated child may activate after intersecting parent and child tools.
+ * Returns undefined when both sides leave tools unrestricted.
+ */
+export function composedToolSelection(
+  parent: Capabilities | undefined,
+  persona: Persona,
+  subagent = false,
+): string[] | undefined {
+  const tools = composedCapabilities(parent, persona).tools;
+  if (tools === null) return undefined;
+  const selected = subagent ? tools.filter((name) => !isSubagentTool(name)) : tools;
+  return [...selected];
+}
+
+/**
+ * Pure parent+child check for a tool call. Pass the active main persona as parent and the
+ * delegated child persona as child; subagent=true also blocks delegation tools.
+ */
+export function composedBlockedToolReason(
+  parent: Capabilities | undefined,
+  child: Capabilities,
+  name: string,
+  input: Record<string, unknown>,
+  subagent = false,
+): string | undefined {
+  if (subagent && isSubagentTool(name)) return "subagents cannot delegate";
+  return checkTool(composedCapabilities(parent, child), name, input);
+}
+
+/**
+ * Live parent+child guard for subagent tool_call wiring: validates the intersection of parent
+ * and child tools/bash allowlists and rewrites allowed restricted bash input.command in place
+ * to run with the sanitized trusted PATH. Returns a block reason when the call is not allowed.
+ */
+export function guardComposedToolCall(
+  parent: Capabilities | undefined,
+  child: Capabilities,
+  name: string,
+  input: Record<string, unknown>,
+  subagent = false,
+): string | undefined {
+  if (subagent && isSubagentTool(name)) return "subagents cannot delegate";
+  return guardToolCall(composedCapabilities(parent, child), name, input);
 }
 
 /**
@@ -101,8 +167,21 @@ export interface SubagentComposition {
   readonly excludedTools: readonly string[];
 }
 
-export function subagentComposition(persona: Persona): SubagentComposition {
+type ParentCapabilitiesSource = Capabilities | (() => Capabilities | undefined);
+
+export function subagentComposition(
+  persona: Persona,
+  parentCapabilities?: ParentCapabilitiesSource,
+): SubagentComposition {
   const jobs = createBackgroundJobs();
+  const currentParent = (): { capabilities?: Capabilities; reason?: string } => {
+    try {
+      const capabilities = typeof parentCapabilities === "function" ? parentCapabilities() : parentCapabilities;
+      return { capabilities };
+    } catch (error) {
+      return { reason: `parent capabilities are unavailable: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  };
   return {
     excludes: (resolvedPath, sourceInfo) => isOwnExtension(resolvedPath, sourceInfo),
     excludedTools: SUBAGENT_BLOCKED_TOOLS,
@@ -113,7 +192,9 @@ export function subagentComposition(persona: Persona): SubagentComposition {
       pipeline.setPersona(() => ({ persona, subagent: true }));
       pipeline.setProfile(createPromptProfileAdapter());
       pi.on("tool_call", (event) => {
-        const reason = blockedToolReason(persona, event.toolName, event.input, true);
+        const parent = currentParent();
+        if (parent.reason) return { block: true, reason: parent.reason };
+        const reason = guardComposedToolCall(parent.capabilities, persona, event.toolName, event.input, true);
         return reason ? { block: true, reason } : undefined;
       });
     },

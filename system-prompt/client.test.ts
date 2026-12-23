@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { parseConfig } from "./engine.js";
+import { compose, parseConfig } from "./engine.js";
 import type { EditorState, PromptConfig } from "./model.ts";
 
 const html = readFileSync(new URL("./page.html", import.meta.url), "utf8");
@@ -385,6 +385,49 @@ test("raw mode copies current composition, retains blocks, and interpolation is 
 	assert.equal(ui.element("editor").value, state().snapshot.defaultPrompt, "entering raw always starts from the current composition");
 	ui.element("copy-prompt").click(); await flush();
 	assert.equal(ui.clipboard[0], ui.probe.composition.prompt);
+});
+
+test("raw preview composes the live profile across interpolation, undo/redo, and reload", async () => {
+	const ui = await browser(); await ui.reply(state());
+	ui.toggle("interpolate", true);
+	ui.element("mode-raw").click();
+	assert.equal(ui.probe.draft.profiles[0]!.interpolate, true);
+	ui.type("editor", "{{cwd}}");
+	assert.equal(ui.probe.draft.profiles[0]!.raw, "{{cwd}}");
+	assert.equal(ui.probe.composition.prompt, "D:/repo");
+	assert.equal(ui.element("preview-output").querySelector("pre")!.textContent, "D:/repo");
+	assert.equal(ui.probe.composition.prompt, compose(plain(ui.probe.draft.profiles[0]!), state().snapshot).prompt);
+
+	ui.element("undo").click();
+	assert.equal(ui.element("editor").value, state().snapshot.defaultPrompt);
+	assert.equal(ui.probe.composition.prompt, state().snapshot.defaultPrompt);
+	ui.element("redo").click();
+	assert.equal(ui.element("editor").value, "{{cwd}}");
+	assert.equal(ui.probe.composition.prompt, "D:/repo");
+
+	ui.toggle("interpolate", false);
+	assert.equal(ui.probe.composition.prompt, "{{cwd}}");
+	ui.toggle("interpolate", true);
+	assert.equal(ui.probe.composition.prompt, "D:/repo");
+	ui.type("editor", "prefix {{cwd}} suffix");
+	assert.equal(ui.probe.composition.prompt, "prefix D:/repo suffix");
+	ui.type("editor", "edited away");
+	assert.equal(ui.probe.composition.prompt, "edited away");
+
+	const reloaded = await browser(); await reloaded.reply(state());
+	reloaded.toggle("interpolate", true);
+	reloaded.element("mode-raw").click();
+	const remote = state();
+	remote.revision = "r2";
+	remote.config.profiles[0]!.mode = "raw";
+	remote.config.profiles[0]!.raw = "{{cwd}}";
+	remote.config.profiles[0]!.interpolate = true;
+	reloaded.element("reload-remote").click();
+	assert.equal(reloaded.element("action-dialog").open, true);
+	reloaded.confirm(); await reloaded.reply(remote);
+	assert.equal(reloaded.element("editor").value, "{{cwd}}");
+	assert.equal(reloaded.probe.composition.prompt, "D:/repo");
+	assert.equal(reloaded.probe.composition.prompt, compose(plain(reloaded.probe.draft.profiles[0]!), remote.snapshot).prompt);
 });
 
 test("save completion preserves every newer model edit and pending variable; Pi default saves immediately", async () => {
@@ -1042,4 +1085,56 @@ test("draft validation blocks direct invalid model mutations and sent-view fallb
 	assert.equal(ui.element("prompt-view").value, "live");
 	assert.match(ui.element("token-total").textContent, /~\d[\d,]* tokens/);
 	assert.match(ui.element("preview-output").textContent, /Keep \{\{literal\}\}/);
+});
+
+test("raw mode round-trip preserves interpolate preference in checkbox and saved config", async () => {
+	const ui = await browser(); await ui.reply(state());
+	ui.toggle("interpolate", true);
+	assert.equal(ui.element("interpolate").checked, true);
+	ui.element("mode-raw").click();
+	assert.equal(ui.probe.draft.profiles[0]!.interpolate, true);
+	assert.equal(ui.element("interpolate").checked, true);
+	ui.element("mode-blocks").click();
+	assert.equal(ui.element("interpolate").checked, true);
+	ui.element("save").click();
+	assert.equal(ui.post().config.profiles[0]!.interpolate, true);
+	await ui.reply({ config: ui.post().config, revision: "r2", history: [] });
+	ui.element("mode-raw").click();
+	ui.element("save").click();
+	assert.equal(ui.post().config.profiles[0]!.interpolate, true);
+	await ui.reply({ config: ui.post().config, revision: "r3", history: [] });
+});
+
+test("newer task failures outrank persistent operation failures and Retry retries the displayed failure", async () => {
+	const ui = await browser(); await ui.reply(state());
+	ui.type("editor", "draft"); ui.element("save").click(); await ui.fail();
+	assert.match(ui.element("status").textContent, /Save failed/);
+	let copies = 0;
+	ui.window.navigator.clipboard.writeText = async () => { copies++; throw new Error("denied"); };
+	ui.element("copy-prompt").click(); await flush();
+	assert.match(ui.element("status").textContent, /Copy failed/);
+	assert.equal(ui.element("retry").hidden, false);
+	const requestsBefore = ui.requests.length;
+	ui.window.navigator.clipboard.writeText = async () => { copies++; };
+	ui.element("retry").click(); await flush();
+	assert.equal(copies, 2);
+	assert.equal(ui.requests.length, requestsBefore);
+	assert.match(ui.element("status").textContent, /Save failed/);
+	ui.element("retry").click();
+	assert.equal(ui.requests.length, requestsBefore + 1);
+	await ui.reply({ config: ui.post().config, revision: "r2", history: [] });
+	assert.doesNotMatch(ui.element("status").textContent, /Save failed/);
+
+	const reverse = await browser(); await reverse.reply(state());
+	let reverseCopies = 0;
+	reverse.window.navigator.clipboard.writeText = async () => { reverseCopies++; throw new Error("denied"); };
+	reverse.element("copy-prompt").click(); await flush();
+	assert.match(reverse.element("status").textContent, /Copy failed/);
+	reverse.type("editor", "draft"); reverse.element("save").click(); await reverse.fail();
+	assert.match(reverse.element("status").textContent, /Save failed/);
+	const reverseRequests = reverse.requests.length;
+	reverse.element("retry").click();
+	assert.equal(reverse.requests.length, reverseRequests + 1);
+	assert.equal(reverseCopies, 1);
+	await reverse.reply({ config: reverse.post().config, revision: "r2", history: [] });
 });

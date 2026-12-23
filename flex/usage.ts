@@ -1,4 +1,5 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { resolve, sep } from "node:path";
 import { atomicWriteFile } from "../fs.ts";
 import { isRecord } from "../util.ts";
 import { listSessionFiles, mapConcurrent, READ_CONCURRENCY, sameSessionRevision, type SessionFile, type SessionRevision } from "./sessions.ts";
@@ -57,6 +58,24 @@ const revisionAtLeast = (candidate: SessionRevision, existing: SessionRevision):
 	return candidate.size > existing.size;
 };
 
+const isUnderRoot = (path: string, root: string): boolean =>
+	path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+
+const isUnderAnyRoot = (path: string, roots: readonly string[]): boolean =>
+	roots.some((root) => isUnderRoot(path, root));
+
+const canonicalRootsOf = async (dirs: readonly string[]): Promise<string[]> => {
+	const roots = new Set<string>();
+	await Promise.all(dirs.map(async (dir) => {
+		let root = resolve(dir);
+		try {
+			root = await realpath(dir);
+		} catch {}
+		roots.add(root);
+	}));
+	return [...roots];
+};
+
 const zoneKeyOf = (now: Date): string => `${dateKey(now)}|${-now.getTimezoneOffset()}`;
 
 const fingerprintOf = (records: Record<string, FileRecord>): string =>
@@ -88,7 +107,7 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 			if (stamp === state.cacheStamp) return { files: state.memoryFiles, diskStale: false };
 			const data: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 			if (isRecord(data) && data.version === CACHE_VERSION && isFileRecordMap(data.files)) {
-				const files = { ...state.memoryFiles, ...data.files };
+				const files = { ...data.files };
 				if (isOwner(epoch)) {
 					state.cacheStamp = stamp;
 					state.memoryFiles = files;
@@ -100,16 +119,20 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 		return { files: state.memoryFiles, diskStale: true };
 	};
 
-	const writeCache = async (cache: Cache, epoch: number): Promise<void> => {
+	const writeCache = async (cache: Cache, epoch: number, scanRoots: readonly string[]): Promise<void> => {
 		if (!isOwner(epoch)) return;
 		let output = cache;
 		try {
 			const existing: unknown = JSON.parse(await readFile(cachePath, "utf8"));
 			if (isRecord(existing) && existing.version === CACHE_VERSION && isFileRecordMap(existing.files)) {
 				const files = { ...cache.files };
-				for (const [path, local] of Object.entries(files)) {
-					const remote = existing.files[path];
-					if (remote && revisionAtLeast(remote, local)) files[path] = remote;
+				for (const [path, remote] of Object.entries(existing.files)) {
+					const local = files[path];
+					if (local) {
+						if (revisionAtLeast(remote, local)) files[path] = remote;
+					} else if (!isUnderAnyRoot(path, scanRoots)) {
+						files[path] = remote;
+					}
 				}
 				output = { ...cache, files };
 			}
@@ -124,39 +147,49 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 
 	const scanFiles = async (epoch: number): Promise<Scan> => {
 		const scanSeq = ++state.scanSeq;
-		const [cacheState, files] = await Promise.all([readCache(epoch), listSessionFiles(dirs())]);
+		const scanRoots = await canonicalRootsOf(dirs());
+		const [cacheState, files] = await Promise.all([readCache(epoch), listSessionFiles(scanRoots)]);
+		const scanNow = Date.now();
+		const scanDay = dateKey(new Date(scanNow));
 		const previous = cacheState.files;
 		const records: Record<string, FileRecord> = {};
 		const toParse: SessionFile[] = [];
 
 		for (const file of files) {
 			const cached = previous[file.path];
-			if (cached && sameSessionRevision(cached, file)) records[file.path] = cached;
+			if (cached && cached.localDay === scanDay && sameSessionRevision(cached, file)) records[file.path] = cached;
 			else toParse.push(file);
 		}
 
 		let changed = cacheState.diskStale;
 		if (toParse.length) {
 			await mapConcurrent(toParse, READ_CONCURRENCY, async (file) => {
-				const { parsed, cursor } = await parseSessionFile(file, state.cursors.get(file.path));
-				const record = parsed ? toFileRecord(file, parsed) : previous[file.path];
+				const { parsed, cursor } = await parseSessionFile(file, state.cursors.get(file.path), scanNow);
+				const record = parsed ? toFileRecord(file, parsed, undefined, scanDay) : previous[file.path];
 				if (record) records[file.path] = record;
 				changed ||= parsed !== undefined;
 				if (parsed && cursor && isOwner(epoch)) state.cursors.set(file.path, cursor);
 			});
 		}
+		const cacheRecords: Record<string, FileRecord> = {};
+		for (const [path, record] of Object.entries(previous)) {
+			if (Object.hasOwn(records, path)) continue;
+			if (isUnderAnyRoot(path, scanRoots)) continue;
+			cacheRecords[path] = record;
+		}
+		for (const [path, record] of Object.entries(records)) cacheRecords[path] = record;
 		const previousPaths = Object.keys(previous);
-		const recordPaths = Object.keys(records);
-		changed ||= previousPaths.length !== recordPaths.length
-			|| previousPaths.some((path) => !Object.hasOwn(records, path));
+		const cachePaths = Object.keys(cacheRecords);
+		changed ||= previousPaths.length !== cachePaths.length
+			|| previousPaths.some((path) => !Object.hasOwn(cacheRecords, path));
 		if (isOwner(epoch)) {
 			const live = new Set(files.map((file) => file.path));
 			for (const path of state.cursors.keys()) if (!live.has(path)) state.cursors.delete(path);
 		}
 		const scannedAt = Date.now();
 		if (isOwner(epoch)) {
-			state.memoryFiles = records;
-			if (changed) await writeCache({ version: CACHE_VERSION, files: records }, epoch).catch(() => {});
+			state.memoryFiles = cacheRecords;
+			if (changed) await writeCache({ version: CACHE_VERSION, files: cacheRecords }, epoch, scanRoots).catch(() => {});
 			if (isOwner(epoch)) state.scannedAt = scannedAt;
 		}
 		const sessions = Object.values(records).filter((record) => !record.empty && isMeaningfulSession(record.session)).length;

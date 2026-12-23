@@ -11,8 +11,8 @@ import { applyConfigPatch, generateWidgetKey, isValidClientId, loadConfigSnapsho
 import { createPresenceLock, listProcesses, presenceLockPath, publish, removeProcess, selectProcess, type PresenceState, type ProcessInfo } from "./processes.ts";
 import { buildActivity, DiscordPresence } from "./presence.ts";
 import { gitBranch } from "./runtime.ts";
-import { addTotals, emptyTotals, transcriptTotals, type UsageTotals } from "../session.ts";
-import { listSessionFiles, mapConcurrent, READ_CONCURRENCY } from "./sessions.ts";
+import { addTotals, emptyTotals, transcriptTotals, type SessionHeader, type UsageTotals } from "../session.ts";
+import { listSessionFiles, mapConcurrent, READ_CONCURRENCY, sameSessionRevision, type SessionRevision } from "./sessions.ts";
 import { createUsageStore, type UsageStore } from "./usage.ts";
 import { parseSessionFile } from "./usage-parser.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
@@ -30,7 +30,51 @@ const contains = (directory: string, path: string): boolean => {
 const CHILD_REFRESH_MS = 5000;
 const CHILD_RETRY_MS = 1000;
 const WIDGET_RETRY_MS = 500;
-type CachedChildSession = { size: number; mtimeMs: number; totals: UsageTotals };
+type CachedChildSession = SessionRevision & { totals: UsageTotals };
+
+type TranscriptManager = ExtensionContext["sessionManager"] & Partial<{
+	getHeader: () => SessionHeader | null;
+	getEntryCount: () => number;
+	getLeafId: () => string | null;
+	getLeafEntry: () => object | undefined;
+}>;
+type TranscriptSource =
+	| {
+		mode: "count";
+		manager: TranscriptManager;
+		sessionId: string;
+		header: SessionHeader | null | undefined;
+		headerKey: string;
+		count: number;
+		leafId: string | null | undefined;
+		leafEntry: object | undefined;
+	}
+	| {
+		mode: "entries";
+		manager: TranscriptManager;
+		sessionId: string;
+		header: SessionHeader | null | undefined;
+		headerKey: string;
+		entries: readonly unknown[];
+	};
+
+const headerKeyOf = (header: SessionHeader | null | undefined): string =>
+	header ? `${header.type}\0${header.id ?? ""}\0${header.version ?? ""}\0${header.cwd ?? ""}\0${header.timestamp ?? ""}\0${header.parentSession ?? ""}` : "";
+const sameEntries = (left: readonly unknown[], right: readonly unknown[]): boolean =>
+	left.length === right.length && right.every((entry, index) => left[index] === entry);
+const sameTranscriptSource = (cached: TranscriptSource | undefined, current: TranscriptSource): boolean => {
+	if (!cached || cached.mode !== current.mode || cached.manager !== current.manager
+		|| cached.sessionId !== current.sessionId || cached.headerKey !== current.headerKey) return false;
+	if (cached.mode === "count" && current.mode === "count") {
+		return cached.count === current.count && cached.leafId === current.leafId && cached.leafEntry === current.leafEntry;
+	}
+	return cached.mode === "entries" && current.mode === "entries" && sameEntries(cached.entries, current.entries);
+};
+const sameUsageTotals = (left: UsageTotals | undefined, right: UsageTotals | undefined): boolean =>
+	left === right || (left !== undefined && right !== undefined
+		&& left.input === right.input && left.output === right.output && left.cacheRead === right.cacheRead
+		&& left.cacheWrite === right.cacheWrite && left.reasoning === right.reasoning && left.total === right.total
+		&& left.cost === right.cost && left.messages === right.messages);
 
 export interface FlexCoordinatorDeps {
 	facts: SessionFacts;
@@ -70,7 +114,14 @@ export class FlexCoordinator {
 	private snapshotRevision = 0;
 	private selfSignature = "";
 	private branchCache?: { cwd: string; branch: string; at: number };
-	private publishedSelf?: { signature: string; at: number };
+	private transcriptCache?: { source: TranscriptSource; totals: UsageTotals };
+	private publishedSelf?: {
+		signature: string;
+		baseSignature: string;
+		at: number;
+		transcriptSource?: TranscriptSource;
+		childTotals?: UsageTotals;
+	};
 	private selectionCache?: FlexSelection;
 	private timers: NodeJS.Timeout[] = [];
 	private updateTimer?: NodeJS.Timeout;
@@ -167,9 +218,11 @@ export class FlexCoordinator {
 		if (!this.deps.facts.snapshot().interactive) return;
 		clearTimeout(this.updateTimer);
 		this.updateTimer = undefined;
-		this.publishSelfProcess();
-		await this.syncPresence(true);
-		await this.syncWidget().catch(this.deps.reportError);
+		const ctx = this.deps.facts.context();
+		const totals = ctx ? this.sessionTotals(ctx) : undefined;
+		this.publishSelfProcess(totals);
+		await this.syncPresence(true, undefined, totals);
+		await this.syncWidget({ totals }).catch(this.deps.reportError);
 	}
 
 	config = (): FlexConfig => this.configValue;
@@ -254,10 +307,10 @@ export class FlexCoordinator {
 		const parsed = await mapConcurrent(files, READ_CONCURRENCY, async (file) => {
 			if (activation !== this.childActivation) return undefined;
 			const cached = this.childSessions.get(file.path);
-			if (cached && cached.size === file.size && cached.mtimeMs === file.mtimeMs) return cached;
+			if (cached && sameSessionRevision(cached, file)) return cached;
 			// Always parse changed child files from the beginning so an in-place rewrite cannot poison
 			// an incremental cursor, and retain last-good totals on a transient read/parse failure.
-			const { parsed: session } = await parseSessionFile({ path: file.path, size: file.size, mtimeMs: file.mtimeMs });
+			const { parsed: session } = await parseSessionFile(file);
 			if (activation !== this.childActivation) return undefined;
 			if (!session) {
 				this.childRetry.add(sessionId);
@@ -265,7 +318,14 @@ export class FlexCoordinator {
 			}
 			const totals = emptyTotals();
 			for (const bucket of Object.values(session.days)) addTotals(totals, bucket);
-			const next: CachedChildSession = { size: file.size, mtimeMs: file.mtimeMs, totals };
+			const next: CachedChildSession = {
+				size: file.size,
+				mtimeMs: file.mtimeMs,
+				...(file.ctimeMs === undefined ? {} : { ctimeMs: file.ctimeMs }),
+				...(file.dev === undefined ? {} : { dev: file.dev }),
+				...(file.ino === undefined ? {} : { ino: file.ino }),
+				totals,
+			};
 			this.childSessions.set(file.path, next);
 			return next;
 		});
@@ -320,14 +380,63 @@ export class FlexCoordinator {
 		}, CHILD_RETRY_MS).unref();
 	}
 
-	private sessionTotals(ctx: ExtensionContext): UsageTotals {
+	private transcriptSource(ctx: ExtensionContext): TranscriptSource {
+		const manager = ctx.sessionManager as TranscriptManager;
+		const sessionId = manager.getSessionId();
+		const header = typeof manager.getHeader === "function" ? manager.getHeader() : undefined;
+		const headerKey = headerKeyOf(header);
+		const count = typeof manager.getEntryCount === "function" ? manager.getEntryCount() : undefined;
+		if (count !== undefined && typeof manager.getLeafEntry === "function") {
+			return {
+				mode: "count",
+				manager,
+				sessionId,
+				header,
+				headerKey,
+				count,
+				leafId: typeof manager.getLeafId === "function" ? manager.getLeafId() : undefined,
+				leafEntry: manager.getLeafEntry(),
+			};
+		}
+		return { mode: "entries", manager, sessionId, header, headerKey, entries: manager.getEntries() };
+	}
+
+	private transcriptTotalsFor(ctx: ExtensionContext, source = this.transcriptSource(ctx)): UsageTotals {
+		const cached = this.transcriptCache;
+		if (cached && sameTranscriptSource(cached.source, source)) return cached.totals;
+		const entries = source.mode === "entries" ? source.entries : source.manager.getEntries();
+		const totals = transcriptTotals(entries, source.header);
+		const stored: TranscriptSource = source.mode === "entries" ? { ...source, entries: source.entries.slice() } : source;
+		this.transcriptCache = { source: stored, totals };
+		return totals;
+	}
+
+	private sessionTotals(ctx: ExtensionContext, source?: TranscriptSource): UsageTotals {
 		const manager = ctx.sessionManager;
 		const sessionId = manager.getSessionId();
-		const totals = transcriptTotals(manager.getEntries());
+		const totals = { ...this.transcriptTotalsFor(ctx, source) };
 		const children = this.sessionChildren.get(sessionId)?.totals;
 		if (children) addTotals(totals, children);
 		if (!this.stopped) this.scheduleChildRefresh(sessionId);
 		return totals;
+	}
+
+	/** Reconcile caller-held totals with the live transcript source and child cache without rescanning when current. */
+	private resolveSessionTotals(ctx: ExtensionContext, knownTotals?: UsageTotals, currentSource = this.transcriptSource(ctx)): { totals: UsageTotals; source?: TranscriptSource } {
+		const sessionId = ctx.sessionManager.getSessionId();
+		const cached = this.transcriptCache;
+		if (cached && sameTranscriptSource(cached.source, currentSource)) {
+			const totals = { ...cached.totals };
+			const children = this.sessionChildren.get(sessionId)?.totals;
+			if (children) addTotals(totals, children);
+			if (!this.stopped) this.scheduleChildRefresh(sessionId);
+			return {
+				totals: knownTotals && sameUsageTotals(knownTotals, totals) ? knownTotals : totals,
+				source: cached.source,
+			};
+		}
+		const totals = this.sessionTotals(ctx, currentSource);
+		return { totals, source: this.transcriptCache?.source };
 	}
 
 	selection(): FlexSelection {
@@ -454,6 +563,7 @@ export class FlexCoordinator {
 		this.childDirty.clear();
 		this.childRetry.clear();
 		this.childEpochs.clear();
+		this.transcriptCache = undefined;
 		this.snapshotRevision++;
 		this.self = undefined;
 		this.selfSignature = "";
@@ -495,8 +605,8 @@ export class FlexCoordinator {
 			const ctx = this.deps.facts.context();
 			const snapshot = this.deps.facts.snapshot();
 			if (!snapshot.interactive || this.stopped || !ctx) return;
-			const sessionTotals = totals ?? this.sessionTotals(ctx);
-			const info: ProcessInfo = {
+			const now = Date.now();
+			const base = {
 				pid: process.pid,
 				sessionId: snapshot.sessionId,
 				sessionName: snapshot.sessionName,
@@ -507,12 +617,9 @@ export class FlexCoordinator {
 				branch: this.branchFor(snapshot.cwd),
 				thinking: snapshot.thinking,
 				contextPercent: ctx.getContextUsage()?.percent ?? null,
-				sessionTokens: sessionTotals.total,
-				sessionCost: sessionTotals.cost,
 				streaming: snapshot.working,
 				lastActivity: snapshot.lastActivity,
 				startedAt: snapshot.startedAt,
-				updatedAt: Date.now(),
 				presence: this.presence.state,
 				presenceError: this.presence.error ?? "",
 				widget: {
@@ -522,27 +629,64 @@ export class FlexCoordinator {
 					port: this.configValue.widget.port,
 				},
 			};
+			const baseSignature = JSON.stringify(base);
+			const sessionId = ctx.sessionManager.getSessionId();
+			let source: TranscriptSource | undefined;
+			if (totals === undefined) {
+				const published = this.publishedSelf;
+				if (published && now - published.at < 10_000 && published.baseSignature === baseSignature) {
+					source = this.transcriptSource(ctx);
+					if (sameTranscriptSource(published.transcriptSource, source)
+						&& sameUsageTotals(published.childTotals, this.sessionChildren.get(sessionId)?.totals)) {
+						this.scheduleChildRefresh(sessionId);
+						if (this.self) this.self = { ...this.self, updatedAt: now };
+						return;
+					}
+				}
+			}
+			const current = this.resolveSessionTotals(ctx, totals, source);
+			const sessionTotals = current.totals;
+			const info: ProcessInfo = {
+				...base,
+				sessionTokens: sessionTotals.total,
+				sessionCost: sessionTotals.cost,
+				updatedAt: now,
+			};
 			const signature = JSON.stringify({ ...info, updatedAt: 0 });
 			if (this.selfSignature !== signature) {
 				this.selfSignature = signature;
 				this.snapshotRevision++;
 			}
 			this.self = info;
-			if (this.publishedSelf?.signature === signature && info.updatedAt - this.publishedSelf.at < 10_000) return;
+			const childTotals = this.sessionChildren.get(sessionId)?.totals;
+			if (this.publishedSelf?.signature === signature && now - this.publishedSelf.at < 10_000) {
+				this.publishedSelf = {
+					...this.publishedSelf,
+					...(current.source ? { transcriptSource: current.source } : {}),
+					...(childTotals ? { childTotals } : {}),
+				};
+				return;
+			}
 			publish(info);
-			this.publishedSelf = { signature, at: info.updatedAt };
+			this.publishedSelf = {
+				signature,
+				baseSignature,
+				at: now,
+				...(current.source ? { transcriptSource: current.source } : {}),
+				...(childTotals ? { childTotals } : {}),
+			};
 		} catch (error) {
 			this.deps.reportError(error);
 		}
 	}
 
-	private async pushActivity(ctx: ExtensionContext, processes: number, epoch: number, session: SessionIdentity): Promise<void> {
+	private async pushActivity(ctx: ExtensionContext, processes: number, epoch: number, session: SessionIdentity, knownTotals?: UsageTotals): Promise<void> {
 		try {
 			// Session fields are live; all-time/day totals can lag two minutes without anyone noticing,
 			// and that turns the only expensive part (walking the session tree) into a rare scan.
 			const revision = this.snapshotRevision;
-			const totals = this.sessionTotals(ctx);
-			const vars = buildVariables(await this.variableContext(ctx, processes, 120_000, undefined, true, totals));
+			const totals = knownTotals ?? this.sessionTotals(ctx);
+			const context = await this.variableContext(ctx, processes, 120_000, undefined, true, totals);
 			const profile = this.configValue.presence;
 			if (this.stopped || epoch !== this.presenceEpoch || !this.deps.facts.isCurrent(session)
 				|| !profile.enabled || !isValidClientId(profile.clientId)) return;
@@ -550,17 +694,20 @@ export class FlexCoordinator {
 				if (this.deps.facts.snapshot().interactive) this.scheduleUpdate(0);
 				return;
 			}
+			const current = this.resolveSessionTotals(ctx, totals);
+			context.session = current.totals;
+			const vars = buildVariables(context);
 			if (this.presence.clientId !== profile.clientId || this.presence.state === "off" || this.presence.state === "error") {
 				this.presence.start(profile.clientId);
 			}
 			this.presence.setActivity(buildActivity(profile, vars, this.deps.facts.snapshot().startedAt));
-			this.publishSelfProcess();
+			this.publishSelfProcess(current.totals);
 		} catch (error) {
 			this.deps.reportError(error);
 		}
 	}
 
-	async syncPresence(push: boolean, processes?: ProcessInfo[]): Promise<void> {
+	async syncPresence(push: boolean, processes?: ProcessInfo[], totals?: UsageTotals): Promise<void> {
 		const ctx = this.deps.facts.context();
 		if (this.stopped || !this.deps.facts.snapshot().interactive || !ctx) return;
 		const config = this.configValue;
@@ -568,7 +715,9 @@ export class FlexCoordinator {
 		const active = processes ?? this.activeProcesses();
 		// Another process owns presence; a previous owner must stop pushing.
 		if (selectProcess(active, config.source)?.pid !== process.pid || !this.lock.claim()) return this.stopPresence();
-		if (this.presence.state === "off" || push) await this.pushActivity(ctx, active.length, ++this.presenceEpoch, this.deps.facts.identity());
+		if (this.presence.state === "off" || push) {
+			await this.pushActivity(ctx, active.length, ++this.presenceEpoch, this.deps.facts.identity(), totals);
+		}
 	}
 
 	private scheduleWidgetRetry(): void {
@@ -587,7 +736,7 @@ export class FlexCoordinator {
 			&& (entry.widget.port === undefined || entry.widget.port === port));
 	}
 
-	private async reconcileWidget(options: { refresh?: boolean; processes?: ProcessInfo[] } = {}): Promise<void> {
+	private async reconcileWidget(options: { refresh?: boolean; processes?: ProcessInfo[]; totals?: UsageTotals } = {}): Promise<void> {
 		const ctx = this.deps.facts.context();
 		const session = this.deps.facts.identity();
 		const generation = this.widgetGeneration;
@@ -640,7 +789,7 @@ export class FlexCoordinator {
 				this.widgetServer = server;
 				this.widgetError = this.reportedWidgetError = "";
 				needsSnapshot = true;
-				this.publishSelfProcess();
+				this.publishSelfProcess(options.totals);
 			} catch (error) {
 				if (this.stopped || !this.deps.facts.isCurrent(session) || startGeneration !== this.widgetGeneration) return;
 				if (this.retryableWidgetConflict(error, widget.port)) {
@@ -653,7 +802,7 @@ export class FlexCoordinator {
 		}
 		if (!needsSnapshot) return;
 		const revision = this.snapshotRevision;
-		const fresh = await this.variableContext(ctx, processes.length, 120_000, undefined, true);
+		const fresh = await this.variableContext(ctx, processes.length, 120_000, undefined, true, options.totals);
 		const latest = this.configValue.widget;
 		const server = this.widgetServer;
 		if (this.stopped || !this.deps.facts.isCurrent(session) || startGeneration !== this.widgetGeneration
@@ -667,12 +816,14 @@ export class FlexCoordinator {
 			this.scheduleUpdate(0);
 			return;
 		}
+		const current = this.resolveSessionTotals(ctx, options.totals);
+		fresh.session = current.totals;
 		server.setSnapshot(buildWidgetPayload(fresh));
 		this.widgetSnapshotAt = Date.now();
-		this.publishSelfProcess();
+		this.publishSelfProcess(current.totals);
 	}
 
-	async syncWidget(options: { refresh?: boolean; processes?: ProcessInfo[] } = {}): Promise<void> {
+	async syncWidget(options: { refresh?: boolean; processes?: ProcessInfo[]; totals?: UsageTotals } = {}): Promise<void> {
 		const previous = this.widgetRun;
 		const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() => this.reconcileWidget(options));
 		this.widgetRun = run;

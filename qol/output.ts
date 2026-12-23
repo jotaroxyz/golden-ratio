@@ -57,8 +57,10 @@ function createLineStream(
       return out.join("");
     },
     /** Release an unterminated line only when later carriage returns cannot still overwrite it. */
-    idle(): string {
-      return state.overwritten ? "" : flush();
+    idle(shouldRetain?: (line: string) => boolean): string {
+      if (state.overwritten) return "";
+      if (shouldRetain !== undefined && (state.current !== "" || state.pendingCR) && shouldRetain(state.current)) return "";
+      return flush();
     },
     flush,
   };
@@ -121,7 +123,7 @@ export function createProgressCleaner() {
     return out.join("");
   };
   const idle = () => {
-    const emitted = stream.idle();
+    const emitted = stream.idle((line) => PROGRESS.test(line.trim()));
     const out: string[] = [emitted];
     flushHeld(out);
     return out.join("");

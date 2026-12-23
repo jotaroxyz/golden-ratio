@@ -15,11 +15,20 @@ export function boot(env) {
 	const errorMessage = (error) => error instanceof Error ? error.message : String(error);
 
 	const fragment = new env.URLSearchParams(env.location.hash.replace(/^#/, ""));
-	const token = fragment.get("token") || "";
+	/** @type {{ getItem(key: string): string | null; setItem(key: string, value: string): void } | null} */
+	let tokenStorage = null;
+	try {
+		const candidate = /** @type {any} */ (env).sessionStorage ?? /** @type {any} */ (env.window).sessionStorage;
+		if (candidate && typeof candidate.getItem === "function" && typeof candidate.setItem === "function") tokenStorage = candidate;
+	} catch {}
+	let token = fragment.get("token") || "";
 	if (token) {
+		try { tokenStorage?.setItem("flex.token", token); } catch {}
 		fragment.delete("token");
 		const remaining = fragment.toString();
 		env.history.replaceState(null, "", `${env.location.pathname}${env.location.search}${remaining ? `#${remaining}` : ""}`);
+	} else {
+		try { token = tokenStorage?.getItem("flex.token") || ""; } catch {}
 	}
 
 	const store = createStore(env);
@@ -141,17 +150,61 @@ export function boot(env) {
 		}
 	};
 
+	/** @type {HTMLElement | null} */
+	let cardReturnFocus = null;
+	/** @returns {HTMLElement[]} */
+	const cardFocusables = () => {
+		const modal = $("card-modal");
+		const selectors = ["button", "[href]", "input", "select", "textarea", "[tabindex]"];
+		return /** @type {HTMLElement[]} */ ([...modal.querySelectorAll("*")].filter((node) => {
+			const el = /** @type {HTMLElement} */ (node);
+			if (el.hidden || /** @type {HTMLButtonElement} */ (el).disabled || el.getAttribute("tabindex") === "-1") return false;
+			return selectors.some((selector) => el.matches(selector));
+		}));
+	};
+	/** @param {boolean} inert */
+	const setCardBackgroundInert = (inert) => {
+		const app = /** @type {HTMLElement | null} */ (env.document.querySelector(".app"));
+		if (app) app.inert = inert;
+		$("savebar").inert = inert;
+	};
 	const openCardModal = () => {
-		if (!store.panel?.stats) return;
+		if (!store.panel?.stats || !$("card-modal").hidden) return;
+		const active = /** @type {HTMLElement | null} */ (env.document.activeElement);
+		cardReturnFocus = active && active !== env.document.body && active !== env.document.documentElement ? active : $("export-card");
 		card.renderFlexCard();
 		$("card-status").textContent = "";
 		$("card-modal").hidden = false;
+		setCardBackgroundInert(true);
+		$("card-close").focus();
 	};
 	const closeCardModal = () => {
-		$("card-modal").hidden = true;
+		const modal = $("card-modal");
+		if (modal.hidden) return;
+		modal.hidden = true;
+		setCardBackgroundInert(false);
 		const canvas = $("card-canvas");
 		canvas.width = 0;
 		canvas.height = 0;
+		const returnTo = cardReturnFocus;
+		cardReturnFocus = null;
+		if (returnTo && env.document.body.contains(returnTo) && typeof returnTo.focus === "function") returnTo.focus();
+	};
+	/** @param {KeyboardEvent} event */
+	const trapCardFocus = (event) => {
+		event.preventDefault?.();
+		const focusables = cardFocusables();
+		if (!focusables.length) {
+			const dialog = /** @type {HTMLElement | null} */ (env.document.querySelector(".modal"));
+			dialog?.focus();
+			return;
+		}
+		const active = /** @type {HTMLElement | null} */ (env.document.activeElement);
+		const index = active ? focusables.indexOf(active) : -1;
+		const next = event.shiftKey
+			? (index <= 0 ? focusables.length - 1 : index - 1)
+			: (index < 0 || index >= focusables.length - 1 ? 0 : index + 1);
+		focusables[next]?.focus();
 	};
 
 	ui.configurePages(pages, (index) => {
@@ -189,9 +242,14 @@ export function boot(env) {
 	on("save", () => void save());
 	on("reload", () => void loadState(store.dirty).then(() => !store.dirty && ui.setBar("hidden", "")).catch(reportError));
 	env.document.addEventListener("keydown", (event) => {
-		if (event.key === "Escape" && !$("card-modal").hidden) closeCardModal();
-		else if ((event.ctrlKey || event.metaKey) && event.key === "s") {
-			event.preventDefault();
+		const modalOpen = !$("card-modal").hidden;
+		if (modalOpen && event.key === "Escape") {
+			event.preventDefault?.();
+			closeCardModal();
+		} else if (modalOpen && event.key === "Tab") {
+			trapCardFocus(event);
+		} else if ((event.ctrlKey || event.metaKey) && event.key === "s") {
+			event.preventDefault?.();
 			void save();
 		}
 	});

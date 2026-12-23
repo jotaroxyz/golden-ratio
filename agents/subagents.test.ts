@@ -19,6 +19,11 @@ import { pickPersona } from "./picker.ts";
 
 const usage = () => ({ input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 
+async function installChildPersona(root: string, name = "worker", mode = "all"): Promise<void> {
+  await mkdir(join(root, "agents"), { recursive: true });
+  await writeFile(join(root, "agents", `${name}.md`), `---\nmode: ${mode}\n---\nWORKER`);
+}
+
 function subagentHarness(manager: SessionManager, root: string) {
   const pi = {
     getSettings: () => ({}),
@@ -460,6 +465,7 @@ test("close keeps subscribers and restore notifies them", async () => {
 test("restore tolerates malformed assistant content when recovering last activity", async () => {
   const { root, restore } = await isolateAgentDir("golden-ratio-malformed-");
   try {
+    await installChildPersona(root);
     const parentManager = SessionManager.create(root, join(root, "parent"));
     const parentId = parentManager.getSessionId();
     const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");
@@ -490,6 +496,7 @@ test("restore tolerates malformed assistant content when recovering last activit
 test("restore rejects escaped, symlinked, and corrupt child sessions", async () => {
   const { root, restore } = await isolateAgentDir("golden-ratio-containment-");
   try {
+    await installChildPersona(root);
     const parentManager = SessionManager.create(root, join(root, "parent"));
     const parentId = parentManager.getSessionId();
     const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");
@@ -531,6 +538,7 @@ test("restore rejects escaped, symlinked, and corrupt child sessions", async () 
 test("restore freezes paused runs that lack finishedAt", async () => {
   const { root, restore } = await isolateAgentDir("golden-ratio-paused-");
   try {
+    await installChildPersona(root);
     const parentManager = SessionManager.create(root, join(root, "parent"));
     const parentId = parentManager.getSessionId();
     const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");

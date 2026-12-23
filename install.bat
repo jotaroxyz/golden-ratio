@@ -1,9 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 for %%I in ("%~dp0.") do set "GR_SOURCE=%%~fI"
-set "GR_AGENT_DIR=%PI_CODING_AGENT_DIR%"
-if not defined GR_AGENT_DIR set "GR_AGENT_DIR=%USERPROFILE%\.pi\agent"
-for %%I in ("%GR_AGENT_DIR%") do set "GR_AGENT_DIR=%%~fI"
 set "GR_GIT_SOURCE=git:github.com/gyatstian/golden-ratio"
 
 if not exist "%GR_SOURCE%\package.json" (

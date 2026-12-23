@@ -16,7 +16,7 @@ export type ModelUsage = UsageCount;
 export type HourBucket = UsageCount;
 export type UsageEvent = { time: number; model: string; totals: UsageTotals };
 
-export type FileRecord = SessionRevision & (
+export type FileRecord = SessionRevision & { localDay?: string } & (
 	| { empty: 1; session?: never; events?: never; days?: never }
 	| {
 		empty?: never;
@@ -37,7 +37,19 @@ export type FileRecord = SessionRevision & (
 const COUNT_KEYS = ["total", "cost", "messages"] as const;
 const TOTAL_KEYS = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "total", "cost", "messages"] as const;
 export const FUTURE_TOLERANCE_MS = 5 * 60_000;
-const ANCHOR_WINDOW = 64 * 1024;
+
+const emptyRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
+const copyRecord = <T>(record: Record<string, T>): Record<string, T> => {
+	const copy = emptyRecord<T>();
+	for (const [key, value] of Object.entries(record)) copy[key] = value;
+	return copy;
+};
+const plainRecord = <T>(record: Record<string, T>): Record<string, T> =>
+	Object.fromEntries(Object.entries(record));
+const plainNestedRecord = <T>(record: Record<string, Record<string, T>>): Record<string, Record<string, T>> =>
+	Object.fromEntries(Object.entries(record).map(([key, nested]) => [key, plainRecord(nested)]));
+const plainHourMap = (record: Map<string, Map<number, HourBucket>>): Record<string, Record<number, HourBucket>> =>
+	Object.fromEntries([...record].map(([key, hours]) => [key, Object.fromEntries(hours)]));
 
 const isUsageTotalsRecord = (value: unknown): value is UsageTotals => {
 	if (!isRecord(value)) return false;
@@ -97,6 +109,7 @@ export const isFileRecord = (value: unknown): value is FileRecord => {
 	for (const key of ["ctimeMs", "dev", "ino"] as const) {
 		if (value[key] !== undefined && typeof value[key] !== "number") return false;
 	}
+	if (value.localDay !== undefined && typeof value.localDay !== "string") return false;
 	if (value.empty === 1) return true;
 	if (value.empty !== undefined) return false;
 	if (value.project !== undefined && typeof value.project !== "string") return false;
@@ -112,7 +125,7 @@ export const isFileRecord = (value: unknown): value is FileRecord => {
 	return isSessionSummary(value.session);
 };
 
-const NEEDLE_RE = /"usage":|"toolName":|"toolCall"|"role":"user"|"role":"assistant"|"type":"compaction"|"type":"branch_summary"/;
+const NEEDLE_RE = /"usage"\s*:\s*|"toolName"\s*:\s*|"toolCall"|"role"\s*:\s*"(?:user|assistant)"|"type"\s*:\s*"(?:compaction|branch_summary)"/;
 
 const tokenCount = (value: unknown): number =>
 	typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
@@ -137,8 +150,14 @@ const contentOutput = (content: unknown): boolean => {
 };
 
 export const addModelMap = (target: Record<string, ModelUsage>, source: Record<string, ModelUsage> | undefined): void => {
-	if (source) {
-		for (const [name, usage] of Object.entries(source)) addCount((target[name] ??= emptyCount()), usage);
+	if (!source) return;
+	for (const [name, usage] of Object.entries(source)) {
+		let row = Object.hasOwn(target, name) ? target[name] : undefined;
+		if (!row) {
+			row = emptyCount();
+			Object.defineProperty(target, name, { value: row, enumerable: true, configurable: true, writable: true });
+		}
+		addCount(row, usage);
 	}
 };
 
@@ -164,10 +183,10 @@ const endOfLocalDay = (now = Date.now()): number => {
 
 /** Localize raw usage timestamps into the reader's local calendar at read time. */
 export const localizeUsageEvents = (events: readonly UsageEvent[], now = Date.now()): LocalizedUsage => {
-	const days: Record<string, UsageTotals> = {};
-	const dayHours: Record<string, Record<number, HourBucket>> = {};
-	const dayModels: Record<string, Record<string, ModelUsage>> = {};
-	const models: Record<string, ModelUsage> = {};
+	const days = emptyRecord<UsageTotals>();
+	const dayHours = new Map<string, Map<number, HourBucket>>();
+	const dayModels = emptyRecord<Record<string, ModelUsage>>();
+	const models = emptyRecord<ModelUsage>();
 	for (const event of events) {
 		const key = validLocalDate(event.time, now);
 		if (!key) continue;
@@ -175,12 +194,26 @@ export const localizeUsageEvents = (events: readonly UsageEvent[], now = Date.no
 		addTotals((days[key] ??= emptyTotals()), event.totals);
 		if (event.totals.total > 0 || event.totals.cost > 0 || event.totals.messages > 0) {
 			const count: UsageCount = { total: event.totals.total, cost: event.totals.cost, messages: event.totals.messages };
-			addCount((dayHours[key] ??= {})[date.getHours()] ??= emptyCount(), count);
-			addCount((dayModels[key] ??= {})[event.model] ??= emptyCount(), count);
+			let hours = dayHours.get(key);
+			if (!hours) {
+				hours = new Map<number, HourBucket>();
+				dayHours.set(key, hours);
+			}
+			const hour = date.getHours();
+			let hourBucket = hours.get(hour);
+			if (!hourBucket) hours.set(hour, hourBucket = emptyCount());
+			addCount(hourBucket, count);
+			const dayModel = (dayModels[key] ??= emptyRecord<ModelUsage>());
+			addCount((dayModel[event.model] ??= emptyCount()), count);
 			addCount((models[event.model] ??= emptyCount()), count);
 		}
 	}
-	return { days, dayHours, dayModels, models };
+	return {
+		days: plainRecord(days),
+		dayHours: plainHourMap(dayHours),
+		dayModels: plainNestedRecord(dayModels),
+		models: plainRecord(models),
+	};
 };
 
 type ForkOrigin = { signatures: ReadonlySet<string>; ids: ReadonlySet<string> };
@@ -208,10 +241,7 @@ type ParseState = {
 };
 
 type CursorAnchor = {
-	headLen: number;
-	headHash: string;
-	tailStart: number;
-	tailHash: string;
+	prefixHash: string;
 };
 
 export type SessionParseCursor = {
@@ -219,6 +249,8 @@ export type SessionParseCursor = {
 	offset: number;
 	state: ParseState;
 	anchor?: CursorAnchor;
+	mtimeMs?: number;
+	ctimeMs?: number;
 	dev?: number;
 	ino?: number;
 };
@@ -232,8 +264,8 @@ const createParseState = (maxTime: number, forkOrigin?: ForkOrigin): ParseState 
 	currentRun: 0,
 	events: [],
 	activityTimes: [],
-	tools: {},
-	stops: {},
+	tools: emptyRecord<SessionToolUsage>(),
+	stops: emptyRecord<number>(),
 	userMessages: 0,
 	assistantMs: 0,
 	longestRun: 0,
@@ -250,7 +282,7 @@ type Transaction = {
 };
 
 const createTransaction = (base: ParseState, maxTime = base.maxTime): Transaction => {
-	const tools: Record<string, SessionToolUsage> = {};
+	const tools = emptyRecord<SessionToolUsage>();
 	for (const [name, usage] of Object.entries(base.tools)) tools[name] = { ...usage };
 	const state: ParseState = {
 		...base,
@@ -258,7 +290,7 @@ const createTransaction = (base: ParseState, maxTime = base.maxTime): Transactio
 		events: [...base.events],
 		activityTimes: [...base.activityTimes],
 		tools,
-		stops: { ...base.stops },
+		stops: copyRecord(base.stops),
 	};
 	return {
 		state,
@@ -362,10 +394,11 @@ const processCompleteLine = (tx: Transaction, rawLine: string): void => {
 };
 
 const parsedFromState = (state: ParseState) => {
-	const localized = localizeUsageEvents(state.events);
+	const dayEnd = state.maxTime - 1;
+	const localized = localizeUsageEvents(state.events, dayEnd);
 	const activityDays = new Set(Object.keys(localized.days));
 	for (const time of state.activityTimes) {
-		const key = validLocalDate(time);
+		const key = validLocalDate(time, dayEnd);
 		if (!key) continue;
 		activityDays.add(key);
 		(localized.days[key] ??= emptyTotals());
@@ -385,8 +418,8 @@ const parsedFromState = (state: ParseState) => {
 		events: state.events,
 		activityTimes: state.activityTimes,
 		activeDays: activityDays.size,
-		tools: state.tools,
-		stops: state.stops,
+		tools: plainRecord(state.tools),
+		stops: plainRecord(state.stops),
 		userMessages: state.userMessages,
 		assistantMs: state.assistantMs,
 		longestRun: state.longestRun,
@@ -526,8 +559,8 @@ const readHeaderFromHandle = async (handle: Awaited<ReturnType<typeof open>>): P
 	return undefined;
 };
 
-export function parseSessionBuffer(buf: Buffer): ParsedSession {
-	const maxTime = endOfLocalDay();
+export function parseSessionBuffer(buf: Buffer, now = Date.now()): ParsedSession {
+	const maxTime = endOfLocalDay(now);
 	const header = findHeaderInBuffer(buf);
 	const parentPath = resolveParentPath(header?.parentSession);
 	const forkOrigin = parentPath ? readForkOriginSync(parentPath) : undefined;
@@ -543,56 +576,51 @@ export function parseSessionBuffer(buf: Buffer): ParsedSession {
 	return parsedFromState(tx.state);
 }
 
-const digest = (buf: Buffer): string => createHash("sha256").update(buf).digest("hex");
+type HashState = ReturnType<typeof createHash>;
 
-const readRange = async (handle: Awaited<ReturnType<typeof open>>, start: number, length: number): Promise<Buffer | undefined> => {
-	if (length <= 0) return Buffer.alloc(0);
-	const buffer = Buffer.allocUnsafe(length);
-	let offset = 0;
-	while (offset < length) {
-		const { bytesRead } = await handle.read(buffer, offset, length - offset, start + offset);
-		if (bytesRead <= 0) return undefined;
-		offset += bytesRead;
+const updateHashRange = async (handle: Awaited<ReturnType<typeof open>>, start: number, length: number, hash: HashState): Promise<boolean> => {
+	const buffer = Buffer.allocUnsafe(64 * 1024);
+	let read = 0;
+	while (read < length) {
+		const want = Math.min(buffer.length, length - read);
+		const { bytesRead } = await handle.read(buffer, 0, want, start + read);
+		if (bytesRead <= 0) return false;
+		hash.update(buffer.subarray(0, bytesRead));
+		read += bytesRead;
 	}
-	return buffer;
-};
-
-const buildAnchor = async (handle: Awaited<ReturnType<typeof open>>, offset: number): Promise<CursorAnchor | undefined> => {
-	if (offset <= 0) return undefined;
-	const headLen = Math.min(offset, ANCHOR_WINDOW);
-	const head = await readRange(handle, 0, headLen);
-	if (!head) return undefined;
-	const tailStart = Math.max(0, offset - ANCHOR_WINDOW);
-	const tail = await readRange(handle, tailStart, offset - tailStart);
-	if (!tail) return undefined;
-	return { headLen, headHash: digest(head), tailStart, tailHash: digest(tail) };
+	return true;
 };
 
 const cursorMatches = async (
 	handle: Awaited<ReturnType<typeof open>>,
 	cursor: SessionParseCursor,
-	info: { dev: number; ino: number },
-): Promise<boolean> => {
-	if (cursor.offset <= 0 || !cursor.anchor) return false;
-	if (cursor.dev !== undefined && cursor.ino !== undefined && (cursor.dev !== info.dev || cursor.ino !== info.ino)) return false;
-	const head = await readRange(handle, 0, cursor.anchor.headLen);
-	if (!head || digest(head) !== cursor.anchor.headHash) return false;
-	const tail = await readRange(handle, cursor.anchor.tailStart, cursor.offset - cursor.anchor.tailStart);
-	if (!tail || digest(tail) !== cursor.anchor.tailHash) return false;
-	return true;
+	info: { size: number; mtimeMs: number; ctimeMs?: number; dev: number; ino: number },
+): Promise<HashState | undefined> => {
+	if (cursor.offset <= 0 || !cursor.anchor) return undefined;
+	if (cursor.dev !== undefined && cursor.ino !== undefined && (cursor.dev !== info.dev || cursor.ino !== info.ino)) return undefined;
+	if (info.size === cursor.size) {
+		if (cursor.mtimeMs !== undefined && info.mtimeMs !== cursor.mtimeMs) return undefined;
+		if (cursor.ctimeMs !== undefined && info.ctimeMs !== undefined && info.ctimeMs !== cursor.ctimeMs) return undefined;
+	}
+	if (info.size < cursor.offset) return undefined;
+	const hash = createHash("sha256");
+	if (!await updateHashRange(handle, 0, cursor.offset, hash)) return undefined;
+	return hash.copy().digest("hex") === cursor.anchor.prefixHash ? hash : undefined;
 };
 
-export async function parseSessionFile(file: SessionFile, cursor?: SessionParseCursor): Promise<{ parsed?: ParsedSession; cursor?: SessionParseCursor }> {
+export async function parseSessionFile(file: SessionFile, cursor?: SessionParseCursor, now = Date.now()): Promise<{ parsed?: ParsedSession; cursor?: SessionParseCursor }> {
 	try {
-		const maxTime = endOfLocalDay();
+		const maxTime = endOfLocalDay(now);
 		const handle = await open(file.path, "r");
 		try {
 			const info = await handle.stat();
 			const header = await readHeaderFromHandle(handle);
 			const parentPath = resolveParentPath(header?.parentSession, file.path);
-			const reusable = cursor !== undefined
+			const reusableHash = cursor !== undefined
+				&& cursor.state.maxTime === maxTime
 				&& info.size >= cursor.offset
-				&& await cursorMatches(handle, cursor, info) ? cursor : undefined;
+				? await cursorMatches(handle, cursor, info) : undefined;
+			const reusable = reusableHash ? cursor : undefined;
 			let startOffset = reusable ? reusable.offset : 0;
 			const knownForkOrigin = reusable?.state.forkOrigin;
 			const forkOrigin = knownForkOrigin ?? (parentPath ? await readForkOriginAsync(parentPath) : undefined);
@@ -600,7 +628,7 @@ export async function parseSessionFile(file: SessionFile, cursor?: SessionParseC
 			if (reusable) {
 				base = { ...reusable.state, forkOrigin: forkOrigin ?? reusable.state.forkOrigin, maxTime };
 			}
-			const run = async (from: number, initial: ParseState) => {
+			const run = async (from: number, initial: ParseState, hash: HashState) => {
 				const tx = createTransaction(initial, maxTime);
 				let pending: Buffer[] = [];
 				let position = from;
@@ -619,9 +647,14 @@ export async function parseSessionFile(file: SessionFile, cursor?: SessionParseC
 						const piece = chunk.subarray(start, newline);
 						if (pending.length > 0) {
 							pending.push(Buffer.from(piece));
-							processCompleteLine(tx, Buffer.concat(pending).toString("utf8"));
+							const line = Buffer.concat(pending);
+							hash.update(line);
+							hash.update("\n");
+							processCompleteLine(tx, line.toString("utf8"));
 							pending = [];
 						} else {
+							hash.update(piece);
+							hash.update("\n");
 							processCompleteLine(tx, piece.toString("utf8"));
 						}
 						start = newline + 1;
@@ -631,22 +664,24 @@ export async function parseSessionFile(file: SessionFile, cursor?: SessionParseC
 				}
 				const tail = pending.length > 0 ? Buffer.concat(pending).toString("utf8") : "";
 				const parsed = tail.length > 0 ? parsedWithTail(tx.state, tail) : parsedFromState(tx.state);
-				return { tx, parsed, position, lastComplete };
+				return { tx, parsed, position, lastComplete, hash };
 			};
-			let result = await run(startOffset, base);
+			let result = await run(startOffset, base, reusableHash ?? createHash("sha256"));
 			if (startOffset > 0) {
 				const after = await handle.stat();
 				if (after.size < startOffset) {
 					startOffset = 0;
-					result = await run(0, createParseState(maxTime, forkOrigin));
+					result = await run(0, createParseState(maxTime, forkOrigin), createHash("sha256"));
 				}
 			}
-			const anchor = await buildAnchor(handle, result.lastComplete);
+			const anchor = result.lastComplete > 0 ? { prefixHash: result.hash.digest("hex") } : undefined;
 			const cursorResult: SessionParseCursor = {
 				size: result.position,
 				offset: result.lastComplete,
 				state: result.tx.state,
 				...(anchor ? { anchor } : {}),
+				...(Number.isFinite(info.mtimeMs) ? { mtimeMs: info.mtimeMs } : {}),
+				...(Number.isFinite(info.ctimeMs) ? { ctimeMs: info.ctimeMs } : {}),
 				...(Number.isFinite(info.dev) ? { dev: info.dev } : {}),
 				...(Number.isFinite(info.ino) ? { ino: info.ino } : {}),
 			};
@@ -674,16 +709,17 @@ const summaryOf = (file: SessionFile, parsed: ParsedSession, startedAt: number, 
 	...pick(parsed, ["models", "tools", "userMessages", "assistantMs", "longestRun", "peakContext", "compactions", "assistantOutput", "stops"]),
 });
 
-export const toFileRecord = (file: SessionFile, parsed: ParsedSession, _cutoff30d?: string): FileRecord => {
+export const toFileRecord = (file: SessionFile, parsed: ParsedSession, _cutoff30d?: string, localDay = dateKey(new Date())): FileRecord => {
 	const totals = emptyTotals();
 	for (const event of parsed.events) addTotals(totals, event.totals);
 	if (!hasSessionActivity(totals, parsed.tools, parsed.assistantOutput)) {
-		return { ...revisionFields(file), empty: 1 };
+		return { ...revisionFields(file), localDay, empty: 1 };
 	}
 	const startedAt = parsed.startedAt ?? file.mtimeMs;
 	const session = summaryOf(file, parsed, startedAt, totals);
 	return {
 		...revisionFields(file),
+		localDay,
 		...(parsed.project ? { project: parsed.project, projectLabel: parsed.projectLabel } : {}),
 		events: parsed.events,
 		activityTimes: parsed.activityTimes,

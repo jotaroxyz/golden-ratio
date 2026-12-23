@@ -97,9 +97,11 @@ test("theme invalidation refreshes cached prompts and uninstall restores native 
   let palette = dark;
   setThemeInstance(palette);
   const native = new UserMessageComponent("hello").render(80);
+  const nativeSecond = new UserMessageComponent("world").render(80);
   const restore = installUserPrompts(() => palette, () => []);
   try {
     const component = new UserMessageComponent("hello");
+    const second = new UserMessageComponent("world");
     const before = component.render(80);
     assert.equal(before.length, 1);
     assert.equal(component.render(80), before);
@@ -112,8 +114,8 @@ test("theme invalidation refreshes cached prompts and uninstall restores native 
     restore();
     restore();
     setThemeInstance(dark);
-    component.setOutputPad(1);
     assert.deepEqual(component.render(80), native);
+    assert.deepEqual(second.render(80), nativeSecond);
     assert.deepEqual(new UserMessageComponent("hello").render(80), native);
   } finally { restore(); initTheme("dark"); }
 });

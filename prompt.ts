@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import type { BuildSystemPromptOptions, ContextWithSystemEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sameTools, isRecord } from "./util.ts";
+import { normalizeNewlines, normalizePromptInputs } from "./system-prompt/host.ts";
 import { PERSONA_SECTION, SUBAGENTS_SECTION, SUBAGENT_NOTE, personaPromptSection, personaToolSelection } from "./agents/policy.ts";
 import type { Persona } from "./agents/personas.ts";
 
@@ -25,7 +26,7 @@ export interface PromptStages {
   profile?: ProfilePromptInput;
   /** Host selected tools before upstream handlers ran; distinguishes explicit option edits from live setActiveTools calls. */
   baselineTools?: readonly string[];
-  /** Explicit requested loadout for re-composing a request/preview without transferring persona tool ownership. */
+  /** Fallback requested loadout for re-composing a request/preview when no persona owns the tool selection. */
   selectedTools?: readonly string[];
 }
 
@@ -66,19 +67,24 @@ function canonicalTools(requested: readonly string[], active: readonly string[])
 
 /** Single prompt-assembly pipeline; stages run in order: persona section/tools, profile filter, selected/active tool reconciliation. */
 export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromptOptions, stages: PromptStages = {}) {
-  const inputs = options as PromptOptionsInput;
+  const inputs = normalizePromptInputs(options as PromptOptionsInput);
   inputs.sections ??= {};
   const { persona, profile } = stages;
   const live = pi.getActiveTools();
   let personaTools: string[] | undefined;
   if (persona?.persona) personaTools = personaToolSelection(persona.persona, persona.subagent);
   let requested: readonly string[];
-  if (stages.selectedTools !== undefined) requested = stages.selectedTools;
-  else if (personaTools !== undefined) requested = personaTools;
+  if (personaTools !== undefined) requested = personaTools;
+  else if (stages.selectedTools !== undefined) requested = stages.selectedTools;
   else if (stages.baselineTools !== undefined && !sameTools(inputs.selectedTools ?? [], stages.baselineTools)) requested = inputs.selectedTools ?? live;
   else requested = live;
   const desired = canonicalTools(requested, live);
-  inputs.selectedTools = [...desired];
+  const keepRequested = inputs.selectedTools !== undefined
+    && personaTools === undefined
+    && stages.selectedTools === undefined
+    && (stages.baselineTools === undefined || sameTools(inputs.selectedTools, stages.baselineTools))
+    && sameTools(desired, inputs.selectedTools);
+  if (!keepRequested) inputs.selectedTools = [...desired];
   const disabled = new Set(profile?.disabledTools ?? []);
   const hidden = new Set(inputs.hiddenTools ?? []);
   const effective = desired.filter((name) => !disabled.has(name) && !hidden.has(name));
@@ -86,12 +92,12 @@ export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromp
     const activePersona = persona.persona;
     const section = activePersona ? personaSection(activePersona, Boolean(persona.subagent), effective) : undefined;
     if (section === undefined) delete inputs.sections[PERSONA_SECTION];
-    else inputs.sections[PERSONA_SECTION] = section;
+    else inputs.sections[PERSONA_SECTION] = normalizeNewlines(section);
     const available = !persona.subagent && persona.available?.length && effective.includes("delegate")
-      ? persona.available.map((c) => `${c.name}${c.description ? `: ${c.description}` : ""}`).join("\n")
+      ? persona.available.map((c) => `${c.name}${c.description ? `: ${normalizeNewlines(c.description)}` : ""}`).join("\n")
       : undefined;
     if (available === undefined) delete inputs.sections[SUBAGENTS_SECTION];
-    else inputs.sections[SUBAGENTS_SECTION] = available;
+    else inputs.sections[SUBAGENTS_SECTION] = normalizeNewlines(available);
   }
   const activeTools = sameTools(desired, live) ? undefined : [...desired];
   return {
@@ -169,6 +175,10 @@ interface RunState {
   adapter?: ProfileAdapter;
   disabledTools: readonly string[];
   disabledSet: ReadonlySet<string>;
+  baselineTools: readonly string[];
+  preAssemblyTools: readonly string[];
+  appliedTools: readonly string[];
+  generation: number;
 }
 
 interface PipelineState {
@@ -178,6 +188,9 @@ interface PipelineState {
   persona?: { owner: object; provider: () => PersonaPromptInput | undefined };
   profile?: { owner: object; adapter: ProfileAdapter };
   run?: RunState;
+  runGeneration: number;
+  knownTools?: string[];
+  pendingBase?: PromptInputs;
   disposers: (() => void)[];
   consumers: number;
   channelOff?: () => void;
@@ -186,7 +199,7 @@ interface PipelineState {
 const PIPELINE_CHANNEL = "golden-ratio:prompt-pipeline";
 
 function newState(): PipelineState {
-  return { beforeInstalled: false, contextInstalled: false, toolInstalled: false, disposers: [], consumers: 0 };
+  return { beforeInstalled: false, contextInstalled: false, toolInstalled: false, runGeneration: 0, disposers: [], consumers: 0 };
 }
 
 function discoverState(pi: ExtensionAPI): PipelineState | undefined {
@@ -211,7 +224,15 @@ function cloneOptions(options: BuildSystemPromptOptions): PromptInputs {
   delete copy.forceSystemPrompt;
   const record = copy as unknown as Record<string, unknown>;
   for (const key of Object.keys(record)) if (record[key] === undefined) delete record[key];
-  return copy as PromptInputs;
+  return normalizePromptInputs(copy as PromptInputs);
+}
+
+function observeActiveTools(pi: ExtensionAPI): string[] | undefined {
+  try {
+    return [...pi.getActiveTools()];
+  } catch {
+    return undefined;
+  }
 }
 
 function hostBaseOptions(ctx: ExtensionContext | undefined): BuildSystemPromptOptions | undefined {
@@ -220,15 +241,26 @@ function hostBaseOptions(ctx: ExtensionContext | undefined): BuildSystemPromptOp
   return typeof get === "function" ? get.call(ctx) : undefined;
 }
 
-function captureBaseline(adapter: ProfileAdapter | undefined, ctx: ExtensionContext | undefined, options: BuildSystemPromptOptions): PromptInputs {
-  const source = adapter?.baseOptions?.(ctx) ?? hostBaseOptions(ctx);
-  return cloneOptions(source ?? options);
+function resolveBaselineTools(
+  hostTools: readonly string[] | undefined,
+  eventTools: readonly string[] | undefined,
+  liveTools: readonly string[],
+  knownTools: readonly string[] | undefined,
+): string[] {
+  const event = [...(eventTools ?? liveTools)];
+  const live = [...liveTools];
+  // When event and live agree, no handler diverged the two views; adopt the observed loadout even
+  // if knownTools is stale from an earlier run.
+  if (sameTools(event, live)) return event;
+  if (knownTools !== undefined) return [...knownTools];
+  if (hostTools !== undefined) return [...hostTools];
+  return event;
 }
 
 /** Strip pipeline-owned snapshot fields so preview only replays upstream deltas. */
-function upstreamSnapshot(base: PromptInputs, options: BuildSystemPromptOptions): PromptInputs {
+function upstreamSnapshot(base: PromptInputs, options: BuildSystemPromptOptions, selectedTools: readonly string[]): PromptInputs {
   const snapshot = cloneOptions(options);
-  snapshot.selectedTools = [...(base.selectedTools ?? [])];
+  snapshot.selectedTools = [...selectedTools];
   const baseSections = base.sections;
   for (const key of [PERSONA_SECTION, SUBAGENTS_SECTION]) {
     if (Object.hasOwn(baseSections, key)) snapshot.sections[key] = baseSections[key]!;
@@ -242,35 +274,65 @@ function clonePersona(input: PersonaPromptInput | undefined): PersonaPromptInput
 }
 
 function installBeforeAgentStart(pi: ExtensionAPI, state: PipelineState): () => void {
-  return trackDisposer(pi.on("before_agent_start", (event, ctx) => {
+  const offBefore = trackDisposer(pi.on("before_agent_start", (event, ctx) => {
+    state.run = undefined;
+    const generation = ++state.runGeneration;
     const options = event.systemPromptOptions as PromptOptionsInput;
     options.sections ??= {};
     const adapter = state.profile?.adapter;
-    const baseline = captureBaseline(adapter, ctx, options);
-    const baselineTools = baseline.selectedTools;
-    const upstreamForce = options.forceSystemPrompt;
+    const pendingBase = state.pendingBase;
+    state.pendingBase = undefined;
+    const hostSource = adapter?.baseOptions?.(ctx) ?? hostBaseOptions(ctx);
+    const eventTools = [...(options.selectedTools ?? pi.getActiveTools())];
+    const liveTools = [...pi.getActiveTools()];
+    const baselineTools = resolveBaselineTools(hostSource?.selectedTools, eventTools, liveTools, state.knownTools);
+    const baseSource = pendingBase && sameTools(pendingBase.selectedTools ?? [], baselineTools) ? pendingBase : hostSource;
+    const baseline = cloneOptions(baseSource ?? options);
+    if (baseline.selectedTools === undefined) baseline.selectedTools = [...baselineTools];
+    state.knownTools = [...baselineTools];
+    const preAssemblyTools = [...(options.selectedTools ?? liveTools)];
     function finish(profile: ProfilePromptInput | undefined): void {
-      if (state.profile?.adapter !== adapter) return;
+      if (state.runGeneration !== generation || state.profile?.adapter !== adapter) return;
       const disabledTools = [...(profile?.disabledTools ?? [])];
       const persona = clonePersona(state.persona?.provider());
-      const run: RunState = {
+      const assembled = assemblePromptInputs(pi, options, { persona, profile, baselineTools });
+      const upstream = upstreamSnapshot(
+        baseline,
+        options,
+        sameTools(preAssemblyTools, baselineTools) ? baselineTools : preAssemblyTools,
+      );
+      const upstreamForce = options.forceSystemPrompt;
+      const appliedTools = [...(assembled.options.selectedTools ?? [])];
+      applyActiveTools(pi, assembled.activeTools);
+      state.knownTools = [...pi.getActiveTools()];
+      state.run = {
         options: options as PromptInputs,
         base: baseline,
-        upstream: cloneOptions(options),
+        upstream,
         upstreamForce,
         persona,
         profile,
         adapter,
         disabledTools,
         disabledSet: new Set(disabledTools),
+        baselineTools,
+        preAssemblyTools,
+        appliedTools,
+        generation,
       };
-      state.run = run;
-      const assembled = assemblePromptInputs(pi, options, { persona, profile, baselineTools });
-      applyActiveTools(pi, assembled.activeTools);
-      run.upstream = upstreamSnapshot(baseline, options);
     }
     return adapter ? Promise.resolve(adapter.load(ctx)).then(finish) : void finish(undefined);
   }));
+  const offInput = trackDisposer(pi.on("input", (_event, ctx) => {
+    state.knownTools = [...pi.getActiveTools()];
+    const adapter = state.profile?.adapter;
+    const source = adapter?.baseOptions?.(ctx) ?? hostBaseOptions(ctx);
+    state.pendingBase = source ? cloneOptions(source) : undefined;
+  }));
+  return () => {
+    offBefore();
+    offInput();
+  };
 }
 
 interface SystemLike {
@@ -319,10 +381,19 @@ function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): () =>
     const run = state.run;
     const adapter = run?.adapter;
     if (!run || !adapter) return;
+    state.knownTools = [...pi.getActiveTools()];
     const liveOptions = run.options;
     const currentForce = liveOptions.forceSystemPrompt;
-    if (currentForce !== undefined && currentForce !== run.ownPrompt) run.upstreamForce = currentForce;
-    run.upstream = upstreamSnapshot(run.base, liveOptions);
+    const normalizedForce = currentForce === undefined ? undefined : normalizeNewlines(currentForce);
+    if (normalizedForce !== undefined && normalizedForce !== run.ownPrompt) run.upstreamForce = normalizedForce;
+    const currentTools = [...(liveOptions.selectedTools ?? pi.getActiveTools())];
+    const lateEdit = !sameTools(currentTools, run.appliedTools);
+    const upstreamTools = lateEdit
+      ? currentTools
+      : !sameTools(run.preAssemblyTools, run.baselineTools)
+        ? run.preAssemblyTools
+        : [...run.baselineTools];
+    run.upstream = upstreamSnapshot(run.base, liveOptions, upstreamTools);
     const upstreamForce = run.upstreamForce;
     delete liveOptions.forceSystemPrompt;
     let result: ProfileFinalizeResult | undefined;
@@ -331,7 +402,7 @@ function installContextWithSystem(pi: ExtensionAPI, state: PipelineState): () =>
       assemblePromptInputs(pi, options, {
         persona: run.persona,
         profile: run.profile,
-        selectedTools: pi.getActiveTools(),
+        selectedTools: lateEdit ? currentTools : pi.getActiveTools(),
       });
       result = await adapter.finalize({
         options,
@@ -374,7 +445,7 @@ function sameBaseline(left: BuildSystemPromptOptions, right: BuildSystemPromptOp
 }
 
 function previewFromState(pi: ExtensionAPI, state: PipelineState | undefined, base: BuildSystemPromptOptions, options: PromptPreviewOptions): PromptInputs {
-  const hostForce = base.forceSystemPrompt;
+  const hostForce = base.forceSystemPrompt === undefined ? undefined : normalizeNewlines(base.forceSystemPrompt);
   const hostBase = cloneOptions(base);
   const upstream = state?.run;
   const retained = upstream
@@ -382,11 +453,18 @@ function previewFromState(pi: ExtensionAPI, state: PipelineState | undefined, ba
     : hostBase;
   // assemblePromptInputs mutates its input; keep hostBase pristine for the baseline comparison below.
   const input: BuildSystemPromptOptions = cloneOptions(retained);
-  input.selectedTools = [...new Set([...(hostBase.selectedTools ?? []), ...pi.getActiveTools()])];
+  const liveTools = [...pi.getActiveTools()];
+  const baselineTools = upstream?.baselineTools ?? hostBase.selectedTools;
+  const requestTools = upstream ? [...(upstream.options.selectedTools ?? liveTools)] : undefined;
+  const requestEdited = upstream !== undefined && requestTools !== undefined && !sameTools(requestTools, upstream.appliedTools);
+  const retainedTools = [...(retained.selectedTools ?? liveTools)];
+  const selectedTools = requestEdited ? requestTools : retainedTools;
+  const hasRetainedEdit = upstream !== undefined && baselineTools !== undefined && !sameTools(selectedTools, baselineTools);
+  input.selectedTools = hasRetainedEdit ? selectedTools : liveTools;
   const assembled = assemblePromptInputs(pi, input, {
     persona: state?.persona?.provider(),
     profile: options.profile,
-    selectedTools: input.selectedTools,
+    baselineTools,
   }).options as PromptOptionsInput;
   const disabled = options.profile?.disabledTools ?? [];
   if (disabled.length) assembled.hiddenTools = [...new Set([...(assembled.hiddenTools ?? []), ...disabled])];
@@ -404,6 +482,7 @@ function makePipeline(pi: ExtensionAPI, state: PipelineState): PromptPipeline {
   const owner = {};
   let disposed = false;
   state.consumers++;
+  state.knownTools ??= observeActiveTools(pi);
   return {
     setPersona(provider) {
       state.persona = { owner, provider };
@@ -421,6 +500,7 @@ function makePipeline(pi: ExtensionAPI, state: PipelineState): PromptPipeline {
     },
     setActiveTools(tools) {
       applyActiveTools(pi, tools);
+      if (tools !== undefined) state.knownTools = [...pi.getActiveTools()];
     },
     reset() {
       state.run = undefined;
@@ -450,6 +530,8 @@ function makePipeline(pi: ExtensionAPI, state: PipelineState): PromptPipeline {
       state.persona = undefined;
       state.profile = undefined;
       state.run = undefined;
+      state.pendingBase = undefined;
+      state.knownTools = undefined;
       state.channelOff?.();
       state.channelOff = undefined;
     },

@@ -63,6 +63,13 @@ export function withUserPromptIterations<T>(iterations: Iterable<number>, render
 // pi exposes no user-message renderer; retain its Markdown transforms and terminal zones.
 export function installUserPrompts(getTheme: () => Theme, getBranch: () => readonly SessionEntry[]): () => void {
   const iterations = new WeakMap<UserMessageComponent, number>();
+  const adapted = new Set<WeakRef<UserMessageComponent>>();
+  const tracked = new WeakSet<UserMessageComponent>();
+  const track = (component: UserMessageComponent): void => {
+    if (tracked.has(component)) return;
+    tracked.add(component);
+    adapted.add(new WeakRef(component));
+  };
   const branchIterations = new Map<string, number>();
   const scanBranch = (): number => {
     const entries = getBranch();
@@ -74,7 +81,7 @@ export function installUserPrompts(getTheme: () => Theme, getBranch: () => reado
     }
     return prompts;
   };
-  return patchUserMessageRebuild((component, original) => {
+  const uninstall = patchUserMessageRebuild((component, original) => {
     // Prompt text is untrusted terminal input; sanitize it before pi builds its Markdown component.
     const source: unknown = Reflect.get(component, "text");
     if (typeof source === "string") {
@@ -111,6 +118,22 @@ export function installUserPrompts(getTheme: () => Theme, getBranch: () => reado
       markdown.invalidate();
       component.clear();
       component.addChild(new UserPrompt(markdown, iteration, getTheme));
+      track(component);
     });
   });
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    uninstall();
+    for (const ref of adapted) {
+      const component = ref.deref();
+      if (!component) continue;
+      bestEffort(() => {
+        const padding: unknown = Reflect.get(component, "outputPad");
+        if (typeof padding === "number") component.setOutputPad(padding);
+      });
+    }
+    adapted.clear();
+  };
 }

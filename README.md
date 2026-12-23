@@ -20,7 +20,7 @@ Run `/reload` afterward.
 
 ## local development
 
-On Windows, run `install.bat` from this repository. It registers this checkout as a local pi package, then removes the GitHub registration after the local install succeeds. If registration fails, the existing installation is left in place. User settings stay untouched.
+On Windows, run `install.bat` from this repository. It runs `pi install` on this checkout, which updates pi's local package registration, then removes the GitHub registration after the local install succeeds. If registration fails, the existing registration is left in place; other pi settings are untouched.
 
 ## subsystems
 

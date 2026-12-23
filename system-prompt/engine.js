@@ -129,8 +129,9 @@ const isNativeSource = (source, snapshot) => {
 
 const bashCapabilityLine = "bash accepts only these vetted commands:";
 const capabilityLine = /^(?:allowed tools: .*\.|no tools are allowed\.|bash accepts only these vetted commands:.*)$/;
-/** @param {string} text @param {string[]} tools */
-function filterPersonaCapabilities(text, tools) {
+/** @param {string} text @param {string[]} knownTools @param {string[]} tools */
+function filterPersonaCapabilities(text, knownTools, tools) {
+  const known = new Set(knownTools);
   const allowedToolNames = new Set(tools);
   const openTag = "<golden_ratio_persona>\n";
   const closeTag = "\n</golden_ratio_persona>";
@@ -143,11 +144,23 @@ function filterPersonaCapabilities(text, tools) {
   let start = end;
   while (start > 0 && capabilityLine.test(lines[start - 1] ?? "")) start--;
   if (start === end || (start > 0 && lines[start - 1] !== "")) return text;
+  const block = lines.slice(start, end);
+  const first = block[0] ?? "";
+  const allowedMatch = /^allowed tools: (.*)\.$/.exec(first);
+  if (allowedMatch) {
+    const allowed = (allowedMatch[1] ?? "").split(",").map((name) => name.trim()).filter(Boolean);
+    // Only canonical generated capability lines can be rewritten; arbitrary persona body text stays intact.
+    if (allowed.length === 0 || allowed.some((name) => !known.has(name))) return text;
+    if (block.length > 2 || (block.length === 2 && !(block[1] ?? "").startsWith(bashCapabilityLine))) return text;
+  } else if (first === "no tools are allowed.") {
+    if (block.length !== 1) return text;
+  } else {
+    return text;
+  }
   let changed = false;
-  const mapped = lines.slice(start, end).flatMap((line) => {
-    const match = /^allowed tools: (.*)\.$/.exec(line);
-    if (match) {
-      const allowed = (match[1] ?? "").split(",").map((name) => name.trim()).filter(Boolean).filter((name) => allowedToolNames.has(name));
+  const mapped = block.flatMap((line, lineIndex) => {
+    if (lineIndex === 0 && allowedMatch) {
+      const allowed = (allowedMatch[1] ?? "").split(",").map((name) => name.trim()).filter(Boolean).filter((name) => allowedToolNames.has(name));
       const next = allowed.length > 0 ? `allowed tools: ${allowed.join(", ")}.` : "no tools are allowed.";
       if (next !== line) changed = true;
       return [next];
@@ -174,10 +187,11 @@ function filterPersonaCapabilities(text, tools) {
 
 /** @param {PromptProfile} profile @param {PromptSnapshot} snapshot @returns {{ snapshot: PromptSnapshot, tools: string[] }} */
 function effectiveSnapshot(profile, snapshot) {
-  const requested = new Set(profile.disabledTools ?? []);
-  const disabled = new Set([...requested].filter((name) => snapshot.tools.includes(name)));
-  const suppressedSubagents = requested.has("delegate") && snapshot.sources.some((source) => source.id === "golden_ratio_subagents");
-  if (disabled.size === 0 && !suppressedSubagents) return { snapshot, tools: snapshot.tools };
+  const requestedList = profile.disabledTools ?? [];
+  const requested = new Set(requestedList);
+  const disabled = new Set(requestedList.filter((name) => snapshot.tools.includes(name)));
+  const knownTools = [...new Set([...snapshot.tools, ...requestedList])];
+  if (requested.size === 0) return { snapshot, tools: snapshot.tools };
   const tools = snapshot.tools.filter((name) => !disabled.has(name));
   let changed = false;
   /** @param {PromptSource} source @param {string} text */
@@ -190,7 +204,7 @@ function effectiveSnapshot(profile, snapshot) {
       changed = true;
       return [{ ...source, suppressedBy: "disabled-tool:delegate" }];
     }
-    if (source.id === "golden_ratio_persona") return mapped(source, filterPersonaCapabilities(source.text, tools));
+    if (source.id === "golden_ratio_persona") return mapped(source, filterPersonaCapabilities(source.text, knownTools, tools));
     if (!isNativeSource(source, snapshot)) return [source];
     if (source.id === "tools") {
       const snippets = snapshot.toolSnippets;
@@ -294,9 +308,14 @@ const matchTagEnd = (/** @type {string} */ line, /** @type {number} */ start) =>
   while (index < line.length) {
     const character = line[index] ?? "";
     if (character === ">") return index + 1;
+    // Another `<` ends this candidate so repeated unclosed tags cannot rescan the line.
+    if (character === "<") return -1;
     if (character === "/" || /\s/.test(character)) { index++; continue; }
     const attributeStart = index;
-    while (index < line.length && !/[\s=/>]/.test(line[index] ?? "")) index++;
+    while (index < line.length && !/[\s=/>]/.test(line[index] ?? "")) {
+      if (line[index] === "<") return -1;
+      index++;
+    }
     if (index === attributeStart) return -1;
     let next = index;
     while (next < line.length && /\s/.test(line[next] ?? "")) next++;
@@ -306,12 +325,15 @@ const matchTagEnd = (/** @type {string} */ line, /** @type {number} */ start) =>
     const quote = line[next];
     if (quote === '"' || quote === "'") {
       next++;
-      while (next < line.length && line[next] !== quote) next++;
-      if (next >= line.length) return -1;
+      while (next < line.length && line[next] !== quote && line[next] !== "<") next++;
+      if (next >= line.length || line[next] === "<") return -1;
       index = next + 1;
     } else {
       const valueStart = next;
-      while (next < line.length && !/[\s>]/.test(line[next] ?? "")) next++;
+      while (next < line.length && !/[\s>]/.test(line[next] ?? "")) {
+        if (line[next] === "<") return -1;
+        next++;
+      }
       if (next === valueStart) return -1;
       index = next;
     }
@@ -325,8 +347,9 @@ const nextHighlightToken = (/** @type {string} */ line, /** @type {number} */ fr
       const end = matchTagEnd(line, index);
       if (end > 0) return { start: index, end, kind: "syntax-tag" };
     } else if (character === "{" && line[index + 1] === "{") {
-      const close = line.indexOf("}}", index + 2);
-      if (close > index + 2 && !/[{}]/.test(line.slice(index + 2, close))) return { start: index, end: close + 2, kind: "syntax-variable" };
+      let close = index + 2;
+      while (close < line.length && line[close] !== "{" && line[close] !== "}") close++;
+      if (close > index + 2 && line[close] === "}" && line[close + 1] === "}") return { start: index, end: close + 2, kind: "syntax-variable" };
     } else if (character === "`") {
       const close = line.indexOf("`", index + 1);
       if (close > index + 1) return { start: index, end: close + 1, kind: "syntax-code" };
@@ -611,7 +634,11 @@ export class PromptDocumentModel {
  * @property {(id: string) => Promise<PromptConfig>} history
  */
 
-/** @typedef {{ task: Task; message: string; retry: (() => unknown) | null }} DocumentFailure */
+let failureSequence = 0;
+/** @returns {number} */
+export const nextFailureSequence = () => ++failureSequence;
+
+/** @typedef {{ task: Task; message: string; retry: (() => unknown) | null; seq: number }} DocumentFailure */
 
 const CHANGED_MESSAGES = /** @type {Partial<Record<DocumentTask, string>>} */ ({
   Reload: "draft changed during reload; try again",
@@ -637,7 +664,7 @@ export class DocumentOperations {
   operationIs(/** @type {DocumentTask} */ task) { return this.operation?.task === task; }
 
   reportFailure(/** @type {Task} */ task, /** @type {unknown} */ error, /** @type {(() => unknown) | null} */ retry = null) {
-    this.failure = { task, message: `${task} failed · ${this.describeError(error)}`, retry };
+    this.failure = { task, message: `${task} failed · ${this.describeError(error)}`, retry, seq: nextFailureSequence() };
     this.onChange();
   }
 

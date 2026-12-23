@@ -15,7 +15,7 @@ const markup = readFileSync(asset("page.html"), "utf8");
 const styles = readFileSync(asset("styles.css"), "utf8");
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-type EventFields = { key?: string; ctrlKey?: boolean; metaKey?: boolean; target?: Element; preventDefault?: () => void };
+type EventFields = { key?: string; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; target?: Element; preventDefault?: () => void };
 class Target {
 	private listeners = new Map<string, ((event: EventFields) => void)[]>();
 	addEventListener(name: string, listener: (event: EventFields) => void) { this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener]); }
@@ -27,6 +27,7 @@ const collection = (...nodes: Element[]) => Object.assign(nodes, { item: (index:
 // only the DOM APIs exercised by the assembled dashboard; no layout or CSS animation emulation.
 class Element extends Target {
 	parentElement: Element | null = null;
+	ownerDocument: { activeElement: Element | null } | null = null;
 	children = collection();
 	attributes: Record<string, string> = {};
 	dataset: Record<string, string> = {};
@@ -72,6 +73,7 @@ class Element extends Target {
 	replaceChildren(...nodes: Element[]) { for (const child of this.children) child.parentElement = null; this.children = collection(); this.text = ""; this.append(...nodes); }
 	remove() { if (this.parentElement) this.parentElement.children = collection(...this.parentElement.children.filter((child) => child !== this)); this.parentElement = null; }
 	setAttribute(name: string, value: string) { this.attributes[name] = value; if (name === "class") this.className = value; if (name.startsWith("data-")) this.dataset[this.dataKey(name)] = value; }
+	removeAttribute(name: string) { delete this.attributes[name]; if (name === "class") this.className = ""; if (name.startsWith("data-")) delete this.dataset[this.dataKey(name)]; }
 	getAttribute(name: string) { return name.startsWith("data-") ? this.dataset[this.dataKey(name)] : this.attributes[name]; }
 	private dataKey(name: string) { return name.slice(5).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase()); }
 	matches(selector: string): boolean {
@@ -93,7 +95,7 @@ class Element extends Target {
 	closest(selector: string): Element | null { return this.matches(selector) ? this : this.parentElement?.closest(selector) ?? null; }
 	contains(node: Element): boolean { return node === this || this.children.some((child) => child.contains(node)); }
 	getBoundingClientRect() { return { left: 0, top: 0, bottom: 20, width: 600, height: 20 }; }
-	focus() {}
+	focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
 	click() { if (!this.disabled) this.emit("click", { target: this }); }
 }
 
@@ -117,7 +119,8 @@ function snapshot(totals = [0, 100, 200]): PanelState {
 	});
 }
 
-function browser(reduce = false) {
+type BrowserOptions = { storage?: Map<string, string>; hash?: string; hidden?: boolean };
+function browser(reduce = false, options: BrowserOptions = {}) {
 	const elements = new Map<string, Element>();
 	const root = new Element("BODY");
 	const stack = [root];
@@ -137,11 +140,20 @@ function browser(reduce = false) {
 		if (!attrs.endsWith("/") && !["input", "meta", "hr", "br", "link"].includes(tag)) stack.push(node);
 	}
 	const element = (id: string) => { const node = elements.get(id); assert.ok(node, `missing #${id}`); return node; };
-	const document = Object.assign(new Target(), { body: root, hidden: false, documentElement: root, getElementById: element, createElement: (tag: string) => new Element(tag.toUpperCase()), createElementNS: (_namespace: string, tag: string) => new Element(tag.toUpperCase()), querySelector: (selector: string) => root.querySelector(selector), querySelectorAll: (selector: string) => root.querySelectorAll(selector) });
+	const document = Object.assign(new Target(), { body: root, hidden: options.hidden ?? false, documentElement: root, activeElement: /** @type {Element | null} */ (root), getElementById: element, createElement: (tag: string) => new Element(tag.toUpperCase()), createElementNS: (_namespace: string, tag: string) => new Element(tag.toUpperCase()), querySelector: (selector: string) => root.querySelector(selector), querySelectorAll: (selector: string) => root.querySelectorAll(selector) });
+	const linkOwner = (node: Element) => { node.ownerDocument = document; for (const childNode of node.children) linkOwner(childNode); };
+	linkOwner(root);
+	const sessionValues = options.storage ?? new Map<string, string>();
+	const sessionStorage = {
+		getItem: (key: string) => sessionValues.get(key) ?? null,
+		setItem: (key: string, value: string) => { sessionValues.set(key, value); },
+		removeItem: (key: string) => { sessionValues.delete(key); },
+		clear: () => { sessionValues.clear(); },
+	};
 	const media = { matches: reduce };
-	const location = { hash: "#token=test&keep=1", search: "", pathname: "/" };
+	const location = { hash: options.hash ?? "#token=test&keep=1", search: "", pathname: "/" };
 	const replaced: string[] = [];
-	const window = Object.assign(new Target(), { matchMedia: () => media });
+	const window = Object.assign(new Target(), { matchMedia: () => media, sessionStorage });
 	type Reply = { ok: boolean; status: number; json(): Promise<unknown> };
 	type FetchInit = { method?: string; body?: string; headers?: Record<string, string> };
 	const pending: ((reply: Reply) => void)[] = [];
@@ -163,7 +175,7 @@ function browser(reduce = false) {
 	const context = {
 		document, window, location, HTMLElement: Element, history: { replaceState(_state: unknown, _unused: string, url: string) { replaced.push(url); const next = new URL(url, "http://127.0.0.1"); location.pathname = next.pathname; location.search = next.search; location.hash = next.hash; } },
 		URL: BrowserURL, URLSearchParams, Blob, ClipboardItem, navigator: { clipboard: { write(items: ClipboardItem[]) { clipboard.push(...items.map((item) => item.data)); return Promise.resolve(); } } },
-		getComputedStyle: () => ({ getPropertyValue: () => "" }), localStorage: { getItem: () => null, setItem() {} }, performance: { now: () => 0 },
+		getComputedStyle: () => ({ getPropertyValue: () => "" }), localStorage: { getItem: () => null, setItem() {} }, sessionStorage, performance: { now: () => 0 },
 		requestAnimationFrame: (callback: (now: number) => void) => { const id = ++nextId; frames.set(id, callback); return id; }, cancelAnimationFrame: (id: number) => frames.delete(id),
 		setTimeout: (callback: () => void) => { const id = ++nextId; timers.set(id, callback); return id; }, clearTimeout: (id: number) => timers.delete(id), setInterval: (callback: () => void) => { intervals.push(callback); return ++nextId; },
 		fetch: (path: string, init?: FetchInit) => { const body: unknown = init?.body ? JSON.parse(init.body) : undefined; requests.push({ path, method: init?.method ?? "GET", body, headers: init?.headers ?? {} }); return new Promise<Reply>((resolve) => pending.push(resolve)); },
@@ -171,7 +183,7 @@ function browser(reduce = false) {
 	start(context as any);
 	const answer = async (body: unknown, index = 0) => { const resolve = pending.splice(index, 1)[0]; assert.ok(resolve, "no pending request"); resolve({ ok: true, status: 200, json: () => Promise.resolve(body) }); await flush(); };
 	return {
-		element, media, window, document, location, replaced, requests, downloads, clipboard, cardText, timers, intervals, answer,
+		element, media, window, document, location, replaced, requests, downloads, clipboard, cardText, timers, intervals, answer, sessionStorage, sessionValues,
 		async reply(body: unknown, index = 0) { await answer(body, index); assert.notEqual(element("save-status").className, "save-status bad", element("save-status").textContent); },
 		frames() { const batch = [...frames.values()]; frames.clear(); for (const callback of batch) callback(300); },
 		choose(name: string, value: string) { const radio = root.querySelector(`input[name="${name}"][value="${value}"]`); assert.ok(radio); for (const other of root.querySelectorAll(`input[name="${name}"]`)) other.checked = other === radio; radio.emit("change"); },
@@ -454,7 +466,9 @@ test("sessions page switches scopes, renders tool and breakdown tables, and expa
 	assert.equal(ui.element("page-sessions").inert, false);
 	assert.equal(ui.element("page-presence").inert, true);
 	const sessionTab = ui.document.querySelector('[data-page-tab="1"]');
-	assert.equal(sessionTab?.getAttribute("aria-selected"), "true");
+	assert.ok(sessionTab);
+	assert.equal(sessionTab.getAttribute("aria-current"), "page");
+	assert.equal(sessionTab.getAttribute("aria-selected") ?? null, null);
 });
 
 test("reloads and save completion retain form edits made during a request", async () => {
@@ -781,5 +795,135 @@ test("usage elapsed time advances on the page tick without a state reload", asyn
 		assert.equal(ui.requests.length, requests);
 	} finally {
 		Date.now = realNow;
+	}
+});
+
+test("bearer token survives page hash rewrites and reloads via sessionStorage", async () => {
+	const ui = browser();
+	await ui.reply(snapshot());
+	assert.equal(ui.sessionStorage.getItem("flex.token"), "test");
+	ui.element("nav-next").click();
+	assert.equal(ui.location.hash, "#sessions");
+	assert.equal(ui.sessionStorage.getItem("flex.token"), "test");
+	assert.equal(ui.replaced.at(-1), "/#sessions");
+	const reloaded = browser(false, { storage: ui.sessionValues, hash: ui.location.hash });
+	await reloaded.reply(snapshot());
+	const initial = reloaded.requests[0];
+	assert.ok(initial);
+	assert.equal(initial.path, "/api/state");
+	assert.equal(initial.headers.Authorization, "Bearer test");
+	assert.equal(reloaded.location.hash, "#sessions");
+	assert.equal(reloaded.replaced.length, 0);
+});
+
+test("token mix never caches a zero hidden width and remeasures on visibility or activation", async () => {
+	const ui = browser();
+	const panel = snapshot([1000]);
+	Object.assign(panel.stats.periods.allTime, { input: 100, cacheRead: 850, cacheWrite: 50, output: 1000, reasoning: 100 });
+	await ui.reply(panel);
+	const bar = ui.element("mix-bar");
+	const outputSegment = at(bar, 2);
+	const initial = outputSegment.style.transform;
+	assert.match(initial ?? "", /scaleX\(0\.49500\)/);
+	ui.element("nav-next").click();
+	assert.equal(ui.element("page-usage").inert, true);
+	bar.clientWidth = 0;
+	ui.window.emit("resize");
+	ui.frames();
+	assert.equal(outputSegment.style.transform, initial);
+	bar.clientWidth = 800;
+	ui.element("nav-prev").click();
+	assert.equal(ui.element("page-usage").inert, false);
+	assert.match(outputSegment.style.transform ?? "", /scaleX\(0\.49625\)/);
+	ui.document.hidden = true;
+	bar.clientWidth = 0;
+	ui.window.emit("resize");
+	ui.frames();
+	assert.match(outputSegment.style.transform ?? "", /scaleX\(0\.49625\)/);
+	bar.clientWidth = 700;
+	ui.document.hidden = false;
+	ui.document.emit("visibilitychange");
+	assert.match(outputSegment.style.transform ?? "", /scaleX\(0\.49571\)/);
+});
+
+test("card modal saves and restores focus, inerts the background, and traps tab and escape", async () => {
+	const ui = browser();
+	await ui.reply(snapshot());
+	const opener = ui.element("export-card");
+	opener.focus();
+	opener.click();
+	const modal = ui.element("card-modal");
+	const modalNode = child(modal, ".modal");
+	assert.equal(modal.hidden, false);
+	assert.equal(ui.document.activeElement, ui.element("card-close"));
+	assert.equal(ui.document.querySelector(".app")?.inert, true);
+	assert.equal(ui.element("savebar").inert, true);
+	assert.equal(modalNode.getAttribute("tabindex"), "-1");
+	let prevented = 0;
+	const press = (fields: EventFields) => ui.document.emit("keydown", { preventDefault: () => { prevented++; }, ...fields });
+	press({ key: "Tab" });
+	assert.equal(ui.document.activeElement, ui.element("card-copy"));
+	press({ key: "Tab" });
+	assert.equal(ui.document.activeElement, ui.element("card-download"));
+	press({ key: "Tab" });
+	assert.equal(ui.document.activeElement, ui.element("card-close"));
+	press({ key: "Tab", shiftKey: true });
+	assert.equal(ui.document.activeElement, ui.element("card-download"));
+	assert.equal(prevented, 4);
+	press({ key: "Escape" });
+	assert.equal(modal.hidden, true);
+	assert.equal(ui.document.querySelector(".app")?.inert, false);
+	assert.equal(ui.element("savebar").inert, false);
+	assert.equal(ui.document.activeElement, opener);
+	opener.click();
+	assert.equal(ui.document.activeElement, ui.element("card-close"));
+	assert.equal(ui.element("savebar").inert, true);
+	ui.element("card-close").click();
+	assert.equal(modal.hidden, true);
+	assert.equal(ui.document.activeElement, opener);
+});
+
+test("page tabs expose aria-current instead of aria-selected", async () => {
+	const ui = browser();
+	await ui.reply(snapshot());
+	const tabs = [0, 1, 2].map((index) => ui.document.querySelector(`[data-page-tab="${index}"]`));
+	for (const tab of tabs) {
+		assert.ok(tab);
+		assert.equal(tab.getAttribute("aria-selected") ?? null, null);
+	}
+	const [tab0, tab1, tab2] = tabs;
+	assert.ok(tab0 && tab1 && tab2);
+	assert.equal(tab0.getAttribute("aria-current"), "page");
+	assert.notEqual(tab1.getAttribute("aria-current"), "page");
+	assert.notEqual(tab2.getAttribute("aria-current"), "page");
+	tab2.click();
+	assert.equal(tab2.getAttribute("aria-current"), "page");
+	assert.notEqual(tab0.getAttribute("aria-current"), "page");
+	for (const tab of tabs) {
+		assert.ok(tab);
+		assert.equal(tab.getAttribute("aria-selected") ?? null, null);
+	}
+});
+
+test("today chart cache refreshes its current-hour highlight across hour rollover", async () => {
+	const ui = browser();
+	const panel = snapshot([100]);
+	panel.stats.todayHours = Array.from({ length: 24 }, (_, hour) => ({ hour, total: hour === 2 ? 10 : hour === 3 ? 20 : 0, cost: 0, messages: 0 }));
+	const originalGetHours = Date.prototype.getHours;
+	let hour = 2;
+	Date.prototype.getHours = function () { return hour; };
+	try {
+		await ui.reply(panel);
+		ui.period("today");
+		const chart = ui.element("chart");
+		assert.equal(at(chart, 2).classList.contains("today"), true);
+		assert.equal(at(chart, 3).classList.contains("today"), false);
+		hour = 3;
+		ui.element("reload").click();
+		await ui.reply(JSON.parse(JSON.stringify(panel)) as PanelState);
+		assert.equal(at(chart, 2).classList.contains("today"), false);
+		assert.equal(at(chart, 3).classList.contains("today"), true);
+	} finally {
+		Date.prototype.getHours = originalGetHours;
 	}
 });

@@ -665,13 +665,13 @@ test("real theme controller: native theme selection, reload, footer caching and 
     assert.equal(unsubscribed, true);
     assert.equal(showHardwareCursor, false, "the outgoing footer must not re-enable the cursor after shutdown");
     assert.deepEqual(writes.slice(-2), ["\x1b[0 q", "\x1b]10;#e1e2e3\x07\x1b]11;#0c0d0e\x07"]);
-    assert.equal(input!.render(80).length, 1, "the old editor stays renderable until the host replaces it");
+    assert.equal(factory, undefined, "shutdown restores the host editor override");
+    assert.equal(input, undefined);
     for (const width of [40, 80, 120]) {
       prompt.invalidate();
       thinking.invalidate();
-      assert.match(plain(prompt, width).join("\n"), /1> retained prompt/);
+      assert.deepEqual(prompt.render(width), new UserMessageComponent("retained prompt").render(width), "shutdown restores native user prompt rendering");
       assert.match(plain(thinking, width).join("\n"), /retained thinking/);
-      assert.ok(prompt.render(width)[0]!.includes(light.getFgAnsi("success")));
     }
     contextActive = true;
     manager = SessionManager.open(manager.getSessionFile()!, join(root, "sessions"));

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import type { FSWatcher } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import promises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { lockToken, tryAcquireLock } from "./lock.ts";
+import { lockToken, ownsLock, releaseLockAsync, tryAcquireLock } from "./lock.ts";
 import {
   JsonDirectory, JsonValidationError, readCachedJsonFile, readCachedJsonFileSync, readJsonFile,
   withFileLock, writeJsonFile, writeJsonFileSync,
@@ -303,4 +304,156 @@ test("close prevents an in-flight load from repopulating the cleared cache", asy
   release();
   assert.equal((await pending).size, 0);
   assert.equal((await directory.all()).size, 0);
+});
+
+
+test("withFileLock retries a transient release failure after run throws and preserves the run error", async (t) => {
+  const root = await tmp();
+  const lockPath = join(root, "release-transient.lock");
+  const runError = new Error("critical section failed");
+  let failed = false;
+  const originalUnlink = promises.unlink;
+  const unlinkMock = t.mock.method(promises, "unlink");
+  unlinkMock.mock.mockImplementation((async (path: Parameters<typeof promises.unlink>[0]) => {
+    if (!failed && String(path).endsWith(".claim")) {
+      failed = true;
+      throw Object.assign(new Error("simulated release failure"), { code: "EACCES" });
+    }
+    return originalUnlink(path);
+  }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  await assert.rejects(
+    withFileLock(lockPath, async () => { throw runError; }),
+    (error: unknown) => error === runError,
+  );
+  assert.equal(failed, true, "release was attempted and retried");
+  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+test("withFileLock surfaces run and persistent release failures as an AggregateError", async (t) => {
+  const root = await tmp();
+  const lockPath = join(root, "release-persistent.lock");
+  const runError = new Error("critical section failed");
+  let token = "";
+  let releaseError: NodeJS.ErrnoException | undefined;
+  const originalUnlink = promises.unlink;
+  const unlinkMock = t.mock.method(promises, "unlink");
+  unlinkMock.mock.mockImplementation((async (path: Parameters<typeof promises.unlink>[0]) => {
+    if (String(path).endsWith(".claim")) {
+      releaseError ??= Object.assign(new Error("simulated persistent release failure"), { code: "EACCES" });
+      throw releaseError;
+    }
+    return originalUnlink(path);
+  }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const failure = await withFileLock(lockPath, async () => {
+    token = await readFile(lockPath, "utf8");
+    throw runError;
+  }).then(() => undefined, (error: unknown) => error);
+  assert.ok(failure instanceof AggregateError);
+  assert.equal(failure.errors.length, 2);
+  assert.equal(failure.errors[0], runError);
+  assert.equal(failure.errors[1], releaseError);
+  assert.equal(ownsLock(lockPath, token), true, "ownership remains after a persistent release failure");
+  assert.equal(await readFile(lockPath, "utf8"), token);
+
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  await releaseLockAsync(lockPath, token);
+  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+test("concurrent withFileLock waiters all recover from a transient ENOENT", async (t) => {
+  const root = await tmp();
+  const lockPath = join(root, "enoent-race.lock");
+  await withFileLock(lockPath, async () => {});
+  const waiters = 4;
+  let arrived = 0;
+  let inject = true;
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const originalRename = promises.rename;
+  const renameMock = t.mock.method(promises, "rename");
+  renameMock.mock.mockImplementation((async (...args: Parameters<typeof promises.rename>) => {
+    if (inject) {
+      arrived += 1;
+      if (arrived === waiters) {
+        inject = false;
+        releaseGate();
+      }
+      await gate;
+      throw Object.assign(new Error("simulated missing lock directory"), { code: "ENOENT" });
+    }
+    return originalRename(...args);
+  }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  let count = 0;
+  await Promise.all(Array.from({ length: waiters }, () =>
+    withFileLock(lockPath, async () => { count += 1; })));
+  assert.equal(count, waiters);
+  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+test("JsonDirectory detects a replaced watched directory and restarts its watcher", async () => {
+  const root = await tmp();
+  const dir = join(root, "records");
+  const moved = join(root, "records-moved");
+  await mkdir(dir);
+  await writeFile(join(dir, "a.json"), JSON.stringify({ value: "OLD" }));
+  const directory = new JsonDirectory(dir);
+  await directory.start();
+  assert.deepEqual(await directory.get("a.json"), { value: "OLD" });
+
+  await rename(dir, moved);
+  await mkdir(dir);
+  await writeFile(join(dir, "a.json"), JSON.stringify({ value: "NEW" }));
+  await writeFile(join(dir, "b.json"), JSON.stringify({ value: "B" }));
+
+  assert.deepEqual(await directory.get("a.json"), { value: "NEW" });
+  assert.deepEqual([...(await directory.all()).keys()].sort(), ["a.json", "b.json"]);
+  assert.ok((directory as unknown as { watcher?: FSWatcher }).watcher, "watcher reattached to the replacement directory");
+  directory.close();
+});
+
+test("JsonDirectory reconciles dirDirty after watcher error or close and reattach", async () => {
+  const root = await tmp();
+  const dir = join(root, "records");
+  await mkdir(dir);
+  const file = join(dir, "a.json");
+  await writeFile(file, JSON.stringify({ value: "V1" }));
+  const directory = new JsonDirectory(dir);
+  await directory.start();
+  assert.deepEqual((await directory.all()).get("a.json")?.value, { value: "V1" });
+
+  const firstWatcher = (directory as unknown as { watcher?: FSWatcher }).watcher;
+  assert.ok(firstWatcher);
+  firstWatcher.emit("error", new Error("simulated watcher error"));
+  assert.equal((directory as unknown as { watcher?: FSWatcher }).watcher, undefined);
+  await writeFile(file, JSON.stringify({ value: "V2" }));
+  await directory.start();
+  assert.deepEqual(await directory.get("a.json"), { value: "V2" });
+
+  const secondWatcher = (directory as unknown as { watcher?: FSWatcher }).watcher;
+  assert.ok(secondWatcher);
+  secondWatcher.emit("close");
+  assert.equal((directory as unknown as { watcher?: FSWatcher }).watcher, undefined);
+  await writeFile(file, JSON.stringify({ value: "V3" }));
+  await directory.start();
+  assert.deepEqual(await directory.get("a.json"), { value: "V3" });
+  directory.close();
 });

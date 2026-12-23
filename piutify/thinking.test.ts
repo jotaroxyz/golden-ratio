@@ -80,6 +80,33 @@ for (const appearance of ["dark", "light"] as const) for (const mode of ["trueco
   } finally { restore(); }
 });
 
+test("empty hidden labels leave only visible runs paired with their regions", () => {
+  const restore = installThinkingPanels(() => dark);
+  try {
+    const source = message([
+      { type: "thinking", thinking: "first" },
+      { type: "text", text: "middle" },
+      { type: "thinking", thinking: "second" },
+    ]);
+    const component = new AssistantMessageComponent(source, false, getMarkdownTheme(), "");
+    const rendered = () => render(component).join("\n");
+    assert.match(rendered(), /first[\s\S]*middle[\s\S]*second/);
+    assert.equal(regions(component)[0].handleMouse(click())?.handled, true);
+    assert.equal(regions(component).length, 1);
+    assert.match(rendered(), /second/);
+    assert.doesNotMatch(rendered(), /first/);
+
+    component.setHideThinkingBlock(true);
+    component.setHiddenThinkingLabel("Thinking…");
+    assert.equal(regions(component).length, 2);
+    assert.equal(regions(component)[1]!.handleMouse(click())?.handled, true);
+    component.setHiddenThinkingLabel("");
+    assert.equal(regions(component).length, 1);
+    assert.match(rendered(), /second/);
+    assert.doesNotMatch(rendered(), /first/);
+  } finally { restore(); }
+});
+
 test("collapsed short thinking sits in the center of a full-width rule", () => {
   const restore = installThinkingPanels(() => dark);
   try {
@@ -111,6 +138,47 @@ test("thinking wraps without overflowing narrow Unicode terminals in either view
         }
       }
       assert.deepEqual(regions(component)[0].render(0), []);
+    }
+  } finally { restore(); }
+});
+
+test("collapsed previews truncate combining-heavy and surrogate text by display columns", () => {
+  const restore = installThinkingPanels(() => dark);
+  try {
+    const cluster = "e" + "\u0301".repeat(12);
+    const combining = message([{ type: "thinking", thinking: cluster.repeat(80) }]);
+    const collapsed = new AssistantMessageComponent(combining, true);
+    collapsed.updateContent(combining, false);
+    const collapsedSummary = summaryText(regions(collapsed)[0].render(80)[0]);
+    assert.equal(collapsedSummary, cluster.repeat(49) + "…");
+    assert.equal(visibleWidth(collapsedSummary), 50);
+    const streaming = new AssistantMessageComponent(combining, true);
+    streaming.updateContent(combining, true);
+    const streamingSummary = summaryText(regions(streaming)[0].render(80)[0]);
+    assert.equal(streamingSummary, cluster.repeat(50));
+    assert.equal(visibleWidth(streamingSummary), 50);
+
+    const family = "👨‍👩‍👧‍👦";
+    const graphemes = family + "e\u0301🇺🇸";
+    const boundaryMessage = message([{ type: "thinking", thinking: "a".repeat(47) + family + "z".repeat(10) }]);
+    const boundary = new AssistantMessageComponent(boundaryMessage, true);
+    boundary.updateContent(boundaryMessage, false);
+    assert.equal(summaryText(regions(boundary)[0].render(80)[0]), "a".repeat(47) + family + "…");
+    const unicode = message([{ type: "thinking", thinking: "x".repeat(400) + graphemes }]);
+    for (const streamingMode of [false, true]) {
+      const component = new AssistantMessageComponent(unicode, true);
+      component.updateContent(unicode, streamingMode);
+      for (const width of [1, 2, 3, 8, 20, 80]) {
+        const lines = regions(component)[0].render(width);
+        assert.equal(lines.length, 1);
+        assert.equal(visibleWidth(lines[0]!), width);
+        const text = stripTerminalSequences(lines[0]!);
+        assert.doesNotMatch(text, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+        if (text.includes("👨")) assert.ok(text.includes(family));
+      }
+      const summary = summaryText(regions(component)[0].render(80)[0]);
+      if (streamingMode) assert.match(summary, /👨‍👩‍👧‍👦e\u0301🇺🇸$/);
+      else assert.match(summary, /^x+…$/);
     }
   } finally { restore(); }
 });

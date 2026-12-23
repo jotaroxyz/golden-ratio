@@ -3,12 +3,14 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import promises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { processIdentity } from "../fs.ts";
+import { processIdentity, processState } from "../fs.ts";
 import {
   inspectLock, lockToken, ownsLock, reclaimStaleLock, releaseLock, releaseLockAsync, tryAcquireLock,
+  tryAcquireLockAsync,
 } from "../lock.ts";
 
 const roots: string[] = [];
@@ -157,17 +159,58 @@ test("dead owners from a prior boot or expired foreign namespace are reclaimed",
   await assert.rejects(stat(lockPath), { code: "ENOENT" });
 });
 
-test("a live PID without start ticks is still treated as live", async () => {
-  if (processIdentity().split(":").at(-1) === "-") return;
+test("a live PID without start ticks is unverifiable and bounded by the lease", async () => {
   const root = await tmp();
   const lockPath = join(root, "unknown-start.lock");
   const parts = lockToken().split(":");
   parts[parts.length - 1] = "-";
   const unknown = parts.join(":");
   await writeFile(lockPath, unknown);
+  assert.equal(processState(process.pid, parts.slice(2).join(":")), "unverifiable");
   assert.equal(inspectLock(lockPath)?.stale, false);
   assert.equal(tryAcquireLock(lockPath, lockToken()), false);
   assert.equal(await readFile(lockPath, "utf8"), unknown);
+  await utimes(lockPath, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+  assert.equal(inspectLock(lockPath)?.stale, true);
+  const replacement = lockToken();
+  assert.equal(tryAcquireLock(lockPath, replacement), true);
+  assert.equal(await readFile(lockPath, "utf8"), replacement);
+  releaseLock(lockPath, replacement);
+  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+});
+
+test("persistent rename EPERM with no guard is bounded false for sync and async acquisition", async (t) => {
+  const root = await tmp();
+  const syncLock = join(root, "eperm-sync.lock");
+  const asyncLock = join(root, "eperm-async.lock");
+  const guardEperm = (): NodeJS.ErrnoException =>
+    Object.assign(new Error("simulated guard rename EPERM"), { code: "EPERM" });
+  const originalRenameSync = fs.renameSync;
+  const originalRename = promises.rename;
+  const renameSyncMock = t.mock.method(fs, "renameSync");
+  renameSyncMock.mock.mockImplementation((from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to).endsWith(".guard")) throw guardEperm();
+    return originalRenameSync(from, to);
+  });
+  const renameAsyncMock = t.mock.method(promises, "rename");
+  renameAsyncMock.mock.mockImplementation(async (from: Parameters<typeof promises.rename>[0], to: Parameters<typeof promises.rename>[1]) => {
+    if (String(to).endsWith(".guard")) throw guardEperm();
+    return originalRename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const syncStarted = Date.now();
+  assert.equal(tryAcquireLock(syncLock, lockToken()), false);
+  assert.ok(Date.now() - syncStarted < 1_000, "sync guard acquisition is bounded");
+  const asyncStarted = Date.now();
+  assert.equal(await tryAcquireLockAsync(asyncLock, lockToken()), false);
+  assert.ok(Date.now() - asyncStarted < 1_000, "async guard acquisition is bounded");
+  await assert.rejects(stat(`${syncLock}.guard`), { code: "ENOENT" });
+  await assert.rejects(stat(`${asyncLock}.guard`), { code: "ENOENT" });
 });
 
 test("one token can own distinct lock paths and duplicate release does not remove a successor", async () => {

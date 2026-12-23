@@ -99,3 +99,22 @@ test("the idle timer debounces an active progress stream", async () => {
   stream.flush();
   assert.equal(output, "Downloading 100%\nDone\n");
 });
+
+test("idle retains an unterminated progress line until the carriage-return update arrives", async () => {
+  let output = "";
+  const stream = createShellOutput((data) => { output += data.toString("utf8"); }, { idleMs: 15 });
+  stream.push("Downloading 10%");
+  await new Promise((resolve) => { setTimeout(resolve, 50); });
+  assert.equal(output, "", "an unterminated progress line stays open across idle");
+  stream.push("\rDownloading 100%\n");
+  stream.flush();
+  assert.equal(output, "Downloading 100%\n");
+
+  let final = "";
+  const pending = createShellOutput((data) => { final += data.toString("utf8"); }, { idleMs: 15 });
+  pending.push("Downloading 10%");
+  await new Promise((resolve) => { setTimeout(resolve, 50); });
+  assert.equal(final, "");
+  pending.flush();
+  assert.equal(final, "Downloading 10%", "the final flush releases the retained line");
+});

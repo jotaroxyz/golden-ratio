@@ -8,8 +8,9 @@ import {
 import { type Child, elapsedTime, Subagents } from "./subagents.ts";
 import { borderText, frameRow } from "../tui/chrome.ts";
 import { formatDuration } from "../format.ts";
-import { branchMessages, sessionTranscriptContext, TranscriptRenderer, type TranscriptMessage } from "../tui/transcript.ts";
-import { ASSISTANT_ROLE, TOOL_RESULT_ROLE } from "../session.ts";
+import { branchMessages, sessionTranscriptContext, TranscriptRenderer, userPromptText, type TranscriptMessage } from "../tui/transcript.ts";
+import { ASSISTANT_ROLE, TOOL_RESULT_ROLE, USER_ROLE } from "../session.ts";
+import { sanitizeTerminal, singleLine } from "../tui/text.ts";
 import { isRecord } from "../util.ts";
 
 const STATUS: Record<Child["status"], { icon: string; color: Parameters<Theme["fg"]>[0] }> = {
@@ -25,6 +26,7 @@ const overlayBudget = (rows: number): number =>
 
 interface TranscriptGroup {
   messages: TranscriptMessage[];
+  userPromptOrdinal?: number;
   renderer?: TranscriptRenderer;
   container?: Container;
   unresolved: Set<string>;
@@ -44,6 +46,7 @@ interface ChildTranscript {
   branchLength: number;
   groups: TranscriptGroup[];
   pending?: TranscriptGroup;
+  nextUserPromptOrdinal: number;
   streamingRenderer: TranscriptRenderer;
   streamingContainer: Container;
   streamingSource?: TranscriptMessage;
@@ -126,7 +129,7 @@ export class SubagentsWindow implements Component {
   }
 
   private reportError(error: unknown): void {
-    this.error = error instanceof Error ? error.message : String(error);
+    this.error = singleLine(error instanceof Error ? error.message : String(error));
     this.requestRender();
   }
 
@@ -206,7 +209,7 @@ export class SubagentsWindow implements Component {
         const child = this.findLive(this.selectedId);
         if (child) {
           if (child.run || child.status === "running") {
-            this.error = `${child.id} is running`;
+            this.error = `${singleLine(child.id)} is running`;
           } else {
             const control = new Input({ prompt: "› " });
             const entry = { control, childId: child.id };
@@ -219,12 +222,12 @@ export class SubagentsWindow implements Component {
               this.syncList(liveChildren);
               const target = this.findLive(entry.childId);
               if (!target || target.id !== this.selectedId) {
-                this.error = `${entry.childId} is no longer selected`;
+                this.error = `${singleLine(entry.childId)} is no longer selected`;
                 this.requestRender();
                 return;
               }
               if (target.run || target.status === "running") {
-                this.error = `${target.id} is running`;
+                this.error = `${singleLine(target.id)} is running`;
                 this.requestRender();
                 return;
               }
@@ -298,7 +301,7 @@ export class SubagentsWindow implements Component {
     return {
       child, manager: child.manager, session: child.session, revision: -1, entryCount: -1,
       leafId: undefined, lastEntryId: undefined, branchLength: 0,
-      groups: [], pending: undefined,
+      groups: [], pending: undefined, nextUserPromptOrdinal: 1,
       streamingRenderer: this.newRenderer(), streamingContainer: new Container(),
       streamingSource: undefined, streamingDirty: false, errorText: new Text("", 1, 0),
     };
@@ -346,6 +349,9 @@ export class SubagentsWindow implements Component {
     }
     this.commitGroup(cache);
     const group = this.startGroup(cache);
+    if (role === USER_ROLE && userPromptText(message).trim()) {
+      group.userPromptOrdinal = cache.nextUserPromptOrdinal++;
+    }
     group.messages.push(message);
     this.commitGroup(cache);
   }
@@ -357,6 +363,7 @@ export class SubagentsWindow implements Component {
     group.container.clear();
     group.renderer.render(group.container, group.messages, {
       cwd: cache.child.manager.getCwd(),
+      userPromptOrdinal: group.userPromptOrdinal,
       ...sessionTranscriptContext(cache.session),
     });
     const lines = group.container.render(width);
@@ -458,7 +465,7 @@ export class SubagentsWindow implements Component {
         cache.streamingDirty = false;
       }
     }
-    cache.errorText.setText(child.error ?? "");
+    cache.errorText.setText(sanitizeTerminal(child.error ?? ""));
     this.touchTranscript(child.id);
     return cache;
   }
@@ -682,7 +689,7 @@ export class SubagentsWindow implements Component {
         if (!this.list || this.listSource !== this.liveList || this.listPageSize !== this.pageSize) {
           this.listSource = this.liveList;
           this.listPageSize = this.pageSize;
-          this.list = new SelectList(this.liveList.map((entry) => ({ value: entry.id, label: entry.id })), Math.max(1, this.pageSize - 1), {
+          this.list = new SelectList(this.liveList.map((entry) => ({ value: entry.id, label: singleLine(entry.id) || "…" })), Math.max(1, this.pageSize - 1), {
             selectedPrefix: String, selectedText: String, description: this.theme.fg.bind(this.theme, "muted"),
             scrollInfo: this.theme.fg.bind(this.theme, "dim"), noMatch: String,
           }, {
@@ -693,8 +700,8 @@ export class SubagentsWindow implements Component {
               const mark = STATUS[live.status];
               const personaWidth = option.maxWidth >= 22 ? Math.min(12, Math.floor(option.maxWidth * 0.4)) : 0;
               const nameWidth = Math.max(0, option.maxWidth - visibleWidth(prefix) - 2 - (personaWidth ? personaWidth + 1 : 0));
-              const name = truncateToWidth(live.id, nameWidth, "…", true);
-              const personaName = truncateToWidth(live.persona.name, personaWidth, "…");
+              const name = truncateToWidth(singleLine(live.id), nameWidth, "…", true);
+              const personaName = truncateToWidth(singleLine(live.persona.name), personaWidth, "…");
               const persona = personaWidth
                 ? ` ${" ".repeat(Math.max(0, personaWidth - visibleWidth(personaName)))}${this.theme.fg("muted", personaName)}`
                 : "";
@@ -722,7 +729,7 @@ export class SubagentsWindow implements Component {
         const elapsed = child.startedAt === undefined && child.elapsedMs === undefined ? "—" : formatDuration(elapsedTime(child, time));
         const activity = `last tool: ${child.lastToolAt === undefined ? "—" : `${formatDuration(time - child.lastToolAt)} ago`}`;
         const timing = rightWidth >= visibleWidth(activity) + visibleWidth(elapsed) + 10 ? `${activity} · ${elapsed}` : elapsed;
-        const identity = truncateToWidth(`${child.id} · ${child.persona.name}`, Math.max(0, rightWidth - visibleWidth(timing) - 7), "…");
+        const identity = truncateToWidth(`${singleLine(child.id)} · ${singleLine(child.persona.name)}`, Math.max(0, rightWidth - visibleWidth(timing) - 7), "…");
         header = frame(["╭", "╮"], [
           [this.leftWidth, label(`subagents · ${children.length}`, !this.rightFocus)],
           [rightWidth, label(identity, this.rightFocus), label(timing)],
@@ -756,7 +763,7 @@ export class SubagentsWindow implements Component {
         const action = control.getValue().trim() ? "enter send" : "enter wake";
         lines.push(
           frame(["├", "┤"], [
-            [this.leftWidth, label(`resume ${childId}`, true)],
+            [this.leftWidth, label(`resume ${singleLine(childId)}`, true)],
             [rightWidth, "", label(`${action} · esc cancel`)],
           ], "┴"),
           full(` ${control.render(Math.max(1, inner - 2))[0] ?? ""}`),
@@ -774,7 +781,7 @@ export class SubagentsWindow implements Component {
         lines.push(
           frame(["╰", "╯"], [
             [this.leftWidth, label(navigation)],
-            [rightWidth, label(this.error || controls)],
+            [rightWidth, label(singleLine(this.error) || controls)],
           ], "┴"),
         );
       }

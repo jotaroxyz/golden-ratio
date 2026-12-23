@@ -1,6 +1,8 @@
 # LOC Reduction Report
 
-Final verification: `npm run check` passes (tsc clean, eslint clean, 426/426 tests).
+> **Historical snapshot (2026-12-21):** This report describes the tree as of that date, not current HEAD. File counts, LOC, and test totals below are not current measurements. For current verification run `npm run check`.
+
+Snapshot verification (2026-12-21; historical): `npm run check` passed (tsc clean, eslint clean, 426/426 tests).
 
 ## 1. Baseline and final size
 

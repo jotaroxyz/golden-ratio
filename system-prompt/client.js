@@ -1,7 +1,7 @@
 // @ts-check
 /** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Task, DocumentTask, Failure } from './client.js' */
 /** @import { PromptBlock, PromptDocument } from './model.ts' */
-import { compose, diffLines, DocumentOperations, estimateTokens, highlight, parseConfig, parseProfile, PromptDocumentModel, RequestError, resolveBlocks } from "./engine.js";
+import { compose, diffLines, DocumentOperations, estimateTokens, highlight, nextFailureSequence, parseConfig, parseProfile, PromptDocumentModel, RequestError, resolveBlocks } from "./engine.js";
 
 const win = window;
 const fragment = new win.URLSearchParams(win.location.hash.replace(/^#/, ""));
@@ -281,10 +281,9 @@ export const ops = new DocumentOperations({ model, transport, describeError: (er
 /** @type {Map<Task, Failure & { seq: number }>} */
 const taskFailures = new Map();
 const taskAttempts = new Map();
-let taskFailureSeq = 0;
 /** @param {Task} task @param {unknown} error @param {(() => unknown) | null} [retry] */
 function reportTaskFailure(task, error, retry = null) {
-	taskFailures.set(task, { task, message: `${task} failed · ${redact(error instanceof Error ? error.message : error)}`, retry, seq: ++taskFailureSeq });
+	taskFailures.set(task, { task, message: `${task} failed · ${redact(error instanceof Error ? error.message : error)}`, retry, seq: nextFailureSequence() });
 	render();
 }
 /** @param {Task} task @param {boolean} [redraw] */
@@ -298,7 +297,11 @@ function currentTaskFailure() {
 	for (const failure of taskFailures.values()) if (!latest || failure.seq > latest.seq) latest = failure;
 	return latest;
 }
-const activeFailure = () => ops.failure ?? currentTaskFailure();
+const activeFailure = () => {
+	const task = currentTaskFailure();
+	const operation = ops.failure;
+	return operation && (!task || operation.seq > task.seq) ? operation : task;
+};
 /** @param {Task} task */
 function startAttempt(task) {
 	const next = (taskAttempts.get(task) ?? 0) + 1;
@@ -336,8 +339,9 @@ function dirtyState() {
 }
 const compositionCache = { generation: -1, snapshot: /** @type {PromptSnapshot | null} */ (null), value: /** @type {Composition | null} */ (null) };
 function currentComposition() {
+	const profile = activeProfile();
 	if (compositionCache.value && compositionCache.generation === model.draftGeneration && compositionCache.snapshot === model.snapshot) return compositionCache.value;
-	const value = compose(activeProfile(), model.snapshot);
+	const value = compose(profile, model.snapshot);
 	Object.assign(compositionCache, { generation: model.draftGeneration, snapshot: model.snapshot, value });
 	return value;
 }
@@ -519,8 +523,18 @@ function moveBlock(/** @type {string} */ id, /** @type {number} */ delta) {
 	return Boolean(target && reorder(id, target.id, delta > 0));
 }
 
-const switchMode = (/** @type {PromptProfile["mode"]} */ mode) => (!model.loaded || activeProfile().mode === mode) || changeConfig(() => Object.assign(activeProfile(), {
-	mode, ...(mode === "raw" ? { raw: compose(activeProfile(), model.snapshot).prompt, interpolate: false } : {}) }));
+const switchMode = (/** @type {PromptProfile["mode"]} */ mode) => {
+	if (!model.loaded || activeProfile().mode === mode) return false;
+	return changeConfig(() => {
+		const profile = activeProfile();
+		if (mode === "raw") {
+			const raw = compose(profile, model.snapshot).prompt;
+			Object.assign(profile, { mode, raw });
+		} else {
+			profile.mode = mode;
+		}
+	});
+};
 
 function editText() {
 	if (!model.loaded || byId("editor").disabled) return;

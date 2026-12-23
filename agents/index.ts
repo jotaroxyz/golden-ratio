@@ -10,12 +10,12 @@ import { defineConfigSection, readSection, updateSection, type ConfigSection } f
 import type { Subsystem } from "../subsystems.ts";
 import { usePromptPipeline, type PersonaPromptInput, type PromptPipeline } from "../prompt.ts";
 import { contributeSettings } from "../settings.ts";
-import { isRecord } from "../util.ts";
+import { isRecord, sameTools } from "../util.ts";
 import { PERSONA_STATE, isPersonaState, lastCustomEntryData, type PersonaState } from "../session.ts";
 import { sanitizeTerminal, singleLine } from "../tui/text.ts";
-import { childPersonas, loadPersonas, mainPersonas, type Persona } from "./personas.ts";
+import { childPersonas, loadPersonas, mainPersonas, type Capabilities, type Persona } from "./personas.ts";
 import { autoResumeEnabled } from "../qol/auto-resume.ts";
-import { blockedToolReason } from "./policy.ts";
+import { guardPersonaToolCall } from "./policy.ts";
 import { Subagents, type ChildResult } from "./subagents.ts";
 import { pickPersona } from "./picker.ts";
 import { showSubagents } from "./window.ts";
@@ -27,9 +27,18 @@ const TaskSchema = Type.Object({
 });
 const Parameters = Type.Object({ tasks: Type.Array(TaskSchema, { minItems: 1 }) });
 
+/** Session entry storing the unrestricted host tool baseline as `{ tools: string[] }`. */
+export const TOOL_BASELINE = "golden-ratio:tool-baseline";
+
 export interface AgentsConfig {
   directory?: string;
   persona?: string;
+}
+
+function toolBaselineOf(value: unknown): string[] | undefined {
+  if (!isRecord(value) || !Array.isArray(value.tools)) return undefined;
+  if (!value.tools.every((tool) => typeof tool === "string")) return undefined;
+  return [...new Set(value.tools)];
 }
 
 function optionalString(value: unknown, field: string): string | undefined {
@@ -60,8 +69,15 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   let state: PersonaState = {};
   let config: AgentsConfig = {};
   let baselineTools: string[] | undefined;
+  let persistedBaseline: string[] | undefined;
+  let restoredStoredBaseline = false;
   let ownedTools: string[] | undefined;
-  const subagents = new Subagents(pi, () => context, autoResumeEnabled);
+  const mainCapabilities = (): Capabilities | undefined => {
+    if (!state.name) return undefined;
+    const persona = findMain(state.name);
+    return persona ? { tools: persona.tools, bash: persona.bash } : { tools: [], bash: null };
+  };
+  const subagents = new Subagents(pi, () => context, autoResumeEnabled, mainCapabilities);
 
   function notifyError(ctx: ExtensionContext, error: unknown): void {
     const message = singleLine(String(error));
@@ -78,6 +94,32 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
 
   const findMain = (name?: string) => (name ? personas.find((candidate) => candidate.name === name && candidate.mode !== "subagent") : undefined);
 
+  function persistBaseline(): void {
+    if (baselineTools === undefined) return;
+    if (persistedBaseline !== undefined && sameTools(persistedBaseline, baselineTools)) return;
+    persistedBaseline = [...baselineTools];
+    pi.appendEntry(TOOL_BASELINE, { tools: [...baselineTools] });
+  }
+
+  function unrestrictedToolsActive(): boolean {
+    if (ownedTools !== undefined) return false;
+    if (!state.name) return true;
+    const persona = findMain(state.name);
+    return persona !== undefined && persona.tools === null;
+  }
+
+  /** Record user-driven tool changes made while no restricted persona owns the tool set. */
+  function syncBaseline(): void {
+    if (!unrestrictedToolsActive()) return;
+    const current = pi.getActiveTools();
+    if (baselineTools === undefined || !sameTools(baselineTools, current)) {
+      baselineTools = [...current];
+      persistBaseline();
+    } else if (persistedBaseline === undefined || !sameTools(persistedBaseline, baselineTools)) {
+      persistBaseline();
+    }
+  }
+
   function applyState(next: PersonaState, ctx: ExtensionContext, persist = false): void {
     const name = next.name;
     const persona = name ? findMain(name) : undefined;
@@ -85,13 +127,13 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
     const restricted = unavailable || (persona !== undefined && persona.tools !== null);
     if (restricted) {
       const target = unavailable ? [] : [...persona!.tools!];
-      if (ownedTools === undefined) baselineTools = pi.getActiveTools();
+      if (ownedTools === undefined && baselineTools === undefined) baselineTools = [...pi.getActiveTools()];
+      if (ownedTools === undefined) persistBaseline();
       ownedTools = target;
       pipeline.setActiveTools(target);
     } else if (ownedTools !== undefined) {
       const restore = baselineTools;
       ownedTools = undefined;
-      baselineTools = undefined;
       if (restore !== undefined) pipeline.setActiveTools(restore);
     }
     state = name ? { name } : {};
@@ -103,6 +145,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
 
   function applyName(name: string | undefined, ctx: ExtensionContext): void {
     if (name && !findMain(name)) throw new Error(`unknown main persona: ${name}`);
+    syncBaseline();
     applyState(name ? { name } : {}, ctx, true);
   }
 
@@ -121,6 +164,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
 
   async function discover(ctx: ExtensionContext): Promise<void> {
     await refreshCatalog(ctx);
+    syncBaseline();
     applyState(state, ctx);
   }
 
@@ -145,12 +189,25 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
       notifyError(ctx, error);
     }
     await refreshCatalog(ctx);
-    const stored = lastCustomEntryData(ctx.sessionManager.getBranch(), PERSONA_STATE);
+    const branch = ctx.sessionManager.getBranch();
+    const stored = lastCustomEntryData(branch, PERSONA_STATE);
+    const storedBaseline = toolBaselineOf(lastCustomEntryData(branch, TOOL_BASELINE));
+    if (storedBaseline !== undefined) {
+      baselineTools = storedBaseline;
+      persistedBaseline = [...storedBaseline];
+      restoredStoredBaseline = true;
+    } else {
+      if (restoredStoredBaseline) baselineTools = undefined;
+      persistedBaseline = undefined;
+      restoredStoredBaseline = false;
+    }
     let next: PersonaState = {};
     if (isPersonaState(stored)) next = stored.name ? { name: stored.name } : {};
     else if (config.persona) next = { name: config.persona };
     try {
       applyState(next, ctx);
+      if (unrestrictedToolsActive()) syncBaseline();
+      else persistBaseline();
     } catch (error) {
       notifyError(ctx, error);
     }
@@ -266,13 +323,18 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   });
 
   pipeline.setPersona((): PersonaPromptInput => ({ persona: currentPersona(), available: availablePersonas }));
-  pi.on("before_agent_start", (_event, ctx) => { context = ctx; });
+  pi.on("before_agent_start", (_event, ctx) => {
+    context = ctx;
+    syncBaseline();
+  });
+  pi.on("agent_start", () => syncBaseline());
 
   pi.on("tool_call", (event) => {
+    syncBaseline();
     const persona = state.name ? findMain(state.name) : undefined;
     const reason = state.name && !persona
       ? `main persona is unavailable: ${singleLine(state.name)}`
-      : persona ? blockedToolReason(persona, event.toolName, event.input) : undefined;
+      : persona ? guardPersonaToolCall(persona, event.toolName, event.input) : undefined;
     return reason ? { block: true, reason: singleLine(reason) } : undefined;
   });
 

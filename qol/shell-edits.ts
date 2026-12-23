@@ -270,19 +270,12 @@ function decodeShellAnsiC(body: string): string | undefined {
       continue;
     }
     if (next === "u" || next === "U") {
-      const digits = next === "u" ? 4 : 8;
-      let value = 0;
-      const start = i + 2;
-      if (body.length < start + digits) return undefined;
-      for (let k = 0; k < digits; k++) {
-        const digit = hexDigit(body.charCodeAt(start + k));
-        if (digit === undefined) return undefined;
-        value = value * 16 + digit;
-      }
-      const decoded = codePointChar(value);
+      const hex = readHex(body, i + 2, next === "u" ? 4 : 8);
+      if (!hex) { out += `\\${next}`; i += 2; continue; }
+      const decoded = codePointChar(hex.value);
       if (decoded === undefined) return undefined;
       out += decoded;
-      i = start + digits;
+      i = hex.next;
       continue;
     }
     if (next === "c") {
@@ -432,22 +425,11 @@ function decodePrintfEscapeAt(text: string, index: number, argument = false, ech
     return { text: String.fromCharCode(hex.value), next: hex.next };
   }
   if (next === "u" || next === "U") {
-    const digits = next === "u" ? 4 : 8;
-    const start = index + 2;
-    if (text.length >= start + digits) {
-      let value = 0;
-      let valid = true;
-      for (let k = 0; k < digits; k++) {
-        const digit = hexDigit(text.charCodeAt(start + k));
-        if (digit === undefined) { valid = false; break; }
-        value = value * 16 + digit;
-      }
-      if (valid) {
-        const decoded = codePointChar(value);
-        if (decoded !== undefined) return { text: decoded, next: start + digits };
-      }
-    }
-    return { text: `\\${next}`, next: index + 2 };
+    const hex = readHex(text, index + 2, next === "u" ? 4 : 8);
+    if (!hex) return { text: `\\${next}`, next: index + 2 };
+    const decoded = codePointChar(hex.value);
+    if (decoded === undefined) return undefined;
+    return { text: decoded, next: hex.next };
   }
   if (next === "0") {
     const octal = readOctal(text, index + 2, argument ? 3 : 2);
@@ -1440,7 +1422,8 @@ function tokenizeShell(command: string): ShellToken[] {
       continue;
     }
     if (char === ";") {
-      const op = command.startsWith(";;", index) ? ";;" : ";";
+      const op = command.startsWith(";;&", index) ? ";;&" : command.startsWith(";;", index) ? ";;"
+        : command.startsWith(";&", index) ? ";&" : ";";
       tokens.push({ kind: "control", op });
       index += op.length;
       continue;
@@ -1495,9 +1478,18 @@ interface ParsedRedirection {
   heredoc?: HeredocInfo;
 }
 
+interface CompoundCommand {
+  body: ParsedCommand[][];
+  iterations?: number;
+  headerWords?: WordToken[];
+  headerCommands?: ParsedCommand[][];
+  branches?: ParsedCommand[][][];
+}
+
 interface ParsedCommand {
   words: WordToken[];
   redirections: ParsedRedirection[];
+  compound?: CompoundCommand;
 }
 
 type StdinSource =
@@ -1507,21 +1499,23 @@ type StdinSource =
   | { kind: "pipe"; content?: string }
   | { kind: "unknown" };
 
+function parseRedirectionToken(token: RedirectToken): ParsedRedirection {
+  return {
+    fd: token.fd,
+    op: token.op,
+    ...(token.targetRaw === undefined ? {} : { targetRaw: token.targetRaw }),
+    ...(token.targetSubstitutions === undefined ? {} : { targetSubstitutions: token.targetSubstitutions }),
+    ...(token.targetProcessSubstitution ? { targetProcessSubstitution: true } : {}),
+    ...(token.heredoc === undefined ? {} : { heredoc: token.heredoc }),
+  };
+}
+
 function parseCommandTokens(tokens: ShellToken[]): ParsedCommand {
   const words: WordToken[] = [];
   const redirections: ParsedRedirection[] = [];
   for (const token of tokens) {
     if (token.kind === "word") words.push(token);
-    else if (token.kind === "redirect") {
-      redirections.push({
-        fd: token.fd,
-        op: token.op,
-        ...(token.targetRaw === undefined ? {} : { targetRaw: token.targetRaw }),
-        ...(token.targetSubstitutions === undefined ? {} : { targetSubstitutions: token.targetSubstitutions }),
-        ...(token.targetProcessSubstitution ? { targetProcessSubstitution: true } : {}),
-        ...(token.heredoc === undefined ? {} : { heredoc: token.heredoc }),
-      });
-    }
+    else if (token.kind === "redirect") redirections.push(parseRedirectionToken(token));
   }
   return { words, redirections };
 }
@@ -1549,7 +1543,7 @@ function finalStdin(redirections: ParsedRedirection[]): StdinSource | undefined 
       stdin = { kind: "heredoc", heredoc: redirection.heredoc };
     } else if (redirection.op === "<<<" && isStdinFd && redirection.targetRaw !== undefined) {
       stdin = { kind: "herestring", raw: redirection.targetRaw };
-    } else if ((redirection.op === "<&" || (redirection.op === ">&" && isStdinFd)) && isStdinFd) {
+    } else if ((redirection.op === "<&" || (redirection.op === ">&" && redirection.fd === "0")) && isStdinFd) {
       stdin = { kind: "unknown" };
     }
   }
@@ -1597,7 +1591,10 @@ function writeContent(executable: string, args: string[], stdin: StdinSource | u
   }
   if (executable !== "echo" && executable !== "printf") return undefined;
   if (executable === "printf") {
-    const literals = args.map((arg) => expandShellWord(arg, false, true));
+    const literals = args.flatMap((arg) => {
+      const fields = expandShellWordFields(arg);
+      return fields === undefined ? [undefined] : fields;
+    });
     let index = 0;
     let suppressOutput = false;
     while (index < literals.length) {
@@ -4108,6 +4105,10 @@ function analyzeCommand(command: ParsedCommand, piped: StdinSource | undefined):
     }
   }
 
+  if (command.compound !== undefined) {
+    return analyzeCompoundCommand(command, command.compound, stdin, parts);
+  }
+
   const words = unwrapWrappers(command.words);
   const executableWord = words[0];
   const executableLiteral = executableWord ? shellLiteral(executableWord.raw) : undefined;
@@ -4162,9 +4163,9 @@ interface PipelineAnalysis {
   produced?: string;
 }
 
-function analyzePipeline(commands: ParsedCommand[]): PipelineAnalysis {
+function analyzePipeline(commands: ParsedCommand[], input?: StdinSource): PipelineAnalysis {
   const summaries: ShellEditSummary[] = [];
-  let piped: StdinSource | undefined;
+  let piped: StdinSource | undefined = input;
   let produced: string | undefined;
   for (const command of commands) {
     const analysis = analyzeCommand(command, piped);
@@ -4183,10 +4184,122 @@ function analyzePipeline(commands: ParsedCommand[]): PipelineAnalysis {
   };
 }
 
-function buildPipelines(tokens: ShellToken[]): ParsedCommand[][] {
+function analyzeCompoundCommand(command: ParsedCommand, compound: CompoundCommand, stdin: StdinSource | undefined, parts: ShellEditSummary[]): CommandAnalysis {
+  const summaries = [...parts];
+  if (compound.headerWords) {
+    for (const word of compound.headerWords) {
+      for (const substitution of word.substitutions) {
+        const summary = summarizeShellEdit(substitution);
+        if (summary !== undefined) summaries.push(summary);
+      }
+    }
+  }
+  if (compound.headerCommands) {
+    for (const pipeline of compound.headerCommands) {
+      const analysis = analyzePipeline(pipeline, stdin);
+      if (analysis.summary !== undefined) summaries.push(analysis.summary);
+    }
+  }
+  const iterations = compound.iterations;
+  let bodySummary: ShellEditSummary | undefined;
+  let bodyProduced: string | undefined;
+  if (compound.branches !== undefined) {
+    const branchSummaries: ShellEditSummary[] = [];
+    const branchOutput: (string | undefined)[] = [];
+    for (const branch of compound.branches) {
+      let produced: string | undefined = "";
+      for (const pipeline of branch) {
+        const analysis = analyzePipeline(pipeline, stdin);
+        if (analysis.summary !== undefined) branchSummaries.push(analysis.summary);
+        if (produced !== undefined) {
+          if (analysis.produced === undefined) produced = undefined;
+          else produced += analysis.produced;
+        }
+      }
+      branchOutput.push(produced);
+    }
+    bodySummary = merge(branchSummaries);
+    const first = branchOutput[0];
+    bodyProduced = compound.branches.length === 0 ? ""
+      : first !== undefined && branchOutput.every((value) => value === first) ? first : undefined;
+  } else if (iterations === 0) {
+    bodyProduced = "";
+  } else {
+    const bodySummaries: ShellEditSummary[] = [];
+    let produced: string | undefined = "";
+    for (const pipeline of compound.body) {
+      const analysis = analyzePipeline(pipeline, stdin);
+      if (analysis.summary !== undefined) bodySummaries.push(analysis.summary);
+      if (produced !== undefined) {
+        if (analysis.produced === undefined) produced = undefined;
+        else produced += analysis.produced;
+      }
+    }
+    bodySummary = merge(bodySummaries);
+    bodyProduced = produced;
+    if (iterations === undefined) {
+      if (bodySummary !== undefined) {
+        bodySummary = bodySummary.path === undefined ? {} : { path: bodySummary.path };
+      }
+      bodyProduced = undefined;
+    } else if (iterations > 1) {
+      if (bodySummary !== undefined) {
+        const scaled: ShellEditSummary = bodySummary.path === undefined ? {} : { path: bodySummary.path };
+        if (bodySummary.added !== undefined) scaled.added = bodySummary.added * iterations;
+        if (bodySummary.removed !== undefined) scaled.removed = bodySummary.removed * iterations;
+        bodySummary = scaled;
+      }
+      if (bodyProduced !== undefined) bodyProduced = bodyProduced.repeat(iterations);
+    }
+  }
+  if (bodySummary !== undefined) summaries.push(bodySummary);
+
+  const stdout = stdoutState(command.redirections);
+  const stdoutTarget = stdout.target;
+  if (stdoutTarget !== undefined && stdoutTarget.targetRaw !== undefined && !stdoutTarget.targetProcessSubstitution) {
+    const targetPath = expandShellWord(stdoutTarget.targetRaw, true);
+    if (targetPath === undefined || !isIgnoredStdoutTarget(targetPath)) {
+      const redirectSummary: ShellEditSummary = targetPath === undefined ? {} : { path: targetPath };
+      if (bodyProduced !== undefined) count(redirectSummary, "added", bodyProduced);
+      summaries.push(redirectSummary);
+    }
+  }
+  const produced = stdout.away && !isStdoutPassThrough(stdoutTarget?.targetRaw) ? "" : bodyProduced;
+  const summary = merge(summaries);
+  return {
+    ...(summary === undefined ? {} : { summary }),
+    ...(produced === undefined ? {} : { produced }),
+  };
+}
+
+const LOOP_EXIT_COMMANDS = new Set(["break", "continue", "return", "exit"]);
+
+function hasControlFlowExit(pipelines: ParsedCommand[][]): boolean {
+  return pipelines.some((pipeline) => pipeline.some((command) => {
+    if (command.compound) {
+      if (hasControlFlowExit(command.compound.body)) return true;
+      if (command.compound.headerCommands && hasControlFlowExit(command.compound.headerCommands)) return true;
+      if (command.compound.branches?.some((branch) => hasControlFlowExit(branch))) return true;
+    }
+    const words = unwrapWrappers(command.words);
+    const literal = shellLiteral(words[0]?.raw);
+    return literal !== undefined && LOOP_EXIT_COMMANDS.has(literal.split("/").at(-1) ?? "");
+  }));
+}
+
+interface ParsedTokenList {
+  pipelines: ParsedCommand[][];
+  next: number;
+}
+
+function parseTokenList(
+  tokens: ShellToken[], start: number, end: number,
+  stopWord?: string | ReadonlySet<string>, stopControls?: ReadonlySet<string>,
+): ParsedTokenList {
+  const stopWords = typeof stopWord === "string" ? new Set([stopWord]) : stopWord;
   const pipelines: ParsedCommand[][] = [];
-  let commandTokens: ShellToken[] = [];
   let pipeline: ParsedCommand[] = [];
+  let commandTokens: ShellToken[] = [];
 
   const flushCommand = (): void => {
     if (commandTokens.length === 0) return;
@@ -4201,24 +4314,315 @@ function buildPipelines(tokens: ShellToken[]): ParsedCommand[][] {
     pipelines.push(pipeline);
     pipeline = [];
   };
+  const takeRedirects = (from: number): { redirections: ParsedRedirection[]; next: number } => {
+    const redirections: ParsedRedirection[] = [];
+    let cursor = from;
+    while (cursor < end) {
+      const token = tokens[cursor];
+      if (token?.kind !== "redirect") break;
+      redirections.push(parseRedirectionToken(token));
+      cursor++;
+    }
+    return { redirections, next: cursor };
+  };
+  const findParenClose = (open: number): number => {
+    let depth = 0;
+    for (let cursor = open; cursor < end; cursor++) {
+      const token = tokens[cursor];
+      if (token?.kind !== "control") continue;
+      if (token.op === "(") depth++;
+      else if (token.op === ")") {
+        depth--;
+        if (depth === 0) return cursor;
+      }
+    }
+    return end;
+  };
+  const compoundPrefix = new Set(["then", "else", "elif", "do", "if", "while", "until", "!", "time"]);
+  const canStartCompound = (): boolean => commandTokens.length === 0 ||
+    commandTokens.every((token) => token.kind === "word" && compoundPrefix.has(token.raw));
+  const clearCompoundPrefix = (): void => {
+    if (commandTokens.length > 0) commandTokens = [];
+  };
+  const parseIfCompound = (from: number): { compound: CompoundCommand; next: number } | undefined => {
+    let cursor = from + 1;
+    const conditions: ParsedCommand[][] = [];
+    const branches: ParsedCommand[][][] = [];
+    const result = (next: number): { compound: CompoundCommand; next: number } => ({
+      compound: {
+        body: branches.flat(),
+        branches,
+        ...(conditions.length > 0 ? { headerCommands: conditions } : {}),
+      },
+      next,
+    });
+    while (cursor < end) {
+      const condition = parseTokenList(tokens, cursor, end, "then");
+      if (condition.next >= end) return undefined;
+      const thenToken = tokens[condition.next];
+      if (thenToken?.kind !== "word" || thenToken.raw !== "then") return undefined;
+      conditions.push(...condition.pipelines);
+      cursor = condition.next + 1;
+      const body = parseTokenList(tokens, cursor, end, new Set(["elif", "else", "fi"]));
+      if (body.next >= end) return undefined;
+      const keyword = tokens[body.next];
+      if (keyword?.kind !== "word") return undefined;
+      branches.push(body.pipelines);
+      if (keyword.raw === "fi") return result(body.next + 1);
+      if (keyword.raw === "else") {
+        const elseBody = parseTokenList(tokens, body.next + 1, end, "fi");
+        if (elseBody.next >= end) return undefined;
+        const fiToken = tokens[elseBody.next];
+        if (fiToken?.kind !== "word" || fiToken.raw !== "fi") return undefined;
+        branches.push(elseBody.pipelines);
+        return result(elseBody.next + 1);
+      }
+      if (keyword.raw === "elif") {
+        cursor = body.next + 1;
+        continue;
+      }
+      return undefined;
+    }
+    return undefined;
+  };
+  const caseArmStops = new Set([";;", ";&", ";;&"]);
+  const parseCaseCompound = (from: number): { compound: CompoundCommand; next: number } | undefined => {
+    let cursor = from + 1;
+    const headerWords: WordToken[] = [];
+    let foundIn = false;
+    while (cursor < end) {
+      const subjectToken = tokens[cursor];
+      if (subjectToken?.kind === "word" && subjectToken.raw === "in") {
+        foundIn = true;
+        cursor++;
+        break;
+      }
+      if (subjectToken?.kind === "word") headerWords.push(subjectToken);
+      cursor++;
+    }
+    if (!foundIn) return undefined;
+    const branches: ParsedCommand[][][] = [];
+    const result = (next: number): { compound: CompoundCommand; next: number } => ({
+      compound: {
+        body: branches.flat(),
+        branches,
+        ...(headerWords.length > 0 ? { headerWords } : {}),
+      },
+      next,
+    });
+    while (cursor < end) {
+      while (cursor < end) {
+        const separator = tokens[cursor];
+        if (separator?.kind === "newline" || (separator?.kind === "control" && separator.op === ";")) {
+          cursor++;
+          continue;
+        }
+        break;
+      }
+      const token = tokens[cursor];
+      if (token?.kind === "word" && token.raw === "esac") return result(cursor + 1);
+      if (cursor >= end || !token) return undefined;
+      let depth = 0;
+      let closedPattern = false;
+      while (cursor < end) {
+        const pattern = tokens[cursor];
+        if (pattern?.kind === "control" && pattern.op === "(") { depth++; cursor++; continue; }
+        if (pattern?.kind === "control" && pattern.op === ")") {
+          if (depth === 0) { closedPattern = true; cursor++; break; }
+          depth--;
+          cursor++;
+          continue;
+        }
+        if (pattern?.kind === "word") headerWords.push(pattern);
+        cursor++;
+      }
+      if (!closedPattern) return undefined;
+      const arm = parseTokenList(tokens, cursor, end, "esac", caseArmStops);
+      branches.push(arm.pipelines);
+      cursor = arm.next;
+      if (cursor >= end) return undefined;
+      const stop = tokens[cursor];
+      if (stop?.kind === "control" && caseArmStops.has(stop.op)) {
+        cursor++;
+        continue;
+      }
+      if (stop?.kind === "word" && stop.raw === "esac") return result(cursor + 1);
+      return undefined;
+    }
+    return undefined;
+  };
 
-  for (const token of tokens) {
+  let index = start;
+  while (index < end) {
+    const token = tokens[index];
+    if (!token) break;
+    if (stopWords !== undefined && token.kind === "word" && stopWords.has(token.raw) &&
+        commandTokens.length === 0 && pipeline.length === 0) {
+      return { pipelines, next: index };
+    }
+    if (stopControls !== undefined && token.kind === "control" && stopControls.has(token.op)) {
+      flushPipeline();
+      return { pipelines, next: index };
+    }
     if (token.kind === "newline") {
       flushPipeline();
+      index++;
+      continue;
+    }
+    if (token.kind === "redirect") {
+      commandTokens.push(token);
+      index++;
       continue;
     }
     if (token.kind === "control") {
+      if (token.op === "(" && canStartCompound()) {
+        clearCompoundPrefix();
+        const close = findParenClose(index);
+        const innerEnd = close < end ? close : end;
+        const inner = parseTokenList(tokens, index + 1, innerEnd);
+        const trailing = takeRedirects(close < end ? close + 1 : end);
+        pipeline.push({
+          words: [],
+          redirections: trailing.redirections,
+          compound: { body: inner.pipelines, iterations: 1 },
+        });
+        index = trailing.next;
+        continue;
+      }
       if (token.op === "|" || token.op === "|&") {
         flushCommand();
       } else {
         flushPipeline();
       }
+      index++;
+      continue;
+    }
+    if (canStartCompound() && token.raw === "{") {
+      clearCompoundPrefix();
+      const inner = parseTokenList(tokens, index + 1, end, "}");
+      let cursor = inner.next;
+      if (cursor < end) {
+        const closing = tokens[cursor];
+        if (closing?.kind === "word" && closing.raw === "}") cursor++;
+      }
+      const trailing = takeRedirects(cursor);
+      pipeline.push({
+        words: [],
+        redirections: trailing.redirections,
+        compound: { body: inner.pipelines, iterations: 1 },
+      });
+      index = trailing.next;
+      continue;
+    }
+    if (canStartCompound() && token.raw === "if") {
+      const parsed = parseIfCompound(index);
+      if (parsed) {
+        clearCompoundPrefix();
+        const trailing = takeRedirects(parsed.next);
+        pipeline.push({ words: [], redirections: trailing.redirections, compound: parsed.compound });
+        index = trailing.next;
+        continue;
+      }
+    }
+    if (canStartCompound() && token.raw === "case") {
+      const parsed = parseCaseCompound(index);
+      if (parsed) {
+        clearCompoundPrefix();
+        const trailing = takeRedirects(parsed.next);
+        pipeline.push({ words: [], redirections: trailing.redirections, compound: parsed.compound });
+        index = trailing.next;
+        continue;
+      }
+    }
+    if (canStartCompound() && (token.raw === "for" || token.raw === "while" || token.raw === "until")) {
+      clearCompoundPrefix();
+      const keyword = token.raw;
+      let cursor = index + 1;
+      let iterations: number | undefined;
+      const headerWords: WordToken[] = [];
+      let conditionPipelines: ParsedCommand[][] = [];
+      let foundDo = false;
+      if (keyword === "for") {
+        const varToken = tokens[cursor];
+        if (cursor < end && varToken?.kind === "word") {
+          cursor++;
+          if (!varToken.raw.startsWith("((") && cursor < end) {
+            const nextToken = tokens[cursor];
+            if (nextToken?.kind === "word" && nextToken.raw === "in") {
+              cursor++;
+              while (cursor < end) {
+                const item = tokens[cursor];
+                if (item?.kind !== "word") break;
+                headerWords.push(item);
+                cursor++;
+              }
+              if (headerWords.every((word) => shellLiteral(word.raw) !== undefined)) {
+                iterations = headerWords.length;
+              }
+            }
+          }
+          while (cursor < end) {
+            const separator = tokens[cursor];
+            if (separator?.kind === "newline" ||
+                (separator?.kind === "control" && (separator.op === ";" || separator.op === "&"))) {
+              cursor++;
+              continue;
+            }
+            break;
+          }
+          const doToken = tokens[cursor];
+          if (cursor < end && doToken?.kind === "word" && doToken.raw === "do") {
+            foundDo = true;
+            cursor++;
+          }
+        }
+      } else {
+        const condition = parseTokenList(tokens, cursor, end, "do");
+        if (condition.next < end) {
+          const doToken = tokens[condition.next];
+          if (doToken?.kind === "word" && doToken.raw === "do") {
+            foundDo = true;
+            conditionPipelines = condition.pipelines;
+            cursor = condition.next + 1;
+          }
+        }
+      }
+      if (!foundDo) {
+        commandTokens.push(token);
+        index++;
+        continue;
+      }
+      const body = parseTokenList(tokens, cursor, end, "done");
+      let afterBody = body.next;
+      if (afterBody < end) {
+        const doneToken = tokens[afterBody];
+        if (doneToken?.kind === "word" && doneToken.raw === "done") afterBody++;
+        else afterBody = end;
+      }
+      if (iterations !== undefined && iterations > 0 && hasControlFlowExit(body.pipelines)) iterations = undefined;
+      const trailing = takeRedirects(afterBody);
+      const bodyPipelines = keyword === "for" ? body.pipelines : [...conditionPipelines, ...body.pipelines];
+      pipeline.push({
+        words: [],
+        redirections: trailing.redirections,
+        compound: {
+          body: bodyPipelines,
+          ...(iterations === undefined ? {} : { iterations }),
+          ...(headerWords.length > 0 ? { headerWords } : {}),
+        },
+      });
+      index = trailing.next;
       continue;
     }
     commandTokens.push(token);
+    index++;
   }
   flushPipeline();
-  return pipelines;
+  return { pipelines, next: end };
+}
+
+function buildPipelines(tokens: ShellToken[]): ParsedCommand[][] {
+  return parseTokenList(tokens, 0, tokens.length).pipelines;
 }
 
 function commandStdoutText(command: string): string | undefined {
@@ -4241,6 +4645,8 @@ function processSubstitutionOutput(raw: string | undefined): string | undefined 
   if (raw === undefined || !raw.startsWith("<(") || !raw.endsWith(")")) return undefined;
   return commandStdoutText(raw.slice(2, -1));
 }
+
+const hasGlobMeta = (text: string): boolean => text.includes("*") || text.includes("?") || text.includes("[");
 
 function expandShellWord(raw: string, pathMode = false, wordSplit = false): string | undefined {
   if (!/[$`]|<\(|>\(/.test(raw)) {
@@ -4353,6 +4759,7 @@ function expandShellWord(raw: string, pathMode = false, wordSplit = false): stri
         if (/[\s*?[\]]/.test(text)) return undefined;
         out += text;
       } else if (wordSplit) {
+        if (hasGlobMeta(text)) return undefined;
         out += text.replace(/\n/g, " ");
       } else {
         out += text;
@@ -4370,6 +4777,7 @@ function expandShellWord(raw: string, pathMode = false, wordSplit = false): stri
         if (/[\s*?[\]]/.test(text)) return undefined;
         out += text;
       } else if (wordSplit) {
+        if (hasGlobMeta(text)) return undefined;
         out += text.replace(/\n/g, " ");
       } else {
         out += text;
@@ -4391,6 +4799,134 @@ function expandShellWord(raw: string, pathMode = false, wordSplit = false): stri
   }
   if (pathMode && out === "") return undefined;
   return out;
+}
+
+function expandShellWordFields(raw: string): string[] | undefined {
+  const pieces: { text: string; split: boolean }[] = [];
+  let literal = "";
+  let literalStart = 0;
+  const appendLiteral = (text: string, start: number): void => {
+    if (literal === "") literalStart = start;
+    literal += text;
+  };
+  const flushLiteral = (): boolean => {
+    if (literal === "") return true;
+    const input = literalStart > 0 && literal.startsWith("~") ? `\\${literal}` : literal;
+    const expanded = expandShellWord(input, false, false);
+    if (expanded === undefined) return false;
+    pieces.push({ text: expanded, split: false });
+    literal = "";
+    return true;
+  };
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i] ?? "";
+    if (ch === "'") {
+      const end = raw.indexOf("'", i + 1);
+      const stop = end < 0 ? raw.length : end + 1;
+      appendLiteral(raw.slice(i, stop), i);
+      i = stop;
+      continue;
+    }
+    if (ch === "$" && raw[i + 1] === "'") {
+      let cursor = i + 2;
+      let closed = false;
+      while (cursor < raw.length) {
+        if (raw[cursor] === "\\") { cursor += 2; continue; }
+        if (raw[cursor] === "'") { closed = true; cursor++; break; }
+        cursor++;
+      }
+      const stop = closed ? cursor : raw.length;
+      appendLiteral(raw.slice(i, stop), i);
+      i = stop;
+      continue;
+    }
+    if (ch === '"' || (ch === "$" && raw[i + 1] === '"')) {
+      let cursor = ch === "$" ? i + 2 : i + 1;
+      let closed = false;
+      while (cursor < raw.length) {
+        const inner = raw[cursor] ?? "";
+        if (inner === "\\") { cursor += 2; continue; }
+        if (inner === '"') { closed = true; cursor++; break; }
+        if (inner === "$" && raw[cursor + 1] === "(") {
+          if (raw[cursor + 2] === "(") cursor = scanBalancedParens(raw, cursor + 1);
+          else cursor = scanCommandSub(raw, cursor).next;
+          continue;
+        }
+        if (inner === "`") { cursor = scanBacktick(raw, cursor).next; continue; }
+        cursor++;
+      }
+      const stop = closed ? cursor : raw.length;
+      appendLiteral(raw.slice(i, stop), i);
+      i = stop;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= raw.length) { appendLiteral("\\", i); i++; continue; }
+      if (raw[i + 1] === "\r" && raw[i + 2] === "\n") { appendLiteral(raw.slice(i, i + 3), i); i += 3; continue; }
+      appendLiteral(raw.slice(i, i + 2), i);
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && raw[i + 1] === "(" && raw[i + 2] === "(") {
+      const stop = scanBalancedParens(raw, i + 1);
+      appendLiteral(raw.slice(i, stop), i);
+      i = stop;
+      continue;
+    }
+    if ((ch === "<" || ch === ">") && raw[i + 1] === "(") {
+      const close = scanCommandGroupEnd(raw, i + 2);
+      const stop = close < raw.length ? close + 1 : raw.length;
+      appendLiteral(raw.slice(i, stop), i);
+      i = stop;
+      continue;
+    }
+    if (ch === "$" && raw[i + 1] === "(") {
+      if (!flushLiteral()) return undefined;
+      const sub = scanCommandSub(raw, i);
+      const text = commandSubOutput(sub.inner);
+      if (text === undefined || hasGlobMeta(text)) return undefined;
+      pieces.push({ text, split: true });
+      i = sub.next;
+      continue;
+    }
+    if (ch === "`") {
+      if (!flushLiteral()) return undefined;
+      const sub = scanBacktick(raw, i);
+      const text = commandSubOutput(sub.inner);
+      if (text === undefined || hasGlobMeta(text)) return undefined;
+      pieces.push({ text, split: true });
+      i = sub.next;
+      continue;
+    }
+    appendLiteral(ch, i);
+    i++;
+  }
+  if (!flushLiteral()) return undefined;
+  const fields: string[] = [];
+  let current = "";
+  let started = false;
+  for (const piece of pieces) {
+    if (!piece.split) {
+      current += piece.text;
+      started = true;
+      continue;
+    }
+    for (const ch of piece.text) {
+      if (ch === " " || ch === "\t" || ch === "\n") {
+        if (started) {
+          fields.push(current);
+          current = "";
+          started = false;
+        }
+      } else {
+        current += ch;
+        started = true;
+      }
+    }
+  }
+  if (started) fields.push(current);
+  return fields;
 }
 
 export function summarizeShellEdit(command: string): ShellEditSummary | undefined {

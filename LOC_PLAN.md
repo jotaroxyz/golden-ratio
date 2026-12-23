@@ -1,5 +1,7 @@
 # LOC Reduction Plan
 
+> **Historical snapshot (2026-12-21):** The figures and test results below describe the tree at that date, not current HEAD. The current tree is larger and has more tests. For current verification run `npm run check`; do not treat these numbers as current measurements.
+
 ## Baseline (green: `npm run check` -> tsc + eslint clean, 426/426 tests pass)
 
 Production code (TS/JS/MJS; excludes tests):
@@ -50,6 +52,6 @@ No golfing/minification/one-line statement packing, no moving logic to other lan
 - Round 3: aggressive structural rewrites per module (data-driven renderers, service/layer folding, parser/aggregator rewrites, module consolidation): 13,590 total, 11,473 code, but introduced long packed lines and stripped blanks.
 - Round 4: readability verification pass: wrapped all new >200-char lines, restored HEAD-density blank lines/types/comments while preserving structural cuts; over-expansion in system-prompt identified.
 - Round 5: system-prompt density correction to HEAD-like formatting (2,542 -> 2,489 total); default `systemPrompt` function name restored.
-- Final integration: fixed a `sessionMetrics` shared-tool-window regression caught by the full suite (parallel tools now share one window end); verified tsc/eslint clean and 426/426 tests pass.
-- Final measured: production code 17,361 -> 13,377 (-22.9%); production markup 2,250 -> 2,182 (-3.0%); production total 19,611 -> 15,559 (-20.7%); production files 120 -> 96; tests 49 files / 13,134 LOC unchanged in assertions.
+- Final integration (2026-12-21 snapshot): fixed a `sessionMetrics` shared-tool-window regression caught by the full suite (parallel tools now share one window end); verified tsc/eslint clean and 426/426 tests pass.
+- Snapshot measured (2026-12-21): production code 17,361 -> 13,377 (-22.9%); production markup 2,250 -> 2,182 (-3.0%); production total 19,611 -> 15,559 (-20.7%); production files 120 -> 96; tests 49 files / 13,134 LOC unchanged in assertions.
 - Target status: 50% target not met under no-golfing/no-behavior-change constraints. Final report with per-category removals, public-surface diff, needs-human-decision list, and per-directory floor evidence is in `LOC_REPORT.md`.

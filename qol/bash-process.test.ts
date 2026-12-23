@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { createBashqolOperations, type BackgroundJob } from "./bash-process.ts";
+import { getPackageDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createBashqolOperations, registerJobsCommand, type BackgroundJob, type BackgroundJobs } from "./bash-process.ts";
 
 const unix = process.platform !== "win32";
 const linux = process.platform === "linux";
@@ -494,4 +494,97 @@ test("aborting kills the whole session including HUP-immune background jobs", { 
     await waitFor(() => !existsSync(`/proc/${pid}`), 3000);
     assert.equal(existsSync(`/proc/${pid}`), false);
   }
+});
+
+test("the jobs command strips terminal controls and bidi overrides from commands and invalid pids", async () => {
+  let registered: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
+  const pi = {
+    registerCommand(name: string, definition: Parameters<ExtensionAPI["registerCommand"]>[1]) {
+      assert.equal(name, "jobs");
+      registered = definition;
+    },
+  } as unknown as ExtensionAPI;
+  const jobs: BackgroundJobs = {
+    add() {},
+    list: () => [{
+      pgid: 42,
+      command: "default",
+      members: [
+        { pid: 42, startTime: "1", command: "sleep\x1b[31m 300\u202e\x07" },
+        { pid: 43, startTime: "2", command: "tail\x1b]0;title\x07 -f log\u2066" },
+      ],
+    }],
+    killAll: () => 0,
+    kill: () => undefined,
+  };
+  registerJobsCommand(pi, jobs);
+  assert.ok(registered);
+  const notifications: string[] = [];
+  const ctx = { ui: { notify: (message: string) => { notifications.push(message); } } };
+  const hasControl = (text: string) => [...text].some((char) => {
+    const code = char.codePointAt(0)!;
+    return (code < 0x20 && code !== 0x0a) || code === 0x7f || (code >= 0x80 && code <= 0x9f)
+      || (code >= 0x202a && code <= 0x202e) || code === 0x2028 || code === 0x2029
+      || (code >= 0x2066 && code <= 0x2069) || (code >= 0xfff9 && code <= 0xfffb);
+  });
+
+  await registered.handler("", ctx as never);
+  assert.equal(notifications.at(-1), "2 background processes:\n  42 sleep 300\n  43 tail -f log");
+  assert.equal(hasControl(notifications.at(-1)!), false);
+
+  await registered.handler("kill bad\x1b[31m\u202e-pid\x07", ctx as never);
+  assert.equal(notifications.at(-1), "invalid pid: bad-pid");
+  assert.equal(hasControl(notifications.at(-1)!), false);
+});
+
+test("a setsid env -i background daemon is retained from descendants and reported as a survivor", { skip: !linux }, async (t) => {
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find((path) => existsSync(path));
+  const envPath = ["/usr/bin/env", "/bin/env"].find((path) => existsSync(path));
+  if (!setsid || !envPath) return t.skip("setsid or env is not installed");
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-setsid-env-"));
+  const pidFile = join(dir, "daemon.pid");
+  const survivors: BackgroundJob[] = [];
+  t.after(() => {
+    for (const job of survivors) {
+      try { process.kill(-job.pgid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    if (existsSync(pidFile)) killQuietly(readPid(pidFile));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ops = createBashqolOperations({ onSurvivors: (job) => { survivors.push(job); } });
+  const result = await ops.exec(
+    `set +m; ${setsid} ${envPath} -i /bin/sh -c 'echo $$ > '${pidFile}'; exec /bin/sleep 300' & while [ ! -s '${pidFile}' ]; do /bin/sleep 0.01; done; /bin/sleep 0.1; echo done`,
+    process.cwd(),
+    { onData: () => {}, timeout: 5 },
+  );
+  assert.deepEqual(result, { exitCode: 0 });
+  const pid = readPid(pidFile);
+  assert.ok(survivors.some((job) => job.members.some((member) => member.pid === pid)));
+  assert.equal(existsSync(`/proc/${pid}`), true);
+});
+
+test("aborting kills a setsid env -i background daemon retained from descendants", { skip: !linux }, async (t) => {
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find((path) => existsSync(path));
+  const envPath = ["/usr/bin/env", "/bin/env"].find((path) => existsSync(path));
+  if (!setsid || !envPath) return t.skip("setsid or env is not installed");
+  const dir = mkdtempSync(join(tmpdir(), "bashqol-setsid-env-abort-"));
+  const pidFile = join(dir, "daemon.pid");
+  t.after(() => {
+    if (existsSync(pidFile)) killQuietly(readPid(pidFile));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const controller = new AbortController();
+  const ops = createBashqolOperations();
+  const running = ops.exec(
+    `set +m; ${setsid} ${envPath} -i /bin/sh -c 'echo $$ > '${pidFile}'; exec /bin/sleep 300' & while [ ! -s '${pidFile}' ]; do /bin/sleep 0.01; done; /bin/sleep 0.1; wait`,
+    process.cwd(),
+    { onData: () => {}, signal: controller.signal, timeout: 30 },
+  );
+  await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0);
+  await new Promise((resolve) => { setTimeout(resolve, 100); });
+  controller.abort();
+  await assert.rejects(running, /aborted/);
+  const pid = readPid(pidFile);
+  await waitFor(() => !existsSync(`/proc/${pid}`), 3000);
+  assert.equal(existsSync(`/proc/${pid}`), false);
 });

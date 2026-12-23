@@ -289,6 +289,65 @@ test("renderer sanitizes terminal controls across every transcript role", () => 
   }
 });
 
+test("renderer sanitizes object keys in tool arguments and result details", () => {
+  const payload = "\x1b]52;c;ZXZpbA==\x07\x1b[2J\u061c\u200e\u200f\u202e";
+  const renderer = new TranscriptRenderer({ tui, hideThinking: true });
+  const container = new Container();
+  let seenArgs: Record<string, unknown> | undefined;
+  let seenDetails: Record<string, unknown> | undefined;
+  const call = {
+    role: "assistant",
+    content: [{
+      type: "toolCall", id: "call-keys", name: "probe",
+      arguments: {
+        [`arg${payload}`]: `value${payload}`,
+        safe: "kept",
+        nested: {
+          [`deep${payload}`]: "deep",
+          colliding: "first",
+          [`colliding${payload}`]: "second",
+        },
+      },
+    }],
+    stopReason: "stop",
+    timestamp: 1,
+  } as unknown as TranscriptMessage;
+  const result = {
+    role: "toolResult", toolCallId: "call-keys",
+    content: [{ type: "text", text: "done" }],
+    details: {
+      detail: "first",
+      [`detail${payload}`]: "second",
+      safe: "kept",
+    },
+    isError: false, timestamp: 2,
+  } as unknown as TranscriptMessage;
+  renderer.render(container, [call, result], {
+    cwd: "/work",
+    resolveTool: (name) => name === "probe"
+      ? {
+        renderCall: (args) => { seenArgs = args as Record<string, unknown>; return new Text(`ARGS ${JSON.stringify(args)}`, 0, 0); },
+        renderResult: (value) => { seenDetails = value.details as Record<string, unknown>; return new Text(`DETAILS ${JSON.stringify(value.details)}`, 0, 0); },
+      }
+      : undefined,
+  });
+  const raw = container.render(100).join("\n");
+  for (const forbidden of ["\x1b]52;", "\x1b[2J", "\u061c", "\u200e", "\u200f", "\u202e"]) {
+    assert.ok(!raw.includes(forbidden), `leaked ${JSON.stringify(forbidden)}`);
+  }
+  assert.ok(seenArgs);
+  assert.deepEqual(Object.keys(seenArgs), ["arg", "safe", "nested"]);
+  assert.equal(seenArgs.arg, "value");
+  const nested = seenArgs.nested as Record<string, unknown>;
+  assert.deepEqual(Object.keys(nested), ["deep", "colliding"]);
+  assert.equal(nested.deep, "deep");
+  assert.equal(nested.colliding, "second");
+  assert.ok(seenDetails);
+  assert.deepEqual(Object.keys(seenDetails), ["detail", "safe"]);
+  assert.equal(seenDetails.detail, "second");
+  assert.equal(seenDetails.safe, "kept");
+});
+
 test("renderer completes pending tool calls for aborted and errored assistant turns", () => {
   const renderer = new TranscriptRenderer({ tui, hideThinking: true });
   const container = new Container();
