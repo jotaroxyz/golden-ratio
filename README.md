@@ -1,11 +1,11 @@
 # golden-ratio
 
-pi extension bundle.
+A pi extension bundle for personas and delegated subagents, terminal UI customization, shell and session tools, usage tracking, and a system prompt workbench.
 
 ## install
 
 ```sh
-pi install git:github.com/gyatstian/golden-ratio
+pi install git:github.com/jotaroxyz/golden-ratio
 ```
 
 Run `/reload` in an open pi session. `/gr` opens the settings menu.
