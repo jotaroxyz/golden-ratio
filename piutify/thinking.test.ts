@@ -10,8 +10,8 @@ import { installThinkingPanels } from "./thinking.ts";
 
 setThemeJsonValidator(validateThemeJson);
 initTheme("dark");
-const dark = loadThemeFromPath(fileURLToPath(new URL("./themes/piutify-dark.json", import.meta.url)));
-const light = loadThemeFromPath(fileURLToPath(new URL("./themes/piutify-light.json", import.meta.url)));
+const dark = loadThemeFromPath(fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/dark.json", import.meta.url)));
+const light = loadThemeFromPath(fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/light.json", import.meta.url)));
 const message = (content: AssistantMessage["content"]): AssistantMessage => ({
   role: "assistant", content, api: "openai-responses", provider: "fixture", model: "fixture", timestamp: 1000,
   stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
@@ -45,7 +45,7 @@ const click = (width = 80): TuiMouseEvent => ({
 });
 
 for (const appearance of ["dark", "light"] as const) for (const mode of ["truecolor", "256color"] as const) test(`thinking has no background and expanded rules span its centered 65% width (${appearance}, ${mode})`, () => {
-  const palette = loadThemeFromPath(fileURLToPath(new URL(`./themes/piutify-${appearance}.json`, import.meta.url)), mode);
+  const palette = loadThemeFromPath(fileURLToPath(new URL(`../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/${appearance}.json`, import.meta.url)), mode);
   const source = message([
     { type: "thinking", thinking: "  inspect **raw** `code`\n\n    preserve  indentation\n- a literal list" },
     { type: "text", text: "Normal **answer**." },

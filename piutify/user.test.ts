@@ -9,8 +9,8 @@ import { installUserPrompts, withUserPromptIterations } from "./user.ts";
 
 setThemeJsonValidator(validateThemeJson);
 initTheme("dark");
-const dark = loadThemeFromPath(fileURLToPath(new URL("./themes/piutify-dark.json", import.meta.url)));
-const light = loadThemeFromPath(fileURLToPath(new URL("./themes/piutify-light.json", import.meta.url)));
+const dark = loadThemeFromPath(fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/dark.json", import.meta.url)));
+const light = loadThemeFromPath(fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/light.json", import.meta.url)));
 const plain = (component: UserMessageComponent, width = 80) => component.render(width).map((line) => stripTerminalSequences(line).trimEnd());
 const centered = (lines: string[], width = 80) => {
   const margin = Math.floor((width - Math.max(...lines.map(visibleWidth))) / 2);

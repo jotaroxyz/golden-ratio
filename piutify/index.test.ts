@@ -4,26 +4,26 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { isolateAgentDir } from "../tests/isolate.ts";
-import { AssistantMessageComponent, UserMessageComponent, SessionManager, initTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, UserMessageComponent, SessionManager, initTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, CURSOR_MARKER, stripTerminalSequences, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import {
-  getEditorTheme, loadThemeFromPath, setRegisteredThemes, setThemeJsonValidator, theme,
+  getEditorTheme, loadThemeFromPath, setThemeJsonValidator, theme,
 } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import { validateThemeJson } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme-schema.js";
 import { InteractiveThemeController } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme-controller.js";
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
 import piutify, { footerLine, footerShimmer } from "./index.ts";
-import { SessionService, TerminalCanvas } from "./session-service.ts";
+import { SessionService } from "./session-service.ts";
 import type { SidebarProject } from "./projects.ts";
 import type { SessionFacts } from "../session-facts.ts";
 import { installThinCursor, PiutifyEditor } from "./editor.ts";
 
 initTheme("dark");
 setThemeJsonValidator(validateThemeJson);
-const dark = loadThemeFromPath(fileURLToPath(new URL("./themes/piutify-dark.json", import.meta.url)));
-const light = loadThemeFromPath(fileURLToPath(new URL("./themes/piutify-light.json", import.meta.url)));
+const dark = loadThemeFromPath(fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/dark.json", import.meta.url)));
+const light = loadThemeFromPath(fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/light.json", import.meta.url)));
 
 function editor() {
   return new PiutifyEditor(
@@ -37,18 +37,6 @@ function click(x: number, y: number, height = 1): TuiMouseEvent {
 }
 
 const plain = (component: Component, width = 80) => component.render(width).map(stripTerminalSequences);
-
-test("reference palettes validate and use cyan actions, mint prompts, magenta syntax and matching canvases", () => {
-  assert.equal(dark.name, "piutify-dark");
-  assert.equal(light.name, "piutify-light");
-  assert.equal(dark.appearance, "dark");
-  assert.equal(light.appearance, "light");
-  for (const palette of [dark, light]) {
-    assert.equal(palette.fg("accent", "View"), palette.fg("toolTitle", "View"));
-    assert.equal(palette.fg("syntaxKeyword", "const"), palette.fg("thinkingHigh", "const"));
-    assert.equal(palette.bg("toolPendingBg", " "), palette.bg("toolSuccessBg", " "));
-  }
-});
 
 test("empty and short prompts use exactly one row after the host reapplies padding", () => {
   const input = editor();
@@ -258,30 +246,7 @@ test("thin cursor restores the prior hardware setting and default shape once", (
   }
 });
 
-test("terminal canvas restores reported defaults and is idempotent across theme changes", () => {
-  const writes: string[] = [];
-  const canvas = new TerminalCanvas({ write: (value: string) => { writes.push(value); } } as unknown as TUI["terminal"], {
-    foreground: { r: 225, g: 226, b: 227 }, background: { r: 12, g: 13, b: 14 },
-  });
-  canvas.restore();
-  assert.equal(writes.length, 0);
-  canvas.apply(dark);
-  assert.equal(writes.at(-1), "\x1b]10;#d4cedb\x07\x1b]11;#201e25\x07");
-  canvas.apply(dark);
-  assert.equal(writes.length, 1);
-  canvas.apply(light);
-  assert.equal(writes.length, 2);
-  canvas.apply({ name: "system" } as Theme);
-  assert.equal(writes.at(-1), "\x1b]10;#e1e2e3\x07\x1b]11;#0c0d0e\x07");
-  canvas.restore();
-  assert.equal(writes.length, 3);
-  const unknown = new TerminalCanvas({ write: (value: string) => { writes.push(value); } } as unknown as TUI["terminal"], {});
-  unknown.apply(dark);
-  unknown.restore();
-  assert.equal(writes.at(-1), "\x1b]110\x07\x1b]111\x07");
-});
-
-test("overlapping thin cursor installs and terminal canvases share one baseline", () => {
+test("overlapping thin cursor installs share one restoration", () => {
   const writes: string[] = [];
   const settings: boolean[] = [];
   let hardware = false;
@@ -300,25 +265,6 @@ test("overlapping thin cursor installs and terminal canvases share one baseline"
   second();
   assert.equal(hardware, false);
   assert.deepEqual(writes, ["\x1b[6 q", "\x1b[0 q"]);
-
-  const terminalWrites: string[] = [];
-  const terminal = { write: (value: string) => terminalWrites.push(value) } as unknown as TUI["terminal"];
-  const original = { foreground: { r: 17, g: 34, b: 51 }, background: { r: 68, g: 85, b: 102 } };
-  const lower = new TerminalCanvas(terminal, original);
-  const upper = new TerminalCanvas(terminal, { foreground: { r: 1, g: 2, b: 3 }, background: { r: 4, g: 5, b: 6 } });
-  lower.apply(dark);
-  upper.apply(light);
-  upper.restore();
-  assert.equal(terminalWrites.at(-1), "\x1b]10;#d4cedb\x07\x1b]11;#201e25\x07");
-  lower.restore();
-  assert.equal(terminalWrites.at(-1), "\x1b]10;#112233\x07\x1b]11;#445566\x07");
-
-  const lateWrites: string[] = [];
-  const late = new TerminalCanvas({ write: (value: string) => lateWrites.push(value) } as unknown as TUI["terminal"], {});
-  late.apply(dark);
-  late.restore();
-  late.setOriginal(original);
-  assert.equal(lateWrites.at(-1), "\x1b]10;#112233\x07\x1b]11;#445566\x07");
 });
 
 test("real theme controller: native theme selection, reload, footer caching and shutdown", async (t) => {
@@ -328,13 +274,15 @@ test("real theme controller: native theme selection, reload, footer caching and 
   await mkdir(join(root, "golden-ratio"));
   const legacyConfig = { piutify: { palette: "dark", baseTheme: "dark", colorway: "ember-dark", colorwayBase: "system", centerConversation: "yes", conversationWidth: 0 } };
   await writeFile(join(root, "golden-ratio", "config.json"), JSON.stringify(legacyConfig));
-  setRegisteredThemes([dark, light]);
   const handlers = new Map<string, ((...args: any[]) => any)[]>();
   const listeners = new Map<string, (value: any) => void>();
   const shortcuts = new Map<string, { handler: () => Promise<void> }>();
   let focused: (Component & { focused?: boolean }) | null = null;
   const writes: string[] = [];
   const notifications: boolean[] = [];
+  const assertNoOsc = (): void => {
+    assert.doesNotMatch(writes.join(""), /\x1b\](?:10|11|110|111)(?:;|\x07)/, "piutify never writes terminal colors");
+  };
   let footer: (Component & { dispose?(): void }) | undefined;
   let header: Component | undefined;
   let input: PiutifyEditor | undefined;
@@ -349,7 +297,8 @@ test("real theme controller: native theme selection, reload, footer caching and 
   let showHardwareCursor = false;
   let unsubscribed = false;
   let contextActive = true;
-  let terminalFailure = false;
+  let startupFailure = false;
+  let colorQueries = 0;
   let widthInput: string | undefined;
   const widthPlaceholders: (string | undefined)[] = [];
   const errors: string[] = [];
@@ -377,10 +326,7 @@ test("real theme controller: native theme selection, reload, footer caching and 
     getShowHardwareCursor: () => showHardwareCursor,
     setShowHardwareCursor(value: boolean) { showHardwareCursor = value; },
     invalidate() { footer?.invalidate(); input?.invalidate(); },
-    queryTerminalColors: async () => {
-      if (terminalFailure) throw new Error("terminal unavailable");
-      return original;
-    },
+    queryTerminalColors: async () => { colorQueries++; return original; },
     onTerminalColorSchemeChange: () => () => {},
     setTerminalColorSchemeNotifications: (enabled: boolean) => notifications.push(enabled),
   } as unknown as TUI;
@@ -417,7 +363,7 @@ test("real theme controller: native theme selection, reload, footer caching and 
         slots[6].clear();
         if (footer) slots[6].addChild(footer);
       },
-      setWorkingVisible(value: boolean) { workingVisible = value; },
+      setWorkingVisible(value: boolean) { if (startupFailure) throw new Error("terminal unavailable"); workingVisible = value; },
       setWorkingMessage(value: string) { workingMessage = value; },
       setWorkingIndicator() { thinkingIndicatorCalls++; }, setHiddenThinkingLabel() {},
       async select() { assert.fail("unexpected picker"); },
@@ -426,7 +372,7 @@ test("real theme controller: native theme selection, reload, footer caching and 
         widthPlaceholders.push(placeholder);
         return widthInput;
       },
-      notify(message: string) { if (terminalFailure) errors.push(message); else assert.fail(message); },
+      notify(message: string) { if (startupFailure) errors.push(message); else assert.fail(message); },
     },
   }, {
     get(target, property, receiver) {
@@ -484,12 +430,14 @@ test("real theme controller: native theme selection, reload, footer caching and 
     assert.equal(workingMessage, undefined);
     assert.equal(thinkingIndicatorCalls, 0);
     assert.equal(controller.getThemeSelection(), "system", "startup ignores legacy piutify palette settings");
+    assert.equal(colorQueries, 0, "startup does not query terminal colors");
     assert.equal(process.listenerCount("exit"), exitListeners + 1);
-    assert.ok(!writes.some((value) => value.startsWith("\x1b]10;")), "startup preserves the terminal canvas for other pi themes");
-    controller.setThemeSetting("piutify-dark");
+    assertNoOsc();
+    controller.setThemeSetting("dark");
     await controller.waitForTerminalColors();
-    assert.equal(theme.name, "piutify-dark");
-    assert.ok(writes.some((value) => value.startsWith("\x1b]10;")), "native theme selection updates the terminal canvas");
+    assert.equal(theme.name, "dark");
+    assert.ok(input!.render(80)[0]!.includes(theme.fg("success", "> ")), "editor follows host theme changes");
+    assertNoOsc();
     tui.setShowHardwareCursor(false);
     footer!.render(160);
     assert.equal(showHardwareCursor, true, "rendering restores the thin hardware cursor after pi reapplies runtime settings on reload");
@@ -523,10 +471,11 @@ test("real theme controller: native theme selection, reload, footer caching and 
     await controller.waitForTerminalColors();
     assert.equal(controller.getThemeSelection(), "system");
     assert.equal(notifications.at(-1), true);
-    assert.equal(writes.at(-1), "\x1b]10;#e1e2e3\x07\x1b]11;#0c0d0e\x07");
-    controller.setThemeSetting("piutify-light");
+    assertNoOsc();
+    controller.setThemeSetting("light");
     await controller.waitForTerminalColors();
-    assert.equal(theme.name, "piutify-light");
+    assert.equal(theme.name, "light");
+    assertNoOsc();
     const stored = JSON.parse(await readFile(join(root, "golden-ratio", "config.json"), "utf8"));
     assert.deepEqual(stored, legacyConfig, "theme selection does not write golden-ratio config");
     prompt.invalidate();
@@ -664,7 +613,8 @@ test("real theme controller: native theme selection, reload, footer caching and 
     footer!.dispose?.();
     assert.equal(unsubscribed, true);
     assert.equal(showHardwareCursor, false, "the outgoing footer must not re-enable the cursor after shutdown");
-    assert.deepEqual(writes.slice(-2), ["\x1b[0 q", "\x1b]10;#e1e2e3\x07\x1b]11;#0c0d0e\x07"]);
+    assert.deepEqual(writes.slice(-1), ["\x1b[0 q"]);
+    assertNoOsc();
     assert.equal(factory, undefined, "shutdown restores the host editor override");
     assert.equal(input, undefined);
     for (const width of [40, 80, 120]) {
@@ -680,7 +630,7 @@ test("real theme controller: native theme selection, reload, footer caching and 
     idle = true;
     load();
     await fire("session_start", { reason: "reload" }, ctx);
-    assert.equal(controller.getThemeSelection(), "piutify-light", "reload preserves pi's theme selection over legacy config");
+    assert.equal(controller.getThemeSelection(), "light", "reload preserves pi's theme selection over legacy config");
     assert.deepEqual(columnLines(slots[0]), [" ".repeat(44) + "transcript"], "reload restores the saved column toggle and width");
     await shortcuts.get("ctrl+shift+b")!.handler();
     const resumedSide = focused;
@@ -695,7 +645,7 @@ test("real theme controller: native theme selection, reload, footer caching and 
     await fire("agent_settled", { aborted: true }, ctx);
     assert.match(plain(resumedSide, 28)[1]!, /^ 6s\s+4 turns$/, "aborted iterations also accumulate after reload");
     await fire("session_shutdown", { reason: "reload" }, ctx);
-    terminalFailure = true;
+    startupFailure = true;
     load();
     await fire("session_start", { reason: "reload" }, ctx);
     assert.deepEqual(errors, ["piutify: Error: terminal unavailable"]);
@@ -713,7 +663,6 @@ test("real theme controller: native theme selection, reload, footer caching and 
     await fire("session_shutdown", { reason: "quit" }, ctx);
     footer = undefined;
     controller.dispose();
-    setRegisteredThemes([]);
     initTheme("dark");
     await restore();
   }

@@ -2,7 +2,7 @@ import {spawn} from "node:child_process";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai";
 import {getSupportedThinkingLevels} from "@earendil-works/pi-ai/models";
-import {colorToHex, stripTerminalSequences, truncateToWidth, visibleWidth, type RgbColor, type Terminal, type TerminalColors, type TUI} from "@earendil-works/pi-tui";
+import {stripTerminalSequences, truncateToWidth, visibleWidth, type TUI} from "@earendil-works/pi-tui";
 import {dockHost, dockSlots} from "../host.ts";
 import {contributeSettings, toggleSetting} from "../settings.ts";
 import {entryUsage, METRICS_ENTRY, sessionTranscriptEntries, usageCost, type SessionHeader} from "../session.ts";
@@ -30,9 +30,6 @@ const ALL_THINKING_LEVELS = getSupportedThinkingLevels({
   reasoning: true,
   thinkingLevelMap: { xhigh: "xhigh", max: "max" },
 } as unknown as Model<never>);
-
-const osc = (code: number, color?: string) => `\x1b]${code}${color ? `;${color}` : ""}\x07`;
-const rgb = (color: RgbColor) => `#${[color.r, color.g, color.b].map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
 
 export function footerLine(left: string, right: string, width: number): string[] {
   width = columns(width);
@@ -115,126 +112,6 @@ export class PiutifyActions {
   }
 }
 
-// theme files color panels; osc 10/11 color the terminal canvas between them.
-interface TerminalOwner {
-  layers: TerminalCanvas[];
-  original: TerminalColors;
-  written: { foreground?: string; background?: string };
-  overrides: { foreground: Set<string>; background: Set<string> };
-}
-
-const terminalOwners = new WeakMap<Terminal, TerminalOwner>();
-
-const mergeOriginal = (original: TerminalColors, next: TerminalColors): TerminalColors => ({
-  ...original,
-  ...(next.foreground !== undefined ? { foreground: next.foreground } : {}),
-  ...(next.background !== undefined ? { background: next.background } : {}),
-  ...(next.palette !== undefined ? { palette: next.palette } : {}),
-});
-
-const terminalBaseline = (channel: "foreground" | "background", color: RgbColor | undefined): string | undefined =>
-  color === undefined ? undefined : osc(channel === "foreground" ? 10 : 11, rgb(color));
-
-const themeOverride = (theme: Theme | undefined): { foreground: string; background: string } | undefined => {
-  if (!theme) return undefined;
-  try {
-    if (theme.name !== "piutify-dark" && theme.name !== "piutify-light") return undefined;
-    return {
-      foreground: osc(10, colorToHex(theme.colors.text)),
-      background: osc(11, colorToHex(theme.colors.toolSuccessBg)),
-    };
-  } catch {
-    return undefined;
-  }
-};
-
-export class TerminalCanvas {
-  private original: TerminalColors;
-  private theme?: Theme;
-  private owner?: TerminalOwner;
-
-  constructor(private readonly terminal: Terminal, original: TerminalColors) {
-    this.original = original;
-  }
-
-  setOriginal(colors: TerminalColors): void {
-    this.original = colors;
-    const owner = this.owner ?? terminalOwners.get(this.terminal);
-    if (!owner) return;
-    const accepted: TerminalColors = {};
-    for (const channel of ["foreground", "background"] as const) {
-      const color = colors[channel];
-      if (color === undefined) continue;
-      // A query issued while piutify's OSC override was active can report piutify's own colors as the baseline.
-      if (owner.overrides[channel].has(terminalBaseline(channel, color)!)) continue;
-      accepted[channel] = color;
-    }
-    const idle = owner.layers.length === 0;
-    if (accepted.foreground !== undefined && (idle || owner.original.foreground === undefined)) {
-      owner.original = mergeOriginal(owner.original, { foreground: accepted.foreground });
-    }
-    if (accepted.background !== undefined && (idle || owner.original.background === undefined)) {
-      owner.original = mergeOriginal(owner.original, { background: accepted.background });
-    }
-    if (colors.palette !== undefined && (idle || owner.original.palette === undefined)) {
-      owner.original = mergeOriginal(owner.original, { palette: colors.palette });
-    }
-    this.sync(owner);
-  }
-
-  apply(theme: Theme): void {
-    this.theme = theme;
-    let owner = terminalOwners.get(this.terminal);
-    if (!owner) {
-      owner = { layers: [], original: { ...this.original }, written: {}, overrides: { foreground: new Set(), background: new Set() } };
-      terminalOwners.set(this.terminal, owner);
-    }
-    this.owner = owner;
-    if (!owner.layers.includes(this)) owner.layers.push(this);
-    this.sync(owner);
-  }
-
-  restore(): void {
-    const owner = this.owner ?? terminalOwners.get(this.terminal);
-    if (!owner) return;
-    const index = owner.layers.indexOf(this);
-    if (index >= 0) owner.layers.splice(index, 1);
-    this.sync(owner);
-  }
-
-  private sync(owner: TerminalOwner): void {
-    const top = owner.layers.at(-1);
-    const override = themeOverride(top?.theme);
-    if (override) {
-      owner.overrides.foreground.add(override.foreground);
-      owner.overrides.background.add(override.background);
-    }
-    const desired = (
-      channel: "foreground" | "background",
-      overrideSequence: string | undefined,
-      baseline: string | undefined,
-      reset: string,
-    ): string | undefined => {
-      if (overrideSequence !== undefined) return overrideSequence;
-      if (owner.written[channel] === undefined) return undefined;
-      return baseline ?? reset;
-    };
-    const foreground = desired("foreground", override?.foreground, terminalBaseline("foreground", owner.original.foreground), osc(110));
-    const background = desired("background", override?.background, terminalBaseline("background", owner.original.background), osc(111));
-    const parts: string[] = [];
-    if (foreground !== undefined && foreground !== owner.written.foreground) parts.push(foreground);
-    if (background !== undefined && background !== owner.written.background) parts.push(background);
-    if (parts.length === 0) return;
-    try {
-      this.terminal.write(parts.join(""));
-    } catch {
-      return;
-    }
-    if (foreground !== undefined && foreground !== owner.written.foreground) owner.written.foreground = foreground;
-    if (background !== undefined && background !== owner.written.background) owner.written.background = background;
-  }
-}
-
 function launch(cwd: string, command: string, args: string[], waitForExit = false): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd, detached: true, stdio: "ignore", shell: false, windowsHide: waitForExit });
@@ -282,8 +159,6 @@ export class SessionService {
   private readonly editorFactory: EditorFactory = (tui, theme, keys) => new PiutifyEditor(tui, theme, keys, () => this.getRenderTheme());
   private activeTui?: TUI;
   private cleaning?: Promise<void>;
-  private canvasInstance?: TerminalCanvas;
-  private terminalReady = false;
   private restoreTerminal?: () => void;
   private currentContext?: ExtensionContext;
   private renderTheme!: Theme;
@@ -391,53 +266,27 @@ export class SessionService {
     this.registerSettings();
   }
 
-  private installTerminal(_theme: Theme): void {
+  private installTerminal(): void {
     const tui = this.activeTui;
     if (!tui) return;
-    const terminalCanvas = new TerminalCanvas(tui.terminal, {});
     let restoreCursor: (() => void) | undefined;
     try {
       restoreCursor = installThinCursor(tui);
       const restore = () => {
         restoreCursor?.();
-        terminalCanvas.restore();
       };
       process.once("exit", restore);
       this.restoreTerminal = restore;
-      this.canvasInstance = terminalCanvas;
-      this.terminalReady = false;
     } catch (error) {
       bestEffort(() => restoreCursor?.());
-      bestEffort(() => terminalCanvas.restore());
       throw error;
     }
-  }
-
-  private async queryTerminalColors(_theme: Theme): Promise<void> {
-    const tui = this.activeTui;
-    const terminalCanvas = this.canvasInstance;
-    if (!tui || !terminalCanvas) return;
-    const epoch = this.sessionEpoch;
-    const applyColors = (colors: TerminalColors): void => {
-      if (epoch !== this.sessionEpoch || this.activeTui !== tui || this.canvasInstance !== terminalCanvas) return;
-      terminalCanvas.setOriginal(colors);
-      this.terminalReady = true;
-      terminalCanvas.apply(this.getRenderTheme());
-    };
-    const query = tui.queryTerminalColors({
-      timeoutMs: 100,
-      onLateReply: (colors) => applyColors(colors),
-    });
-    const colors = await query;
-    applyColors(colors);
   }
 
   private cleanupTerminal(): void {
     const restore = this.restoreTerminal;
     const tui = this.activeTui;
     this.restoreTerminal = undefined;
-    this.canvasInstance = undefined;
-    this.terminalReady = false;
     this.activeTui = undefined;
     bestEffort(() => tui?.invalidate()); // teardown must still restore the terminal.
     if (restore) {
@@ -465,7 +314,6 @@ export class SessionService {
         attempt(() => tui.requestRender(), undefined); // a stopped renderer cannot crash animation.
       },
       invalidate: () => {
-        if (this.terminalReady) this.canvasInstance?.apply(this.getRenderTheme());
         this.sidebar?.invalidate();
       },
       render: (width: number): string[] => rescue(() => {
@@ -517,7 +365,7 @@ export class SessionService {
         this.footerState.data = footerData;
         return (this.footerState.footer = this.createFooter(tui, theme, footerData));
       });
-      this.installTerminal(ctx.ui.theme);
+      this.installTerminal();
       this.applyEditor(this.config.cached().minimalPrompt);
       const tui = this.activeTui;
       if (tui) {
@@ -532,8 +380,6 @@ export class SessionService {
       }
       this.syncSidebar();
       this.startAnimation();
-      await this.queryTerminalColors(ctx.ui.theme);
-      if (epoch !== this.sessionEpoch) return;
       ctx.ui.setWorkingVisible(false);
       ctx.ui.setHiddenThinkingLabel("Thought");
     } catch (error) {

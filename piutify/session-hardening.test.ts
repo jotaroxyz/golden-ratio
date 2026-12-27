@@ -9,21 +9,18 @@ import {
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
-  type Theme,
   type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import {
   stripTerminalSequences,
   Text,
   visibleWidth,
-  type Terminal,
-  type TerminalColors,
   type TUI,
 } from "@earendil-works/pi-tui";
 import { isolateAgentDir } from "../tests/isolate.ts";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
 import { theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
-import { footerShimmer, SessionService, TerminalCanvas } from "./session-service.ts";
+import { footerShimmer, SessionService } from "./session-service.ts";
 import type { SessionFacts } from "../session-facts.ts";
 
 initTheme("dark");
@@ -34,8 +31,6 @@ type RendererResolver = (name: string, next: () => ToolRenderers | undefined) =>
 
 type ServiceInternals = {
   activeTui?: TUI;
-  canvasInstance?: TerminalCanvas;
-  terminalReady: boolean;
   sessionEpoch: number;
   currentContext?: ExtensionContext;
   previousEditor?: { factory: EditorFactory | undefined };
@@ -44,7 +39,6 @@ type ServiceInternals = {
   cost: { sessionId: string; initialized: boolean; count: number; total: number; leaf?: object; seen: WeakSet<object> };
   view: { usageKey?: string; usageBase: string; usageAt: number; usage?: unknown; usageLabel: string; sidebarSignature: string };
   transcriptCost(ctx: ExtensionContext): number;
-  queryTerminalColors(theme: Theme): Promise<void>;
   applyEditor(minimalPrompt?: boolean): void;
 };
 
@@ -141,38 +135,6 @@ test("transcript cost follows the active branch after switching leaves", async (
   assert.equal(internals.transcriptCost(ctx), 2.5);
   manager.branch(first.id);
   assert.equal(internals.transcriptCost(ctx), 1.25);
-});
-
-test("late terminal color replies do not rewrite a newer canvas", async (t) => {
-  const { service } = await serviceFixture(t);
-  const internals = service as unknown as ServiceInternals;
-  const terminal = { write() {} } as unknown as Terminal;
-  const original: TerminalColors = { foreground: { r: 1, g: 2, b: 3 }, background: { r: 4, g: 5, b: 6 } };
-  const canvas = new TerminalCanvas(terminal, original);
-  let resolveQuery!: (colors: TerminalColors) => void;
-  const query = new Promise<TerminalColors>((resolve) => { resolveQuery = resolve; });
-  let lateReply: ((colors: TerminalColors) => void) | undefined;
-  const tui = {
-    queryTerminalColors(options: { onLateReply?: (colors: TerminalColors) => void }) {
-      lateReply = options.onLateReply;
-      return query;
-    },
-  } as unknown as TUI;
-  internals.activeTui = tui;
-  internals.canvasInstance = canvas;
-  const pending = internals.queryTerminalColors(theme);
-  const later: TerminalColors = { foreground: { r: 9, g: 9, b: 9 }, background: { r: 8, g: 8, b: 8 } };
-  internals.sessionEpoch++;
-  const nextCanvas = new TerminalCanvas(terminal, original);
-  internals.activeTui = {} as TUI;
-  internals.canvasInstance = nextCanvas;
-  internals.terminalReady = false;
-  lateReply!(later);
-  resolveQuery(later);
-  await pending;
-  assert.equal((canvas as unknown as { original: TerminalColors }).original, original);
-  assert.equal((nextCanvas as unknown as { original: TerminalColors }).original, original);
-  assert.equal(internals.terminalReady, false);
 });
 
 test("cleanup restores the host editor before the next non-minimal session", async (t) => {

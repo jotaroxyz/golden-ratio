@@ -22,6 +22,8 @@ Run `/reload` afterward.
 
 On Windows, run `install.bat` from this repository. It runs `pi install` on this checkout, which updates pi's local package registration, then removes the GitHub registration after the local install succeeds. If registration fails, the existing registration is left in place; other pi settings are untouched.
 
+Run `node piutify/native-check.mjs <pi-package-directory> [agent-directory]` for native UI checks; an optional agent directory also checks its saved system theme and removed theme copies.
+
 ## subsystems
 
 Each subsystem entry module exports a `subsystem` descriptor (`id`, `init`) alongside its default `init(pi)` function. `subsystems.ts` initializes the manifest in declaration order.
@@ -86,4 +88,4 @@ Child sessions inherit host extensions except golden-ratio's own entry modules. 
 
 ## themes
 
-`piutify-dark` and `piutify-light` ship in `piutify/themes/`. Select them under **Theme** in `/settings`.
+piutify uses pi's active theme; pi owns theme selection and terminal colors, with no bundled theme copies or OSC terminal color overrides. Choose themes in pi's `/settings`.
