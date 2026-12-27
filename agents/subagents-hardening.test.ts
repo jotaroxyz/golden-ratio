@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gunzipSync } from "node:zlib";
 import { isolateAgentDir } from "../tests/isolate.ts";
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
@@ -103,6 +104,14 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   }
 }
 
+function bashCommand(command: string): string {
+  if (process.platform !== "win32") return command;
+  const match = /^export __PI_GR_BASH='([^']+)'; /.exec(command);
+  const payload = match?.[1];
+  assert.ok(payload);
+  return gunzipSync(Buffer.from(payload, "base64")).toString("utf8");
+}
+
 function compositionHarness(persona: ReturnType<typeof parsePersona>, capabilities: () => Capabilities | undefined) {
   const handlers = new Map<string, ((event: any) => any)[]>();
   const pi = {
@@ -132,7 +141,7 @@ test("subagent composition enforces live parent and child capabilities and rewri
   assert.match(toolCall("bash", { command: "echo hi" }).reason, /bash command is not allowed: echo/);
   const pwd = { command: "pwd" };
   assert.equal(toolCall("bash", pwd), undefined);
-  assert.match(pwd.command, /^PATH=.*; export PATH; pwd$/);
+  assert.match(bashCommand(pwd.command), /^PATH=.*; export PATH; pwd$/);
 
   parent = { tools: ["read"], bash: null };
   assert.match(toolCall("bash", { command: "pwd" }).reason, /tool is not allowed by this persona: bash/);
@@ -141,7 +150,7 @@ test("subagent composition enforces live parent and child capabilities and rewri
   assert.match(toolCall("bash", { command: "pwd" }).reason, /bash command is not allowed: pwd/);
   const echo = { command: "echo ok" };
   assert.equal(toolCall("bash", echo), undefined);
-  assert.match(echo.command, /echo ok$/);
+  assert.match(bashCommand(echo.command), /echo ok$/);
 
   parent = undefined;
   assert.match(toolCall("write", {}).reason, /tool is not allowed by this persona: write/);
@@ -177,7 +186,7 @@ test("real child sessions intersect parent tools and apply live parent bash rest
       type: "tool_call", toolCallId: "pwd", toolName: "bash", input: pwd,
     } as never);
     assert.equal(allowedPwd, undefined);
-    assert.match(pwd.command, /^PATH=.*; export PATH; pwd$/);
+    assert.match(bashCommand(pwd.command), /^PATH=.*; export PATH; pwd$/);
 
     parent = { tools: ["read"], bash: null };
     const blockedTool = await runner.emitToolCall({
@@ -195,7 +204,7 @@ test("real child sessions intersect parent tools and apply live parent bash rest
       type: "tool_call", toolCallId: "echo2", toolName: "bash", input: echo,
     } as never);
     assert.equal(allowedEcho, undefined);
-    assert.match(echo.command, /echo ok$/);
+    assert.match(bashCommand(echo.command), /echo ok$/);
   } finally {
     await agents?.close();
     await restore();

@@ -26,6 +26,7 @@ import { isThinkingLevel, modelReference, resolveModel, type ChatModel } from ".
 import { isOwnExtension, personaToolSelection, subagentComposition, type SubagentComposition } from "./policy.ts";
 
 export { CHILD_STATE };
+export { wrapChildBash } from "./policy.ts";
 export type { ChildState };
 export interface Child extends ChildState {
   manager: SessionManager;

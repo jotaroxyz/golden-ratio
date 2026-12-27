@@ -1,7 +1,8 @@
 import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, SourceInfo, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { gzipSync } from "node:zlib";
+import { isToolCallEventType, type ExtensionAPI, type SourceInfo, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { PromptPipeline } from "../prompt.ts";
 import { createBackgroundJobs } from "../qol/bash-process.ts";
 import { registerShellQol } from "../qol/bashqol.ts";
@@ -19,6 +20,15 @@ export const SUBAGENT_NOTE = "you are a subagent. complete the assigned task wit
 
 const ownDir = dirname(fileURLToPath(import.meta.url));
 const ownRoot = resolve(ownDir, "..");
+
+export const CHILD_BASH_TIMEOUT_SECONDS = 900;
+export const CHILD_BASH_TIMEOUT_GRACE_SECONDS = 10;
+
+export function wrapChildBash(command: string, timeoutSeconds: number): string {
+  const payload = gzipSync(Buffer.from(command, "utf8")).toString("base64");
+  const inner = `/usr/bin/timeout -k 5 ${timeoutSeconds} /usr/bin/bash -c 'eval -- "$(/usr/bin/printf %s "$__PI_GR_BASH" | /usr/bin/base64 -d | /usr/bin/gzip -dc)"'`;
+  return `export __PI_GR_BASH='${payload}'; ${inner}; rc=$?; unset __PI_GR_BASH; if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then echo "Command timed out after ${timeoutSeconds} seconds" >&2; fi; exit "$rc"`;
+}
 
 const canonicalPaths = new Map<string, string>();
 
@@ -195,7 +205,17 @@ export function subagentComposition(
         const parent = currentParent();
         if (parent.reason) return { block: true, reason: parent.reason };
         const reason = guardComposedToolCall(parent.capabilities, persona, event.toolName, event.input, true);
-        return reason ? { block: true, reason } : undefined;
+        if (reason) return { block: true, reason };
+        if (isToolCallEventType("bash", event)) {
+          if (process.platform === "win32") {
+            const timeout = event.input.timeout ?? CHILD_BASH_TIMEOUT_SECONDS;
+            event.input.timeout = timeout + CHILD_BASH_TIMEOUT_GRACE_SECONDS;
+            event.input.command = wrapChildBash(event.input.command, timeout);
+          } else {
+            event.input.timeout ??= CHILD_BASH_TIMEOUT_SECONDS;
+          }
+        }
+        return undefined;
       });
     },
   };
