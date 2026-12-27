@@ -4,11 +4,13 @@ import { chmod, mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { isolateAgentDir } from "../tests/isolate.ts";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { configPath, readSection } from "../config.ts";
 import { PERSONA_STATE } from "../session.ts";
 import { type PromptInputs } from "../prompt.ts";
 import { SETTINGS, type SettingsItem } from "../settings.ts";
+import { modelReference } from "./model.ts";
 import { parsePersona } from "./personas.ts";
 import { pickPersona } from "./picker.ts";
 import agents, { agentsConfigSchema, TOOL_BASELINE } from "./index.ts";
@@ -409,6 +411,211 @@ test("delegate renderers strip terminal controls from ids, personas, and output"
     const result = { content: [{ type: "text", text: "out \x1b]52;c;ZXZpbA==\x07 tail" }], details };
     assert.ok(!hasControl(text(rendered.renderResult(result, { expanded: false }, theme, {}))));
     assert.ok(!hasControl(text(rendered.renderResult(result, { expanded: true }, theme, {}))));
+  } finally {
+    await restore();
+  }
+});
+
+type ModelFixture = { provider: string; id: string };
+
+function makeModelHarness(
+  root: string,
+  branch: unknown[],
+  options: {
+    model?: ModelFixture;
+    thinking?: ThinkingLevel;
+    authenticated?: (model: ModelFixture) => boolean;
+    mirrorBranch?: boolean;
+  } = {},
+) {
+  const events = new EventEmitter();
+  const commands = new Map<string, Command>();
+  const entries: { customType: string; data: unknown }[] = [];
+  const notifications: string[] = [];
+  const statuses = new Map<string, string>();
+  let activeTools = ["read", "bash", "delegate"];
+  let registeredTool: Tool | undefined;
+  let currentModel: ModelFixture = options.model ?? { provider: "fixture", id: "base" };
+  let thinking: ThinkingLevel = options.thinking ?? "off";
+  const models: ModelFixture[] = [
+    { provider: "fixture", id: "base" },
+    { provider: "fixture", id: "alpha" },
+    { provider: "fixture", id: "beta" },
+    { provider: "fixture", id: "locked" },
+  ];
+  const setModelCalls: string[] = [];
+  const setThinkingCalls: ThinkingLevel[] = [];
+  let getThinkingCalls = 0;
+  const allowed = (model: ModelFixture) => options.authenticated?.(model) ?? true;
+  const pi = {
+    events,
+    on: events.on.bind(events),
+    registerCommand: (name: string, command: Command) => commands.set(name, command),
+    registerTool: (tool: Tool) => { registeredTool = tool; },
+    appendEntry: (customType: string, data: unknown) => {
+      entries.push({ customType, data });
+      if (options.mirrorBranch) branch.push({ type: "custom", customType, data });
+    },
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (tools: string[]) => { activeTools = [...tools]; },
+    setModel: async (model: ModelFixture) => {
+      setModelCalls.push(modelReference(model));
+      if (!allowed(model)) return false;
+      currentModel = model;
+      return true;
+    },
+    getThinkingLevel: () => {
+      getThinkingCalls++;
+      return thinking;
+    },
+    setThinkingLevel: (level: ThinkingLevel) => {
+      setThinkingCalls.push(level);
+      thinking = level;
+    },
+    getSettings: () => ({}),
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    cwd: root,
+    mode: "rpc",
+    hasUI: true,
+    get model() { return currentModel; },
+    modelRegistry: {
+      getAll: () => models,
+      hasConfiguredAuth: (model: ModelFixture) => allowed(model),
+    },
+    ui: {
+      notify: (message: string) => { notifications.push(message); },
+      setStatus: (key: string, value: string) => { statuses.set(key, value); },
+      select: async () => undefined,
+      input: async () => undefined,
+    },
+    sessionManager: { getBranch: () => branch },
+    isProjectTrusted: () => false,
+  } as unknown as ExtensionContext & ExtensionCommandContext;
+  agents(pi);
+  const before = events.listeners("before_agent_start")[0] as (event: { systemPromptOptions: PromptInputs }, context: ExtensionContext) => void;
+  const toolCall = events.listeners("tool_call")[0] as (event: { toolName: string; input: unknown }) => { block: boolean; reason: string } | undefined;
+  return {
+    ctx, commands, entries, notifications, statuses,
+    get active() { return [...activeTools]; },
+    get model() { return currentModel; },
+    get thinking() { return thinking; },
+    get setModelCalls() { return [...setModelCalls]; },
+    get setThinkingCalls() { return [...setThinkingCalls]; },
+    get getThinkingCalls() { return getThinkingCalls; },
+    get tool() { return registeredTool; },
+    start: () => (events.listeners("session_start")[0] as (event: unknown, context: ExtensionContext) => Promise<void>)({ reason: "startup" }, ctx),
+    tree: () => (events.listeners("session_tree")[0] as (event: unknown, context: ExtensionContext) => Promise<void>)({}, ctx),
+    prompt: () => {
+      const options = { sections: {}, selectedTools: [...activeTools] } as unknown as PromptInputs;
+      before({ systemPromptOptions: options }, ctx);
+      return options;
+    },
+    toolCall: (toolName: string, input: Record<string, unknown>) => toolCall({ toolName, input }),
+  };
+}
+
+function personaWithOverrides(prompt: string, model?: string, thinking?: string): string {
+  return `---\nmode: agent\ntools: read${model ? `\nmodel: ${model}` : ""}${thinking ? `\nthinking: ${thinking}` : ""}\n---\n${prompt}\n`;
+}
+
+test("main persona model and thinking overrides apply, restore, persist, and reload", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-model-");
+  try {
+    await mkdir(join(root, "agents"));
+    await writeFile(join(root, "agents", "writer.md"), personaWithOverrides("WRITER", "fixture/alpha", "high"));
+    await writeFile(join(root, "agents", "free.md"), "---\nmode: agent\nmodel: fixture/beta\nthinking: low\n---\nFREE\n");
+    await writeFile(join(root, "agents", "plain.md"), personaFile("PLAIN"));
+    const branch: unknown[] = [];
+    const h = makeModelHarness(root, branch, { mirrorBranch: true });
+    await h.start();
+    assert.equal(h.model.id, "base");
+    assert.equal(h.thinking, "off");
+    assert.equal(h.getThinkingCalls, 0, "a persona without overrides must not touch model APIs");
+    assert.deepEqual(h.setModelCalls, []);
+
+    await h.commands.get("persona")!.handler("writer", h.ctx);
+    assert.equal(h.model.id, "alpha");
+    assert.equal(h.thinking, "high");
+    assert.deepEqual(h.active, ["read"]);
+    assert.deepEqual(h.entries.at(-1), {
+      customType: PERSONA_STATE,
+      data: { name: "writer", previousModel: "fixture/base", previousThinking: "off" },
+    });
+
+    await h.commands.get("persona")!.handler("plain", h.ctx);
+    assert.equal(h.model.id, "base");
+    assert.equal(h.thinking, "off");
+    assert.deepEqual(h.active, ["read", "bash", "delegate"]);
+
+    await h.commands.get("persona")!.handler("free", h.ctx);
+    assert.equal(h.model.id, "beta");
+    assert.equal(h.thinking, "low");
+    assert.deepEqual(h.entries.at(-1)?.data, { name: "free", previousModel: "fixture/base", previousThinking: "off" });
+
+    const persisted = [...branch];
+    const reloaded = makeModelHarness(root, persisted);
+    await reloaded.start();
+    assert.equal(reloaded.model.id, "beta");
+    assert.equal(reloaded.thinking, "low");
+    assert.deepEqual(reloaded.active, ["read", "bash", "delegate"]);
+
+    persisted.push({ type: "custom", customType: PERSONA_STATE, data: {} });
+    await reloaded.tree();
+    assert.equal(reloaded.model.id, "base");
+    assert.equal(reloaded.thinking, "off");
+    assert.deepEqual(reloaded.active, ["read", "bash", "delegate"]);
+
+    await reloaded.commands.get("persona")!.handler("writer", reloaded.ctx);
+    assert.equal(reloaded.model.id, "alpha");
+    assert.equal(reloaded.thinking, "high");
+    await reloaded.commands.get("persona")!.handler("none", reloaded.ctx);
+    assert.equal(reloaded.model.id, "base");
+    assert.equal(reloaded.thinking, "off");
+    assert.deepEqual(reloaded.active, ["read", "bash", "delegate"]);
+    assert.deepEqual(reloaded.entries.at(-1), { customType: PERSONA_STATE, data: {} });
+  } finally {
+    await restore();
+  }
+});
+
+test("invalid or unauthenticated persona models fail closed on restore and recover", async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-agents-model-fail-");
+  try {
+    await mkdir(join(root, "agents"));
+    const writer = join(root, "agents", "writer.md");
+    await writeFile(writer, personaWithOverrides("WRITER", "fixture/missing", "high"));
+    const branch: unknown[] = [{
+      type: "custom", customType: PERSONA_STATE,
+      data: { name: "writer", previousModel: "fixture/base", previousThinking: "off" },
+    }];
+    const h = makeModelHarness(root, branch);
+    await h.start();
+    assert.deepEqual(h.active, []);
+    assert.equal(h.model.id, "base");
+    assert.ok(h.notifications.some((message) => message.includes("unknown model: fixture/missing")));
+    assert.ok(h.notifications.every((message) => !hasControl(message)));
+    assert.throws(() => h.prompt(), /main persona is unavailable: writer/);
+    assert.match(h.toolCall("read", {})?.reason ?? "", /unavailable: writer/);
+
+    await writeFile(writer, personaWithOverrides("WRITER", "fixture/alpha", "high"));
+    await h.commands.get("persona")!.handler("", h.ctx);
+    assert.equal(h.model.id, "alpha");
+    assert.equal(h.thinking, "high");
+    assert.deepEqual(h.active, ["read"]);
+    assert.match(h.prompt().sections["golden_ratio_persona"]!, /WRITER/);
+
+    await writeFile(join(root, "agents", "locked.md"), personaWithOverrides("LOCKED", "fixture/locked"));
+    const lockedBranch: unknown[] = [{
+      type: "custom", customType: PERSONA_STATE,
+      data: { name: "locked", previousModel: "fixture/base", previousThinking: "off" },
+    }];
+    const locked = makeModelHarness(root, lockedBranch, { authenticated: (model) => model.id !== "locked" });
+    await locked.start();
+    assert.deepEqual(locked.active, []);
+    assert.equal(locked.model.id, "base");
+    assert.ok(locked.notifications.some((message) => message.includes("model authentication unavailable: fixture/locked")));
+    assert.throws(() => locked.prompt(), /main persona is unavailable: locked/);
   } finally {
     await restore();
   }

@@ -1,7 +1,9 @@
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import type { Persona } from "./agents/personas.ts";
+import { isThinkingLevel } from "./agents/model.ts";
 import { isRecord } from "./util.ts";
 
 export type UsageValues = {
@@ -330,12 +332,19 @@ export function sessionMetrics(entries: readonly unknown[]): SessionMetrics {
   return { elapsed, turns };
 }
 
-export interface PersonaState { name?: string; previousTools?: string[]; }
+export interface PersonaState {
+  name?: string;
+  previousTools?: string[];
+  previousModel?: string;
+  previousThinking?: ThinkingLevel;
+}
 
 export const isPersonaState = (value: unknown): value is PersonaState =>
   isRecord(value)
   && (value.name === undefined || typeof value.name === "string")
-  && (value.previousTools === undefined || (isArray(value.previousTools) && value.previousTools.every((tool) => typeof tool === "string")));
+  && (value.previousTools === undefined || (isArray(value.previousTools) && value.previousTools.every((tool) => typeof tool === "string")))
+  && (value.previousModel === undefined || typeof value.previousModel === "string")
+  && (value.previousThinking === undefined || (typeof value.previousThinking === "string" && isThinkingLevel(value.previousThinking)));
 
 export type ChildStatus = "idle" | "running" | "done" | "paused" | "interrupted" | "error";
 
@@ -346,6 +355,8 @@ export interface ChildState {
   sessionFile: string;
   status: ChildStatus;
   error?: string;
+  model?: string;
+  thinking?: ThinkingLevel;
   elapsedMs?: number;
   startedAt?: number;
   finishedAt?: number;
@@ -368,7 +379,9 @@ const isPersonaValue = (value: unknown): value is Persona =>
   && (value.mode === "agent" || value.mode === "subagent" || value.mode === "all")
   && typeof value.prompt === "string"
   && (value.tools === null || isStringArray(value.tools))
-  && (value.bash === null || isStringArray(value.bash));
+  && (value.bash === null || isStringArray(value.bash))
+  && (value.model === undefined || typeof value.model === "string")
+  && (value.thinking === undefined || (typeof value.thinking === "string" && isThinkingLevel(value.thinking)));
 
 type ChildIdentityRecord = ChildIndex & Partial<ChildState>;
 
@@ -380,6 +393,7 @@ const isChildIdentityRecord = (value: unknown): value is ChildIdentityRecord =>
   && isPersonaValue(value.persona);
 
 const optionalString = (value: unknown): boolean => value === undefined || typeof value === "string";
+const optionalThinking = (value: unknown): boolean => value === undefined || (typeof value === "string" && isThinkingLevel(value));
 const optionalDuration = (value: unknown): boolean => value === undefined || finiteAmount(value) !== undefined;
 const optionalTimestamp = (value: unknown): boolean =>
   value === undefined || (typeof value === "number" && Number.isFinite(value));
@@ -388,6 +402,8 @@ export const isChildState = (value: unknown): value is ChildState =>
   isChildIdentityRecord(value)
   && CHILD_STATUSES.has(value.status)
   && optionalString(value.error)
+  && optionalString(value.model)
+  && optionalThinking(value.thinking)
   && optionalDuration(value.elapsedMs)
   && optionalTimestamp(value.startedAt)
   && optionalTimestamp(value.finishedAt)

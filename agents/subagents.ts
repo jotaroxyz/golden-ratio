@@ -3,6 +3,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import {
   createAgentSession, createCodemodeExtension, createMcpExtension, createToolSearchExtension,
@@ -21,6 +22,7 @@ import { usePromptPipeline } from "../prompt.ts";
 import { isRecord } from "../util.ts";
 import { singleLine } from "../tui/text.ts";
 import { parsePersona, type Capabilities, type Persona } from "./personas.ts";
+import { isThinkingLevel, modelReference, resolveModel, type ChatModel } from "./model.ts";
 import { isOwnExtension, personaToolSelection, subagentComposition, type SubagentComposition } from "./policy.ts";
 
 export { CHILD_STATE };
@@ -56,6 +58,8 @@ export interface Task {
   id: string;
   persona?: string;
   task?: string;
+  model?: string;
+  thinking?: string;
 }
 
 interface ParentComposition {
@@ -279,6 +283,8 @@ function samePersona(left: Persona, right: Persona): boolean {
     && left.description === right.description
     && left.mode === right.mode
     && left.prompt === right.prompt
+    && left.model === right.model
+    && left.thinking === right.thinking
     && sameStringList(left.tools, right.tools)
     && sameStringList(left.bash, right.bash);
 }
@@ -553,7 +559,7 @@ export class Subagents {
 
   private save(child: Child): void {
     const data: Record<string, unknown> = Object.fromEntries(
-      ["id", "parentId", "persona", "sessionFile", "status", "error", "elapsedMs", "startedAt", "finishedAt", "lastToolAt"]
+      ["id", "parentId", "persona", "sessionFile", "status", "error", "model", "thinking", "elapsedMs", "startedAt", "finishedAt", "lastToolAt"]
         .map((field) => [field, child[field as keyof ChildState]]),
     );
     if (child.status !== "error") delete data.error;
@@ -993,6 +999,13 @@ export class Subagents {
 
   async delegate(task: Task, personas: Persona[], signal?: AbortSignal): Promise<ChildResult> {
     if (this.closing || signal?.aborted) throw new Error(this.closing ? "subagent session is closing" : "delegation interrupted");
+    let requestedModel: ChatModel | undefined;
+    let requestedThinking: ThinkingLevel | undefined;
+    if (task.model !== undefined) requestedModel = resolveModel(this.context().modelRegistry, task.model);
+    if (task.thinking !== undefined) {
+      if (!isThinkingLevel(task.thinking)) throw new Error(`invalid thinking level: ${task.thinking}`);
+      requestedThinking = task.thinking;
+    }
     let child = this.children.get(task.id);
     if (!child) {
       if (!task.persona || !task.task?.trim()) throw new Error(`new subagent ${task.id} needs persona and task`);
@@ -1001,9 +1014,15 @@ export class Subagents {
       }
       const persona = personas.find((candidate) => candidate.name === task.persona && candidate.mode !== "agent");
       if (!persona) throw new Error(`unknown subagent persona: ${task.persona}`);
+      if (!requestedModel && persona.model) requestedModel = resolveModel(this.context().modelRegistry, persona.model);
+      const thinking = requestedThinking ?? persona.thinking;
       const parentId = this.context().sessionManager.getSessionId();
       const manager = SessionManager.create(this.context().cwd, subagentDir(parentId), { id: task.id, parentSession: this.context().sessionManager.getSessionFile() });
-      child = { id: task.id, parentId, persona, manager, sessionFile: manager.getSessionFile()!, status: "idle", revision: 0 };
+      child = {
+        id: task.id, parentId, persona, manager, sessionFile: manager.getSessionFile()!, status: "idle", revision: 0,
+        ...(requestedModel ? { model: modelReference(requestedModel) } : {}),
+        ...(thinking ? { thinking } : {}),
+      };
       this.children.set(task.id, child);
       this.save(child);
       this.persistChildIndex(child);
@@ -1019,6 +1038,8 @@ export class Subagents {
     }
     if (task.persona && task.persona !== child.persona.name) throw new Error(`${task.id} already uses persona ${child.persona.name}`);
     if (child.status === "paused") throw new Error(`${task.id} is paused by the user; only manual resume in /subagents can release it`);
+    if (requestedModel) child.model = modelReference(requestedModel);
+    if (requestedThinking) child.thinking = requestedThinking;
     return this.start(child, task.task, signal);
   }
 
@@ -1235,8 +1256,18 @@ export class Subagents {
 
   private async open(child: Child, signal?: AbortSignal): Promise<AgentSession> {
     if (signal?.aborted) throw abortError(signal);
-    if (child.session) return child.session;
     const ctx = this.context();
+    if (child.session) {
+      const previousThinking = child.session.thinkingLevel;
+      if (child.model) {
+        const model = resolveModel(ctx.modelRegistry, child.model);
+        const current = child.session.model;
+        if (!current || current.provider !== model.provider || current.id !== model.id) await child.session.setModel(model);
+      }
+      const thinking = child.thinking ?? previousThinking;
+      if (child.session.thinkingLevel !== thinking) child.session.setThinkingLevel(thinking);
+      return child.session;
+    }
     const composition = subagentComposition(child.persona, () => this.currentParentCapabilities());
     const parentCapabilities = this.currentParentCapabilities();
     const parent = this.snapshotParentComposition(ctx);
@@ -1314,7 +1345,10 @@ export class Subagents {
     const tools = this.childTools(child, composition, parent, parentCapabilities);
     const session = (await createAgentSession({
       cwd: child.manager.getCwd(), agentDir: getAgentDir(), resourceLoader: resources, settingsManager,
-      modelRuntime: runtime, model: ctx.model, thinkingLevel: ctx.thinkingLevel, sessionManager: child.manager,
+      modelRuntime: runtime,
+      model: child.model ? resolveModel(ctx.modelRegistry, child.model) : ctx.model,
+      thinkingLevel: child.thinking ?? ctx.thinkingLevel,
+      sessionManager: child.manager,
       tools, excludeTools: [...composition.excludedTools],
       customTools: composition.shellTools(() => settingsManager.getSettings()),
     })).session;

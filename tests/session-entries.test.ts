@@ -115,13 +115,13 @@ test("forked transcript totals exclude copied parent history even at equal milli
 test("custom session entries round-trip and validate through main and child readers", async () => {
   const root = await mkdtemp(join(tmpdir(), "golden-ratio-seams-session-"));
   try {
-    const childPersona = parsePersona("worker", "---\nmode: all\ntools: read bash\n---\nCHILD_PERSONA");
+    const childPersona = parsePersona("worker", "---\nmode: all\nmodel: fixture/mock\nthinking: high\ntools: read bash\n---\nCHILD_PERSONA");
     const sessionFile = join(root, "child-a.jsonl");
     const manager = SessionManager.create(root, root);
     manager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
     const metrics = { elapsed: 1500.5, turns: 4 };
     manager.appendCustomEntry(METRICS_ENTRY, metrics);
-    manager.appendCustomEntry(PERSONA_STATE, { name: "writer", previousTools: ["read", "bash"] });
+    manager.appendCustomEntry(PERSONA_STATE, { name: "writer", previousTools: ["read", "bash"], previousModel: "fixture/base", previousThinking: "high" });
     manager.appendCustomEntry(CHILD_STATE, { id: "a", parentId: "parent", persona: childPersona, sessionFile });
     const file = manager.getSessionFile();
     assert.ok(file);
@@ -140,8 +140,11 @@ test("custom session entries round-trip and validate through main and child read
 
     const personaData = lastCustomEntryData(branch, PERSONA_STATE);
     assert.equal(isPersonaState(personaData), true);
-    assert.deepEqual(personaData, { name: "writer", previousTools: ["read", "bash"] });
-    for (const value of [null, [], "writer", { name: 42 }, { name: "writer", previousTools: "read" }, { name: "writer", previousTools: [1] }]) {
+    assert.deepEqual(personaData, { name: "writer", previousTools: ["read", "bash"], previousModel: "fixture/base", previousThinking: "high" });
+    for (const value of [
+      null, [], "writer", { name: 42 }, { name: "writer", previousTools: "read" }, { name: "writer", previousTools: [1] },
+      { name: "writer", previousModel: 42 }, { name: "writer", previousThinking: "loud" }, { name: "writer", previousThinking: 1 },
+    ]) {
       assert.equal(isPersonaState(value), false);
     }
     assert.equal(isPersonaState({}), true);
@@ -154,7 +157,7 @@ test("custom session entries round-trip and validate through main and child read
 
     const childFull: ChildState = {
       id: "a", parentId: "parent", persona: childPersona, sessionFile, status: "done",
-      elapsedMs: 25, startedAt: 1000, finishedAt: 1025, lastToolAt: 1010,
+      model: "fixture/model-a", thinking: "high", elapsedMs: 25, startedAt: 1000, finishedAt: 1025, lastToolAt: 1010,
     };
     const childManager = SessionManager.create(root, join(root, "subagents"));
     childManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
@@ -182,6 +185,11 @@ test("custom session entries round-trip and validate through main and child read
     for (const malformed of [
       { ...childFull, persona: { name: "reader" } },
       { ...childFull, persona: { ...childPersona, tools: "read" } },
+      { ...childFull, persona: { ...childPersona, model: 42 } },
+      { ...childFull, persona: { ...childPersona, thinking: "loud" } },
+      { ...childFull, model: 42 },
+      { ...childFull, thinking: "loud" },
+      { ...childFull, thinking: 1 },
       { ...childFull, elapsedMs: "25" },
       { ...childFull, startedAt: "1000" },
       { ...childFull, error: 42 },

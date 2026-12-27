@@ -562,3 +562,128 @@ test("restore freezes paused runs that lack finishedAt", async () => {
     await restore();
   }
 });
+
+test("delegate applies per-task and persona model and thinking overrides across restore", { timeout: 30000 }, async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-test-model-");
+  const requests: { model: string; sessionId?: string }[] = [];
+  const provider: ProviderConfig = {
+    api: "openai-completions", apiKey: "test", baseUrl: "http://unused.invalid",
+    models: [
+      { id: "alpha", name: "alpha", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 2048 },
+      { id: "beta", name: "beta", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 2048 },
+    ],
+    streamSimple(model, _context, options) {
+      requests.push({ model: model.id, sessionId: options?.sessionId });
+      const stream = createAssistantMessageEventStream();
+      const message: AssistantMessage = {
+        role: "assistant", content: [{ type: "text", text: "reply " + model.id }],
+        api: model.api, provider: model.provider, model: model.id, stopReason: "stop",
+        usage: usage(), timestamp: Date.now(),
+      };
+      queueMicrotask(() => {
+        stream.push({ type: "done", reason: "stop", message });
+        stream.end(message);
+      });
+      return stream;
+    },
+  };
+  const runtime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  runtime.registerProvider("fixture", provider);
+  const parentModel = runtime.getModel("fixture", "beta")!;
+  const settingsManager = SettingsManager.inMemory({ packages: [], cacheWarming: "off", retry: { enabled: false }, compaction: { enabled: false } });
+  await mkdir(join(root, "agents"));
+  await writeFile(join(root, "agents", "plain.md"), "---\nmode: all\n---\nPLAIN");
+  await writeFile(join(root, "agents", "styled.md"), "---\nmode: all\nmodel: fixture/alpha\nthinking: high\n---\nSTYLED");
+  const plain = parsePersona("plain", "---\nmode: all\n---\nPLAIN");
+  const styled = parsePersona("styled", "---\nmode: all\nmodel: fixture/alpha\nthinking: high\n---\nSTYLED");
+  const parentManager = SessionManager.create(root, join(root, "parent"));
+  const context = {
+    cwd: root, sessionManager: parentManager, model: parentModel, thinkingLevel: "low",
+    modelRegistry: {
+      runtime,
+      getAll: () => [...runtime.getModels("fixture")],
+      hasConfiguredAuth: () => true,
+      getRegisteredProviderIds: () => ["fixture"],
+      getRegisteredNativeProvider: () => undefined,
+      getRegisteredProviderConfig: () => provider,
+    },
+    isProjectTrusted: () => false,
+  } as unknown as ExtensionContext;
+  const pi = {
+    getSettings: () => settingsManager.getSettings(),
+    appendEntry: (customType: string, data: unknown) => { parentManager.appendCustomEntry(customType, data); },
+    appendUsage: () => {},
+  } as unknown as ExtensionAPI;
+  let agents = new Subagents(pi, () => context);
+  try {
+    const inherited = await agents.delegate({ id: "inherited", persona: "plain", task: "inherit" }, [plain, styled]);
+    assert.equal(inherited.status, "done");
+    const inheritedChild = agents.list().find((item) => item.id === "inherited")!;
+    assert.equal(inheritedChild.model, undefined);
+    assert.equal(inheritedChild.thinking, undefined);
+    assert.equal(inheritedChild.session!.model?.id, "beta");
+    assert.equal(inheritedChild.session!.thinkingLevel, "low");
+
+    const personaResult = await agents.delegate({ id: "styled", persona: "styled", task: "persona override" }, [plain, styled]);
+    assert.equal(personaResult.status, "done");
+    const styledChild = agents.list().find((item) => item.id === "styled")!;
+    assert.equal(styledChild.model, "fixture/alpha");
+    assert.equal(styledChild.thinking, "high");
+    assert.equal(styledChild.session!.model?.id, "alpha");
+    assert.equal(styledChild.session!.thinkingLevel, "high");
+    assert.equal(requests.at(-1)!.model, "alpha");
+    const styledSaved = styledChild.manager.getBranch().findLast((entry) => entry.type === "custom" && entry.customType === CHILD_STATE);
+    assert.ok(styledSaved?.type === "custom");
+    assert.equal((styledSaved.data as { model?: string }).model, "fixture/alpha");
+    assert.equal((styledSaved.data as { thinking?: string }).thinking, "high");
+
+    const taskResult = await agents.delegate({ id: "task", persona: "plain", task: "task override", model: "ALPHA", thinking: "high" }, [plain, styled]);
+    assert.equal(taskResult.status, "done");
+    const taskChild = agents.list().find((item) => item.id === "task")!;
+    assert.equal(taskChild.model, "fixture/alpha");
+    assert.equal(taskChild.thinking, "high");
+    assert.equal(taskChild.session!.model?.id, "alpha");
+    assert.equal(taskChild.session!.thinkingLevel, "high");
+
+    const changed = await agents.delegate({ id: "task", task: "switch existing", model: "fixture/beta", thinking: "medium" }, [plain, styled]);
+    assert.equal(changed.status, "done");
+    assert.equal(taskChild.model, "fixture/beta");
+    assert.equal(taskChild.thinking, "medium");
+    assert.equal(taskChild.session!.model.id, "beta");
+    assert.equal(taskChild.session!.thinkingLevel, "medium");
+    assert.equal(requests.at(-1)!.model, "beta");
+    const taskSaved = taskChild.manager.getBranch().findLast((entry) => entry.type === "custom" && entry.customType === CHILD_STATE);
+    assert.ok(taskSaved?.type === "custom");
+    assert.equal((taskSaved.data as { model?: string }).model, "fixture/beta");
+    assert.equal((taskSaved.data as { thinking?: string }).thinking, "medium");
+
+    await assert.rejects(
+      agents.delegate({ id: "bad", persona: "plain", task: "bad", thinking: "loud" }, [plain, styled]),
+      /invalid thinking level: loud/,
+    );
+    await assert.rejects(
+      agents.delegate({ id: "bad", persona: "plain", task: "bad", model: "fixture/missing" }, [plain, styled]),
+      /unknown model: fixture\/missing/,
+    );
+
+    await agents.close();
+    agents = new Subagents(pi, () => context);
+    agents.restore();
+    const restored = agents.list().find((item) => item.id === "task")!;
+    assert.equal(restored.model, "fixture/beta");
+    assert.equal(restored.thinking, "medium");
+    const restoredStyled = agents.list().find((item) => item.id === "styled")!;
+    assert.equal(restoredStyled.model, "fixture/alpha");
+    assert.equal(restoredStyled.thinking, "high");
+    const followUp = await agents.delegate({ id: "task", task: "after restore" }, [plain, styled]);
+    assert.equal(followUp.status, "done");
+    const reopened = agents.list().find((item) => item.id === "task")!;
+    assert.equal(reopened.session!.model?.id, "beta");
+    assert.equal(reopened.session!.thinkingLevel, "medium");
+    assert.equal(requests.at(-1)!.model, "beta");
+    await agents.close();
+  } finally {
+    await agents.close();
+    await restore();
+  }
+});

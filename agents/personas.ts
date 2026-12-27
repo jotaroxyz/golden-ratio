@@ -1,6 +1,8 @@
 import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { THINKING_LEVEL_OPTIONS, isThinkingLevel } from "./model.ts";
 import { isRecord } from "../util.ts";
 import { reservedBashCommand } from "./capabilities.ts";
 
@@ -14,6 +16,8 @@ export interface Persona extends Capabilities {
   description: string;
   mode: "agent" | "subagent" | "all";
   prompt: string;
+  model?: string;
+  thinking?: ThinkingLevel;
 }
 
 export function parseCapabilities(value: unknown): Capabilities {
@@ -104,7 +108,7 @@ export function parsePersona(name: string, source: string): Persona {
   validatePersonaName(name);
   const { frontmatter, body } = parseStrictFrontmatter(source);
   if (!isRecord(frontmatter)) throw new Error("frontmatter must be a mapping");
-  const extra = Object.keys(frontmatter).filter((key) => !["description", "mode", "tools"].includes(key));
+  const extra = Object.keys(frontmatter).filter((key) => !["description", "mode", "tools", "model", "thinking"].includes(key));
   if (extra.length) throw new Error(`unknown fields: ${extra.join(", ")}`);
   const mode = frontmatter.mode == null || frontmatter.mode === "" ? "agent" : frontmatter.mode;
   if (mode !== "agent" && mode !== "subagent" && mode !== "all") {
@@ -114,11 +118,27 @@ export function parsePersona(name: string, source: string): Persona {
   if (typeof description !== "string") {
     throw new Error("description must be a string");
   }
+  const modelValue = frontmatter.model;
+  if (modelValue != null && typeof modelValue !== "string") {
+    throw new Error("model must be a string");
+  }
+  const model = typeof modelValue === "string" && modelValue.trim() ? modelValue.trim() : undefined;
+  const thinkingValue = frontmatter.thinking;
+  if (thinkingValue != null && typeof thinkingValue !== "string") {
+    throw new Error("thinking must be a string");
+  }
+  const thinkingText = typeof thinkingValue === "string" ? thinkingValue.trim() : "";
+  if (thinkingText && !isThinkingLevel(thinkingText)) {
+    throw new Error(`thinking must be one of ${THINKING_LEVEL_OPTIONS.join(", ")}`);
+  }
+  const thinking = thinkingText ? thinkingText as ThinkingLevel : undefined;
   return {
     name,
     description,
     mode,
     prompt: body.trim(),
+    ...(model ? { model } : {}),
+    ...(thinking ? { thinking } : {}),
     ...parseCapabilities(frontmatter.tools),
   };
 }

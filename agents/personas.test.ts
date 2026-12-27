@@ -20,12 +20,25 @@ test("agent-files expose exactly the supported fields and default to main-agent 
   assert.deepEqual(shared.bash, ["ls", "grep", "echo"]);
   assert.equal(parsePersona("plain", "plain prompt").prompt, "plain prompt");
   for (const header of [
-    "name: bad", "model: bad", "mode: invalid", "mode: [agent]", "tools: [read]", "tools: bash (ls)", "tools: bash(ls)bash", "description: [bad]",
+    "name: bad", "mode: invalid", "mode: [agent]", "tools: [read]", "tools: bash (ls)", "tools: bash(ls)bash", "description: [bad]",
     "false", "123", "'text'", "- item",
   ]) {
     assert.throws(() => parsePersona("bad", `---\n${header}\n---\nprompt`), header);
   }
   assert.throws(() => parsePersona("bad", "---\nmode: all\nprompt"));
+});
+
+test("personas parse optional model and thinking overrides", () => {
+  const configured = parsePersona("worker", "---\nmodel: ' fixture/mock '\nthinking: ' high '\n---\nwork");
+  assert.equal(configured.model, "fixture/mock");
+  assert.equal(configured.thinking, "high");
+  const blank = parsePersona("worker", "---\nmodel: '   '\nthinking: ''\n---\nwork");
+  assert.equal("model" in blank, false);
+  assert.equal("thinking" in blank, false);
+  for (const header of ["model: [bad]", "model: 123", "thinking: [high]", "thinking: 1"]) {
+    assert.throws(() => parsePersona("bad", `---\n${header}\n---\nprompt`), header);
+  }
+  assert.throws(() => parsePersona("bad", "---\nthinking: loud\n---\nprompt"), /thinking must be one of off, minimal, low, medium, high, xhigh, max/);
 });
 
 test("capabilities distinguish unrestricted tools from an empty bash command list", () => {

@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
   getAgentDir, truncateHead,
   type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext,
@@ -14,16 +15,22 @@ import { isRecord, sameTools } from "../util.ts";
 import { PERSONA_STATE, isPersonaState, lastCustomEntryData, type PersonaState } from "../session.ts";
 import { sanitizeTerminal, singleLine } from "../tui/text.ts";
 import { childPersonas, loadPersonas, mainPersonas, type Capabilities, type Persona } from "./personas.ts";
+import { THINKING_LEVEL_OPTIONS, modelReference, resolveModel, type ChatModel } from "./model.ts";
 import { autoResumeEnabled } from "../qol/auto-resume.ts";
 import { guardPersonaToolCall } from "./policy.ts";
 import { Subagents, type ChildResult } from "./subagents.ts";
 import { pickPersona } from "./picker.ts";
 import { showSubagents } from "./window.ts";
 
+const ThinkingSchema = Type.Union(THINKING_LEVEL_OPTIONS.map((level) => Type.Literal(level)), {
+  description: "reasoning level; defaults to the parent level",
+});
 const TaskSchema = Type.Object({
   id: Type.String({ description: "new or existing subagent id" }),
   persona: Type.Optional(Type.String({ description: "required for new ids" })),
   task: Type.Optional(Type.String({ description: "task or follow-up; omit to wake an existing id" })),
+  model: Type.Optional(Type.String({ description: "model id or provider/model; defaults to the parent model" })),
+  thinking: Type.Optional(ThinkingSchema),
 });
 const Parameters = Type.Object({ tasks: Type.Array(TaskSchema, { minItems: 1 }) });
 
@@ -67,6 +74,10 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   let personas: Persona[] = [];
   let availablePersonas: Persona[] = [];
   let state: PersonaState = {};
+  let previousModel: string | undefined;
+  let previousThinking: ThinkingLevel | undefined;
+  let failedPersonaName: string | undefined;
+  let activationNotified = "";
   let config: AgentsConfig = {};
   let baselineTools: string[] | undefined;
   let persistedBaseline: string[] | undefined;
@@ -74,6 +85,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   let ownedTools: string[] | undefined;
   const mainCapabilities = (): Capabilities | undefined => {
     if (!state.name) return undefined;
+    if (failedPersonaName === state.name) return { tools: [], bash: null };
     const persona = findMain(state.name);
     return persona ? { tools: persona.tools, bash: persona.bash } : { tools: [], bash: null };
   };
@@ -104,6 +116,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   function unrestrictedToolsActive(): boolean {
     if (ownedTools !== undefined) return false;
     if (!state.name) return true;
+    if (failedPersonaName === state.name) return false;
     const persona = findMain(state.name);
     return persona !== undefined && persona.tools === null;
   }
@@ -120,10 +133,8 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
     }
   }
 
-  function applyState(next: PersonaState, ctx: ExtensionContext, persist = false): void {
-    const name = next.name;
+  function applyToolState(name: string | undefined, ctx: ExtensionContext, unavailable: boolean, notifyUnavailable = unavailable): void {
     const persona = name ? findMain(name) : undefined;
-    const unavailable = !!name && !persona;
     const restricted = unavailable || (persona !== undefined && persona.tools !== null);
     if (restricted) {
       const target = unavailable ? [] : [...persona!.tools!];
@@ -137,16 +148,95 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
       if (restore !== undefined) pipeline.setActiveTools(restore);
     }
     state = name ? { name } : {};
-    if (unavailable && unavailableNotified !== name) notifyError(ctx, `main persona is unavailable: ${name}`);
-    unavailableNotified = unavailable ? name : "";
+    if (notifyUnavailable && name && unavailableNotified !== name) notifyError(ctx, `main persona is unavailable: ${name}`);
+    unavailableNotified = notifyUnavailable && name ? name : "";
     ctx.ui.setStatus(PERSONA_STATE, name ? singleLine(name) : undefined);
-    if (persist) pi.appendEntry(PERSONA_STATE, state);
   }
 
-  function applyName(name: string | undefined, ctx: ExtensionContext): void {
+  function persistPersonaState(): void {
+    const entry: PersonaState = {};
+    if (state.name) entry.name = state.name;
+    if (previousModel !== undefined) entry.previousModel = previousModel;
+    if (previousThinking !== undefined) entry.previousThinking = previousThinking;
+    pi.appendEntry(PERSONA_STATE, entry);
+  }
+
+  function personaTarget(
+    ctx: ExtensionContext,
+    persona: Persona | undefined,
+    previous: { model?: string; thinking?: ThinkingLevel },
+  ): { model?: ChatModel; thinking?: ThinkingLevel } {
+    const reference = persona?.model ?? previous.model;
+    let model: ChatModel | undefined;
+    if (reference) {
+      try { model = resolveModel(ctx.modelRegistry, reference); }
+      catch (error) {
+        if (persona?.model) throw error;
+        model = undefined;
+      }
+    }
+    return { model, thinking: persona?.thinking ?? previous.thinking };
+  }
+
+  async function activate(
+    ctx: ExtensionContext,
+    target: { model?: ChatModel; thinking?: ThinkingLevel },
+    strict: boolean,
+  ): Promise<void> {
+    if (target.model) {
+      const current = ctx.model;
+      if (!current || current.provider !== target.model.provider || current.id !== target.model.id) {
+        if (!await pi.setModel(target.model)) {
+          if (strict) throw new Error(`model authentication unavailable: ${modelReference(target.model)}`);
+          return;
+        }
+      }
+    }
+    if (target.thinking !== undefined && pi.getThinkingLevel() !== target.thinking) pi.setThinkingLevel(target.thinking);
+  }
+
+  async function applyState(next: PersonaState, ctx: ExtensionContext, persist = false, failClosed = true): Promise<void> {
+    const name = next.name;
+    const persona = name ? findMain(name) : undefined;
+    const unavailable = !!name && !persona;
+    let activationFailed = false;
+    if (!unavailable) {
+      const override = Boolean(persona?.model || persona?.thinking);
+      const nextPreviousModel = override ? previousModel ?? (ctx.model ? modelReference(ctx.model) : undefined) : previousModel;
+      const nextPreviousThinking = override ? previousThinking ?? pi.getThinkingLevel() : previousThinking;
+      try {
+        const target = personaTarget(ctx, persona, { model: nextPreviousModel, thinking: nextPreviousThinking });
+        await activate(ctx, target, Boolean(persona?.model));
+        previousModel = nextPreviousModel;
+        previousThinking = nextPreviousThinking;
+        failedPersonaName = undefined;
+        activationNotified = "";
+        if (!name) {
+          previousModel = undefined;
+          previousThinking = undefined;
+        }
+      } catch (error) {
+        if (!failClosed) throw error;
+        activationFailed = true;
+        failedPersonaName = name;
+        previousModel = nextPreviousModel;
+        previousThinking = nextPreviousThinking;
+        const message = singleLine(String(error));
+        const key = `${name ?? ""}\0${message}`;
+        if (message && activationNotified !== key) {
+          ctx.ui.notify(message, "error");
+          activationNotified = key;
+        }
+      }
+    }
+    applyToolState(name, ctx, unavailable || activationFailed, unavailable);
+    if (persist && !activationFailed) persistPersonaState();
+  }
+
+  async function applyName(name: string | undefined, ctx: ExtensionContext): Promise<void> {
     if (name && !findMain(name)) throw new Error(`unknown main persona: ${name}`);
     syncBaseline();
-    applyState(name ? { name } : {}, ctx, true);
+    await applyState(name ? { name } : {}, ctx, true, false);
   }
 
   async function refreshCatalog(ctx: ExtensionContext): Promise<void> {
@@ -165,12 +255,12 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   async function discover(ctx: ExtensionContext): Promise<void> {
     await refreshCatalog(ctx);
     syncBaseline();
-    applyState(state, ctx);
+    await applyState(state, ctx);
   }
 
   function currentPersona(): Persona | undefined {
     const persona = state.name ? findMain(state.name) : undefined;
-    if (state.name && !persona) throw new Error(`main persona is unavailable: ${singleLine(state.name)}`);
+    if (state.name && (!persona || failedPersonaName === state.name)) throw new Error(`main persona is unavailable: ${singleLine(state.name)}`);
     return persona;
   }
 
@@ -178,7 +268,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
     await discover(ctx);
     if (!ctx.hasUI) return;
     const choice = await pickPersona(ctx, mainPersonas(personas), state.name);
-    if (choice !== undefined) applyName(choice || undefined, ctx);
+    if (choice !== undefined) await applyName(choice || undefined, ctx);
   }
 
   async function restore(ctx: ExtensionContext): Promise<void> {
@@ -202,10 +292,17 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
       restoredStoredBaseline = false;
     }
     let next: PersonaState = {};
-    if (isPersonaState(stored)) next = stored.name ? { name: stored.name } : {};
-    else if (config.persona) next = { name: config.persona };
+    failedPersonaName = undefined;
+    activationNotified = "";
+    if (isPersonaState(stored)) {
+      next = stored.name ? { name: stored.name } : {};
+      if (stored.previousModel !== undefined) previousModel = stored.previousModel;
+      if (stored.previousThinking !== undefined) previousThinking = stored.previousThinking;
+    } else if (config.persona) {
+      next = { name: config.persona };
+    }
     try {
-      applyState(next, ctx);
+      await applyState(next, ctx);
       if (unrestrictedToolsActive()) syncBaseline();
       else persistBaseline();
     } catch (error) {
@@ -231,7 +328,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
       try {
         if (args.trim()) {
           await discover(ctx);
-          applyName(args.trim() === "none" ? undefined : args.trim(), ctx);
+          await applyName(args.trim() === "none" ? undefined : args.trim(), ctx);
         } else await choose(ctx);
       } catch (error) { notifyError(ctx, error); }
     },
@@ -332,7 +429,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   pi.on("tool_call", (event) => {
     syncBaseline();
     const persona = state.name ? findMain(state.name) : undefined;
-    const reason = state.name && !persona
+    const reason = state.name && (!persona || failedPersonaName === state.name)
       ? `main persona is unavailable: ${singleLine(state.name)}`
       : persona ? guardPersonaToolCall(persona, event.toolName, event.input) : undefined;
     return reason ? { block: true, reason: singleLine(reason) } : undefined;

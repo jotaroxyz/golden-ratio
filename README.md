@@ -78,9 +78,9 @@ system prompt:
 
 ## personas and subagents
 
-Personas are markdown files in the agent-files directory with frontmatter (`description`, `mode`, `tools`). `mode: agent` is selectable with `/persona`, `mode: subagent` is available to the model-only `delegate` tool, `all` reaches both.
+Personas are markdown files in the agent-files directory with frontmatter (`description`, `mode`, `tools`, `model`, `thinking`). `mode: agent` is selectable with `/persona`, `mode: subagent` is available to the model-only `delegate` tool, `all` reaches both. `model` accepts a model id or `provider/model`; `thinking` accepts a pi thinking level.
 
-A selected persona replaces the active tool set and its prompt joins the system prompt. `delegate` runs child agents in parallel, keyed by id; reuse an id to resume it. `/subagents` shows the same agents with keys to resume and interrupt.
+A selected persona replaces the active tool set and its prompt joins the system prompt; its `model` and `thinking` override the main agent, and clearing or switching it restores the prior values. `delegate` runs child agents in parallel, keyed by id; reuse an id to resume it. Tasks accept optional `model` and `thinking` overrides; otherwise children use the subagent persona's values or inherit the parent's. `/subagents` shows the same agents with keys to resume and interrupt.
 
 Child sessions inherit host extensions except golden-ratio's own entry modules. `subagentComposition` in `agents/policy.ts` is the single child composition rule: it filters synthetic wake messages, applies qol shell tweaks, layers the child persona, delegation block, and active system-prompt profile (prompt and disabled tools) through the shared prompt pipeline, and declares the tools excluded from children.
 
