@@ -2,11 +2,12 @@ import { dateKey } from "../format.ts";
 import { isRecord } from "../util.ts";
 import { addCount, addTotals, emptyCount, emptyTotals, type UsageTotals } from "../session.ts";
 import type { ModelUsage } from "./usage-parser.ts";
+import { emptyRecord, isModelMap, isUsageTotalsRecord, pick } from "./usage-shared.ts";
 
 export type SessionToolUsage = { calls: number; errors: number; durationMs: number };
 
 /** Per-session metrics shared by parsed sessions and their cached summary. */
-export type SessionMetrics = {
+type SessionMetrics = {
 	models: Record<string, ModelUsage>;
 	tools: Record<string, SessionToolUsage>;
 	userMessages: number;
@@ -30,31 +31,15 @@ export type SessionSummary = SessionMetrics & {
 	activeDays: number;
 };
 
-const pick = <T extends object, K extends keyof T>(value: T, keys: readonly K[]): Pick<T, K> =>
-	Object.fromEntries(keys.map((key) => [key, value[key]])) as Pick<T, K>;
-
-export const SESSION_SCOPES = ["today", "week", "month", "allTime", "last7", "last30", "last90"] as const;
+const SESSION_SCOPES = ["today", "week", "month", "allTime", "last7", "last30", "last90"] as const;
 export type SessionScopeId = (typeof SESSION_SCOPES)[number];
 
-const COUNT_KEYS = ["total", "cost", "messages"] as const;
-const TOTAL_KEYS = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "total", "cost", "messages"] as const;
 const SESSION_STRING_KEYS = ["id", "project", "label"] as const;
 const SESSION_NUMBER_KEYS = ["startedAt", "endedAt", "userMessages", "assistantMs", "longestRun", "peakContext", "compactions", "activeDays"] as const;
 const EMPTY_TOOL: SessionToolUsage = { calls: 0, errors: 0, durationMs: 0 };
-const emptyRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
 
 const isToolUsage = (value: unknown): value is SessionToolUsage =>
 	isRecord(value) && typeof value.calls === "number" && typeof value.errors === "number" && typeof value.durationMs === "number";
-const isModelMap = (value: unknown): value is Record<string, ModelUsage> => {
-	if (!isRecord(value)) return false;
-	for (const key in value) {
-		if (!Object.hasOwn(value, key)) continue;
-		const bucket = value[key];
-		if (!isRecord(bucket)) return false;
-		for (const countKey of COUNT_KEYS) if (typeof bucket[countKey] !== "number") return false;
-	}
-	return true;
-};
 const isToolMap = (value: unknown): value is Record<string, SessionToolUsage> => {
 	if (!isRecord(value)) return false;
 	for (const key in value) if (Object.hasOwn(value, key) && !isToolUsage(value[key])) return false;
@@ -63,11 +48,6 @@ const isToolMap = (value: unknown): value is Record<string, SessionToolUsage> =>
 const isStopMap = (value: unknown): value is Record<string, number> => {
 	if (!isRecord(value)) return false;
 	for (const key in value) if (Object.hasOwn(value, key) && typeof value[key] !== "number") return false;
-	return true;
-};
-const isUsageTotalsRecord = (value: unknown): value is UsageTotals => {
-	if (!isRecord(value)) return false;
-	for (const key of TOTAL_KEYS) if (typeof value[key] !== "number") return false;
 	return true;
 };
 
@@ -139,7 +119,7 @@ const recordOf = (session: SessionSummary, tools: SessionToolUsage) => {
 	};
 };
 
-export type SessionRecord = ReturnType<typeof recordOf>;
+type SessionRecord = ReturnType<typeof recordOf>;
 
 type DerivedSession = {
 	session: SessionSummary;
@@ -250,8 +230,6 @@ const finalizeScope = (scope: ScopeAccumulator) => ({
 	stops: sortStops(scope.stops),
 	records: scope.records,
 });
-
-export type SessionToolRow = ReturnType<typeof sortTools>[number];
 
 export type SessionProjectRow = ReturnType<typeof newProject>;
 

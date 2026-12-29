@@ -12,7 +12,7 @@ export interface QolConfig {
 const QOL_KEYS = ["history", "shellEdits", "bashqol", "repeatGuard", "autoResume"] as const;
 const DEFAULT_ON = new Set(["history", "shellEdits", "bashqol"]);
 
-export const qolConfigSchema: ConfigSection<QolConfig> = {
+const qolConfigSchema: ConfigSection<QolConfig> = {
   parse: (value) => {
     const stored = isRecord(value) ? value : {};
     return Object.fromEntries(
@@ -24,7 +24,7 @@ export const qolConfigSchema: ConfigSection<QolConfig> = {
 defineConfigSection("qol", qolConfigSchema);
 
 /** Fail-closed qol configuration for unreadable config: every feature off. */
-export function disabledQolConfig(): QolConfig {
+function disabledQolConfig(): QolConfig {
   return { history: false, shellEdits: false, bashqol: false, repeatGuard: false, autoResume: false };
 }
 

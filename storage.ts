@@ -2,7 +2,7 @@ import { readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { atomicWriteFile, atomicWriteFileSync } from "./fs.ts";
+import { atomicWriteFile, atomicWriteFileSync, isCode, isMissing } from "./fs.ts";
 import { lockToken, ownsLock, releaseLockAsync, tryAcquireLockAsync } from "./lock.ts";
 
 export { withFileMutationQueue as withPathMutationQueue };
@@ -14,7 +14,6 @@ const RETRY_INITIAL_MS = 5;
 const RETRY_MAX_MS = 200;
 const LOAD_CONCURRENCY = 16;
 const ensuredLockDirectories = new Set<string>();
-const isCode = (error: unknown, code: string): boolean => (error as NodeJS.ErrnoException).code === code;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function ensureLockDirectory(directory: string): Promise<void> {
@@ -160,7 +159,7 @@ async function statOutcome(path: string, want: "file" | "directory"): Promise<St
     if (!matches) return { kind: "missing" };
     return { kind: "ok", stamp: `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}:${info.size}` };
   } catch (error) {
-    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return { kind: "missing" };
+    if (isMissing(error)) return { kind: "missing" };
     return { kind: "error" };
   }
 }
@@ -273,7 +272,7 @@ export class JsonDirectory {
       const info = await stat(this.directory, { bigint: true });
       if (info.isDirectory()) current = `${info.dev}:${info.ino}`;
     } catch (error) {
-      if (!isCode(error, "ENOENT") && !isCode(error, "ENOTDIR")) return;
+      if (!isMissing(error)) return;
     }
     if (this.isClosed() || this.watcher !== watcher) return;
     if (current === expected) return;
@@ -322,7 +321,7 @@ export class JsonDirectory {
       for (const entry of entries) if (entry.isFile() && entry.name.endsWith(".json")) names.add(entry.name);
       return { kind: "ok", names };
     } catch (error) {
-      if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return { kind: "ok", names: new Set() };
+      if (isMissing(error)) return { kind: "ok", names: new Set() };
       return { kind: "error" };
     }
   }
@@ -422,7 +421,7 @@ export class JsonDirectory {
       text = await readFile(path, "utf8");
     } catch (error) {
       if (!this.loadIsCurrent(name, revision)) return;
-      if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR") || isCode(error, "EISDIR")) {
+      if (isMissing(error) || isCode(error, "EISDIR")) {
         this.cache.delete(name);
         this.dirty.delete(name);
       } else {

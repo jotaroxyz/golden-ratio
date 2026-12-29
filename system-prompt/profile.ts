@@ -7,9 +7,9 @@ import { compose } from "./engine.js";
 import { capturePrompt, normalizeNewlines } from "./host.ts";
 import type { EditorState, PromptConfig } from "./model.ts";
 
-export const disabledToolsOf = (config: PromptConfig): string[] => !config.enabled ? [] : config.profiles.find((profile) => profile.id === config.active)!.disabledTools;
+const disabledToolsOf = (config: PromptConfig): string[] => !config.enabled ? [] : config.profiles.find((profile) => profile.id === config.active)!.disabledTools;
 
-export interface PromptProfileAdapterOptions {
+interface PromptProfileAdapterOptions {
   /** When present, work started for an older session is discarded after each await. */
   guard?: SessionGuard;
   baseOptions?(ctx?: ExtensionContext): BuildSystemPromptOptions | undefined;

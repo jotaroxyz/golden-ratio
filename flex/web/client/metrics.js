@@ -28,7 +28,7 @@ export const rangeMeta = (key) => {
 };
 
 /** @type {readonly MixEntry[]} */
-export const MIX_BUCKETS = [
+const MIX_BUCKETS = [
 	["cacheRead", "cache read", "var(--mix-cache)"],
 	["input", "input", "var(--mix-input)"],
 	["output", "output", "var(--mix-output)"],

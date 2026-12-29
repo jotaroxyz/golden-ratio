@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isAlive, processIdentity, processState } from "../fs.ts";
+import { isAlive, processIdentity, processState, statSignature } from "../fs.ts";
 import { lockToken, ownsLock, releaseLock, tryAcquireLock } from "../lock.ts";
 import { dataDir } from "../paths.ts";
 import { writeJsonFileSync } from "../storage.ts";
@@ -185,15 +185,6 @@ export function selectProcess(processes: ProcessInfo[], source: SessionSource): 
 	);
 }
 
-const lockStamp = (path: string): string | undefined => {
-	try {
-		const stats = statSync(path, { bigint: true });
-		return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
-	} catch {
-		return undefined;
-	}
-};
-
 /** Flex presence ownership: one live process owns Discord presence for this instance. */
 export function createPresenceLock(lockPath: () => string, pid = process.pid) {
 	const token = lockToken(pid);
@@ -209,14 +200,14 @@ export function createPresenceLock(lockPath: () => string, pid = process.pid) {
 					mkdirSync(dir, { recursive: true });
 					preparedDir = dir;
 				}
-				if (owns && stamp !== undefined && lockStamp(path) === stamp) return true;
+				if (owns && stamp !== undefined && statSignature(path) === stamp) return true;
 				if (ownsLock(path, token)) {
 					owns = true;
-					stamp = lockStamp(path);
+					stamp = statSignature(path);
 					return true;
 				}
 				owns = tryAcquireLock(path, token);
-				stamp = owns ? lockStamp(path) : undefined;
+				stamp = owns ? statSignature(path) : undefined;
 				return owns;
 			} catch {
 				owns = false;

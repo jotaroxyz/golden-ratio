@@ -122,10 +122,6 @@ function processList(): ProcessEntry[] | undefined {
   return entries;
 }
 
-export function processGroupMembers(groupPid: number) {
-  return (processList() ?? []).filter(({ stat }) => stat.pgrp === groupPid);
-}
-
 async function processListAsync(): Promise<ProcessEntry[] | undefined> {
   let names: string[];
   try {

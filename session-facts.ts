@@ -344,8 +344,6 @@ export class SessionFacts implements SessionGuard {
   }
 }
 
-export type SessionSnapshot = ReturnType<SessionFacts["snapshot"]>;
-
 /** Ownership for runtime-lifetime capabilities such as subscriptions, patches, and async teardown. */
 export class RuntimeScope {
   private readonly disposers = new Map<symbol, () => void | Promise<void>>();

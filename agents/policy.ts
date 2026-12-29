@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { isToolCallEventType, type ExtensionAPI, type SourceInfo, type ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -10,7 +10,7 @@ import { bashqolEnabled } from "../qol/config.ts";
 import { createPromptProfileAdapter } from "../system-prompt/profile.ts";
 import { WAKE } from "../session.ts";
 import { modelContextFilter } from "../session-facts.ts";
-import { checkTool, guardToolCall, intersectCapabilities } from "./capabilities.ts";
+import { checkTool, guardToolCall, intersectCapabilities, pathWithin } from "./capabilities.ts";
 import { capabilityPrompt, type Capabilities, type Persona } from "./personas.ts";
 
 export const PERSONA_SECTION = "golden_ratio_persona";
@@ -45,11 +45,6 @@ function canonicalPath(path: string): string {
 }
 
 const ownPackageRoot = canonicalPath(ownRoot);
-
-function pathWithin(root: string, path: string): boolean {
-  const relativePath = relative(root, path);
-  return relativePath === "" || (!relativePath.startsWith("..") && !isAbsolute(relativePath));
-}
 
 function realPath(path: string | undefined, baseDir?: string): string | undefined {
   if (!path || path.startsWith("<") || path.startsWith("builtin:")) return undefined;

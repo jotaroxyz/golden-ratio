@@ -690,7 +690,6 @@ function parseHeredocDelimiter(raw: string | undefined): { delimiter: string; qu
 
 interface HeredocInfo {
   marker?: string;
-  delimiter?: string;
   quoted: boolean;
   stripTabs: boolean;
   body?: string;
@@ -1304,7 +1303,6 @@ function tokenizeShell(command: string): ShellToken[] {
           if (descriptor.stripTabs) body = body.replace(/^\t+/gm, "");
           descriptor.token.heredoc = {
             marker: descriptor.markerRaw,
-            delimiter: parsed.delimiter,
             quoted: parsed.quoted,
             stripTabs: descriptor.stripTabs,
             body,
@@ -1321,7 +1319,6 @@ function tokenizeShell(command: string): ShellToken[] {
         if (descriptor.stripTabs) body = body.replace(/^\t+/gm, "");
         descriptor.token.heredoc = {
           marker: descriptor.markerRaw,
-          delimiter: parsed.delimiter,
           quoted: parsed.quoted,
           stripTabs: descriptor.stripTabs,
           body,

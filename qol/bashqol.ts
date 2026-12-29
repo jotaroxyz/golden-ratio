@@ -4,11 +4,9 @@ import {
   createBashToolDefinition,
   createLocalPowerShellOperations,
   createPowerShellToolDefinition,
-  defineTool,
   getPackageDir,
   type BashToolInput,
   type ExtensionAPI,
-  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import { isRecord } from "../util.ts";
@@ -74,7 +72,7 @@ function registerOnce(pi: ExtensionAPI, enabled: () => boolean, create: () => Sh
   return register;
 }
 
-export function createBashqolDefinition(
+function createBashqolDefinition(
   getSettings: () => ReturnType<ExtensionAPI["getSettings"]>,
   enabled: () => boolean,
   onSurvivors?: (job: BackgroundJob) => void,
@@ -121,21 +119,8 @@ export function registerPowerShellqol(pi: ExtensionAPI, enabled: () => boolean):
   return registerOnce(pi, enabled, () => createPowerShellqolDefinition(createPowerShellToolDefinition(process.cwd()), enabled));
 }
 
-/** Shell tool definitions for a session that supplies its tools without registering an extension. */
-export function createShellQolDefinitions(
-  getSettings: () => ReturnType<ExtensionAPI["getSettings"]>,
-  enabled: () => boolean,
-  jobs: BackgroundJobs,
-): ToolDefinition[] {
-  if (!enabled()) return [];
-  return [
-    defineTool(createBashqolDefinition(getSettings, enabled, jobs.add)),
-    ...(process.platform === "win32" ? [defineTool(createPowerShellqolDefinition(createPowerShellToolDefinition(process.cwd()), enabled))] : []),
-  ];
-}
-
 /** Kill background shell jobs when the session settles or shuts down. */
-export function registerShellQolCleanup(pi: ExtensionAPI, jobs: BackgroundJobs): void {
+function registerShellQolCleanup(pi: ExtensionAPI, jobs: BackgroundJobs): void {
   pi.on("agent_settled", () => void jobs.killAll());
   pi.on("session_shutdown", () => { jobs.killAll(); });
 }

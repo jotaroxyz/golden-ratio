@@ -1,16 +1,16 @@
 import type { BuildSystemPromptOptions, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getSystemMessageText } from "@earendil-works/pi-ai";
 import { nativePromptSections } from "../host.ts";
+import { normalizeNewlines, normalizePromptSnapshot, singleLine } from "./engine.js";
 import type { PromptSnapshot, PromptSource } from "./model.ts";
+
+export { normalizeNewlines };
 
 const NAMES: Record<string, string> = {
   preamble: "Identity", tools: "Tools", rules: "Rules", docs: "Pi documentation", addendum: "Additional instructions",
   project_context: "Project context", skills: "Skills", cwd: "Working directory",
   golden_ratio_persona: "Persona", golden_ratio_subagents: "Subagents",
 };
-
-export const normalizeNewlines = (value: string): string => value.replace(/\r\n?/g, "\n");
-export const singleLine = (value: string): string => value.replace(/[\r\n]/g, "");
 
 /** Canonicalize every host prompt input before native rendering, profile composition, or snapshot capture. */
 export function normalizePromptInputs<T extends Omit<BuildSystemPromptOptions, "cwd"> & { cwd?: string }>(options: T): T {
@@ -43,33 +43,6 @@ export function normalizePromptInputs<T extends Omit<BuildSystemPromptOptions, "
     options.hiddenTools = options.hiddenTools.map(singleLine);
   }
   return options;
-}
-
-/** Canonicalize every text surface exactly like the browser renderer. */
-export function normalizePromptSnapshot(snapshot: PromptSnapshot): PromptSnapshot {
-  return {
-    ...snapshot,
-    defaultPrompt: normalizeNewlines(snapshot.defaultPrompt),
-    variables: Object.fromEntries(Object.entries(snapshot.variables).map(([key, value]) => [key, normalizeNewlines(value)])),
-    cwd: singleLine(snapshot.cwd),
-    model: singleLine(snapshot.model),
-    provider: singleLine(snapshot.provider),
-    sources: snapshot.sources.map((source) => ({
-      ...source, name: singleLine(source.name), text: normalizeNewlines(source.text), paths: source.paths.map(singleLine),
-    })),
-    files: snapshot.files.map((file) => ({ ...file, path: singleLine(file.path), content: normalizeNewlines(file.content) })),
-    skills: snapshot.skills.map((skill) => ({
-      ...skill, name: singleLine(skill.name), description: normalizeNewlines(skill.description), filePath: singleLine(skill.filePath),
-    })),
-    tools: snapshot.tools.map(singleLine),
-    ...(snapshot.toolSnippets
-      ? { toolSnippets: Object.fromEntries(Object.entries(snapshot.toolSnippets).map(([key, value]) => [key, normalizeNewlines(value)])) }
-      : {}),
-    ...(snapshot.toolGuidelines
-      ? { toolGuidelines: Object.fromEntries(Object.entries(snapshot.toolGuidelines).map(([key, value]) => [key, value.map(normalizeNewlines)])) }
-      : {}),
-    ...(snapshot.promptGuidelines ? { promptGuidelines: snapshot.promptGuidelines.map(normalizeNewlines) } : {}),
-  };
 }
 
 export async function capturePrompt(

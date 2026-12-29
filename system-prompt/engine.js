@@ -65,6 +65,39 @@ export function migrateConfig(/** @type {unknown} */ section) {
 
 export const estimateTokens = (/** @type {string} */ text) => Math.ceil(text.length / 3.5);
 
+export const normalizeNewlines = (/** @type {string} */ value) => value.replace(/\r\n?/g, "\n");
+export const singleLine = (/** @type {string} */ value) => value.replace(/[\r\n]/g, "");
+/** @template T @param {Record<string, T>} record @param {(value: T) => T} map @returns {Record<string, T>} */
+const mapRecord = (record, map) => Object.fromEntries(Object.entries(record).map(([key, value]) => [key, map(value)]));
+/** @template T @param {T[]} items @param {(item: T) => object} fields @returns {T[]} */
+const mapItems = (items, fields) => items.map((item) => ({ ...item, ...fields(item) }));
+/** Canonicalize every text surface exactly like the browser renderer. @param {PromptSnapshot} snapshot @returns {PromptSnapshot} */
+export function normalizePromptSnapshot(snapshot) {
+  return {
+    ...snapshot,
+    defaultPrompt: normalizeNewlines(snapshot.defaultPrompt),
+    variables: mapRecord(snapshot.variables, normalizeNewlines),
+    cwd: singleLine(snapshot.cwd),
+    model: singleLine(snapshot.model),
+    provider: singleLine(snapshot.provider),
+    sources: mapItems(snapshot.sources, (source) => ({
+      name: singleLine(source.name),
+      text: normalizeNewlines(source.text),
+      paths: source.paths.map(singleLine),
+    })),
+    files: mapItems(snapshot.files, (file) => ({ path: singleLine(file.path), content: normalizeNewlines(file.content) })),
+    skills: mapItems(snapshot.skills, (skill) => ({
+      name: singleLine(skill.name),
+      description: normalizeNewlines(skill.description),
+      filePath: singleLine(skill.filePath),
+    })),
+    tools: snapshot.tools.map(singleLine),
+    ...(snapshot.toolSnippets ? { toolSnippets: mapRecord(snapshot.toolSnippets, normalizeNewlines) } : {}),
+    ...(snapshot.toolGuidelines ? { toolGuidelines: mapRecord(snapshot.toolGuidelines, (value) => value.map(normalizeNewlines)) } : {}),
+    ...(snapshot.promptGuidelines ? { promptGuidelines: snapshot.promptGuidelines.map(normalizeNewlines) } : {}),
+  };
+}
+
 /** @param {string[]} tools @param {Record<string, string[]>} toolGuidelines @param {string[]} promptGuidelines */
 function buildRules(tools, toolGuidelines, promptGuidelines) {
   const rules = /** @type {string[]} */ ([]);
@@ -557,24 +590,6 @@ export class PromptDocumentModel {
     }
     this._draftText = nextText;
     this.noteDraftChange();
-  }
-
-  recordHistory(/** @type {PromptConfig} */ previous, /** @type {string} */ group) {
-    const now = this.clock();
-    const push = !group || group !== this.editGroup || now - this.editTime > 800;
-    const nextText = serializedValue(this._draft);
-    this._draftText = nextText;
-    this._commit(push ? previous : null, push ? serializedValue(previous) : "", group, nextText, now);
-  }
-
-  recordMutation(/** @type {PromptConfig} */ previous, /** @type {string} */ group) {
-    const now = this.clock();
-    const previousText = serializedValue(previous);
-    const nextText = serializedValue(this._draft);
-    if (previousText === nextText) return false;
-    const push = !group || group !== this.editGroup || now - this.editTime > 800;
-    this._commit(push ? previous : null, previousText, group, nextText, now);
-    return true;
   }
 
   mutate(/** @type {(config: PromptConfig) => void} */ update, /** @type {string} */ group = "") {

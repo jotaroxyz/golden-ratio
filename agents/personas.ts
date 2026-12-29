@@ -1,10 +1,18 @@
 import { readFile, readdir, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { homedir } from "node:os";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { THINKING_LEVEL_OPTIONS, isThinkingLevel } from "./model.ts";
 import { isRecord } from "../util.ts";
 import { reservedBashCommand } from "./capabilities.ts";
+
+export function resolveAgentsDirectory(value?: string): string {
+  if (!value) return join(getAgentDir(), "agents");
+  if (value === "~") return homedir();
+  if (/^~[\\/]/.test(value)) return resolve(homedir(), value.slice(2));
+  return isAbsolute(value) ? value : resolve(getAgentDir(), value);
+}
 
 export interface Capabilities {
   tools: string[] | null;

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { configPath, dataDir } from "./paths.ts";
+import { statSignature } from "./fs.ts";
+import { configPath } from "./paths.ts";
 import { readTextFile, readTextFileSync, withFileLock, withPathMutationQueue, writeJsonFile } from "./storage.ts";
 import type { AgentsConfig } from "./agents/index.ts";
 import type { FlexConfig } from "./flex/config.ts";
@@ -10,11 +10,11 @@ import type { QolConfig } from "./qol/config.ts";
 import type { SystemPromptSection } from "./system-prompt/config.ts";
 import { isRecord } from "./util.ts";
 
-export { configPath, dataDir };
+export { configPath };
 
 type Config = Record<string, unknown>;
 
-export interface ConfigSectionMap {
+interface ConfigSectionMap {
   agents: AgentsConfig;
   piutify: PiutifyConfig;
   qol: QolConfig;
@@ -22,7 +22,7 @@ export interface ConfigSectionMap {
   "system-prompt": SystemPromptSection;
 }
 
-export type ConfigSectionKey = keyof ConfigSectionMap;
+type ConfigSectionKey = keyof ConfigSectionMap;
 
 /** One owned slice of config.json: parse stored JSON into a typed value, and encode a typed value back. */
 export interface ConfigSection<T> {
@@ -72,15 +72,6 @@ interface SnapshotCache {
 
 let cache: SnapshotCache | undefined;
 
-function fileSignature(path: string): string | undefined {
-  try {
-    const info = statSync(path, { bigint: true });
-    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-}
-
 function parsedSection<K extends ConfigSectionKey>(
   snapshot: SnapshotCache,
   key: K,
@@ -100,7 +91,7 @@ function parsedSection<K extends ConfigSectionKey>(
 export function readSectionSnapshotSync<K extends ConfigSectionKey>(key: K) {
   const path = configPath();
   const schema = schemaFor(key);
-  const signature = fileSignature(path);
+  const signature = statSignature(path, true);
   if (cache && cache.path === path && cache.signature === signature) {
     return { value: parsedSection(cache, key, schema), stamp: cache.stamp };
   }

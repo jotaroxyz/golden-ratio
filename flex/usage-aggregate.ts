@@ -2,6 +2,7 @@ import { addCount, addTotals, emptyCount, emptyTotals, type UsageCount, type Usa
 import { dateKey, recentDateKeys } from "../format.ts";
 import { addModelMap, localizeUsageEvents, validLocalDate, type FileRecord, type HourBucket, type LocalizedUsage, type ModelUsage } from "./usage-parser.ts";
 import { buildSessionReview, isMeaningfulSession, type SessionReview, type SessionSummary } from "./session-stats.ts";
+import { emptyRecord, plainNestedRecord, plainRecord } from "./usage-shared.ts";
 
 export type ProjectUsage = UsageCount & { sessions: number; label: string };
 
@@ -54,11 +55,6 @@ type UsageWindow = {
 	projects: Record<string, ProjectUsage>;
 };
 
-const emptyRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
-const plainRecord = <T>(record: Record<string, T>): Record<string, T> =>
-	Object.fromEntries(Object.entries(record));
-const plainNestedRecord = <T>(record: Record<string, Record<string, T>>): Record<string, Record<string, T>> =>
-	Object.fromEntries(Object.entries(record).map(([key, nested]) => [key, plainRecord(nested)]));
 const plainHourRecord = (record: Record<string, Record<number, HourBucket>>): Record<string, Record<number, HourBucket>> =>
 	Object.fromEntries(
 		Object.entries(record).map(([key, hours]) => [key, Object.fromEntries(Object.entries(hours))]),

@@ -57,7 +57,7 @@ const labelOf = (path: NormalizedPath): string => {
   return label || "unknown";
 };
 
-export interface ProjectIdentity {
+interface ProjectIdentity {
   readonly key: string;
   readonly label: string;
 }

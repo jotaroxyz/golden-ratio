@@ -26,11 +26,11 @@ import {
 } from "@earendil-works/pi-tui";
 
 // Every private host detail piutify and qol depend on lives in this adapter.
-export const LAYOUT_NODE = Symbol.for("@earendil-works/pi-tui/layout-node");
+const LAYOUT_NODE = Symbol.for("@earendil-works/pi-tui/layout-node");
 
-export type LayoutNode = { type: string; gap?: number; entries?: readonly StackEntry[]; component?: Component };
+type LayoutNode = { type: string; gap?: number; entries?: readonly StackEntry[]; component?: Component };
 
-export function describe(component: Component): LayoutNode | undefined {
+function describe(component: Component): LayoutNode | undefined {
   const read = (component as Component & { [LAYOUT_NODE]?: () => LayoutNode })[LAYOUT_NODE];
   return typeof read === "function" ? read.call(component) : undefined;
 }
@@ -214,8 +214,6 @@ export function dockHost(tui: TUI) {
   return found ? { children: found.children, above: found.above, editor: found.editor } : undefined;
 }
 
-export type DockHost = NonNullable<ReturnType<typeof dockHost>>;
-
 /** Locate the native direct child that holds the active editor by identity, not child index. */
 export const dockEditorEntry = (tui: TUI, root: unknown): StackEntry | undefined => {
   let loaded = false;
@@ -257,8 +255,6 @@ export function dockSlots(tui: TUI) {
   if (document === editor || pending === editor) return undefined;
   return { editor, document, pending };
 }
-
-export type DockSlots = NonNullable<ReturnType<typeof dockSlots>>;
 
 interface LayoutCompressClaim {
   readonly descriptor: PropertyDescriptor;

@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { statSignature } from "../fs.ts";
 
 type CachedBranch = { directory: string; branch: string; signature: string };
 
@@ -17,15 +18,6 @@ function gitDir(start: string): string | undefined {
 	try {
 		const pointer = /^gitdir:\s*(.+)$/im.exec(readFileSync(path, "utf8"))?.[1];
 		return pointer ? resolve(start, pointer.trim()) : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function headSignature(path: string): string | undefined {
-	try {
-		const info = statSync(path, { bigint: true });
-		return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 	} catch {
 		return undefined;
 	}
@@ -50,7 +42,7 @@ export function gitBranch(cwd: string): string {
 		return "";
 	}
 	const headPath = join(directory, "HEAD");
-	const signature = headSignature(headPath);
+	const signature = statSignature(headPath);
 	if (!signature) {
 		branches.delete(key);
 		return "";

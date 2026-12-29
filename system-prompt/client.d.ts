@@ -1,13 +1,10 @@
-import type { EditorState, PromptConfig, PromptProfile, PromptSnapshot, RevisionSummary } from "./model.ts";
+import type { EditorState, PromptConfig, PromptProfile, PromptSnapshot } from "./model.ts";
 
 type Engine = typeof import("./engine.js");
 export type Composition = ReturnType<Engine["compose"]>;
 export type DocumentTask = "Load" | "Refresh" | "Save" | "Reload" | "Recovery";
 export type Task = DocumentTask | "Import" | "Copy" | "Variable" | "Export";
 export type Failure = { task: Task; message: string; retry: (() => unknown) | null };
-export type Dialog = { title: string; confirm?: string } & (
-  { value: string; message?: never } | { message: string; value?: never }
-);
 export type ElementOptions<Tag extends keyof HTMLElementTagNameMap> = Partial<HTMLElementTagNameMap[Tag]> & {
   attrs?: Record<string, string>;
   on?: Partial<{ [Event in keyof HTMLElementEventMap]: (event: HTMLElementEventMap[Event]) => unknown }>;
@@ -50,4 +47,4 @@ export interface Elements extends
     HTMLElement
   > {}
 export type ElementId = keyof Elements;
-export type { EditorState, PromptConfig, PromptProfile, PromptSnapshot, RevisionSummary };
+export type { EditorState, PromptConfig, PromptProfile, PromptSnapshot };

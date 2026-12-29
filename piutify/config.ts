@@ -40,7 +40,7 @@ export class PiutifyConfigStore {
 
   constructor(private readonly notifyError?: (error: unknown) => void) {}
 
-  /** Last validated snapshot for render and input hot paths; refreshed by get(), load(), updates, and the session cadence. */
+  /** Last validated snapshot for render and input hot paths; refreshed by get(), updates, and the session cadence. */
   cached = (): PiutifyConfig => this.value;
 
   private refresh(): void {
@@ -62,7 +62,6 @@ export class PiutifyConfigStore {
     return this.value;
   }
 
-  load(): Promise<void> { this.refresh(); return Promise.resolve(); }
   async set(patch: Partial<PiutifyConfig>): Promise<void> {
     this.value = await updateSection("piutify", patch);
     this.errorMessage = "";

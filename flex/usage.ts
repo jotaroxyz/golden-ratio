@@ -12,7 +12,7 @@ import { isMeaningfulSession } from "./session-stats.ts";
 const CACHE_VERSION = 12;
 
 type Cache = { version: typeof CACHE_VERSION; files: Record<string, FileRecord> };
-type Scan = { records: Record<string, FileRecord>; sessions: number; changed: boolean; scannedAt: number; scanSeq: number; fingerprint: string };
+type Scan = { records: Record<string, FileRecord>; sessions: number; scannedAt: number; scanSeq: number; fingerprint: string };
 type RunningScan = { epoch: number; promise: Promise<Scan> };
 type FullSnapshot = {
 	day: string;
@@ -36,7 +36,7 @@ type CacheRead = {
 	diskStale: boolean;
 };
 
-export type UsageStoreOptions = {
+type UsageStoreOptions = {
 	dirs: () => string[];
 	cachePath: string;
 	maxAgeMs?: number;
@@ -200,7 +200,7 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 			if (isOwner(epoch)) state.scannedAt = scannedAt;
 		}
 		const sessions = Object.values(records).filter((record) => !record.empty && isMeaningfulSession(record.session)).length;
-		return { records, sessions, changed, scannedAt, scanSeq, fingerprint: fingerprintOf(records) };
+		return { records, sessions, scannedAt, scanSeq, fingerprint: fingerprintOf(records) };
 	};
 
 	const scan = (): Promise<Scan> => {

@@ -87,14 +87,17 @@ export function createTerminalStripper(options: TerminalStripperOptions = {}): T
   };
 }
 
+const strip = (value: string, options?: TerminalStripperOptions): string => {
+  const stripper = createTerminalStripper(options);
+  return stripper.push(value) + stripper.flush();
+};
+
 const LINE_CONTROLS = /\r\n|[\x00-\x1f\x7f]/g;
 const LINE_WHITESPACE = /[\x00-\x1f\x7f\s]+/g;
 
 /** Remove terminal sequences, C1/bidi controls and C0/DEL, normalizing line endings while preserving tabs. */
 export function stripTerminalControls(value: string): string {
-  if (PRINTABLE_ASCII.test(value)) return value;
-  const stripper = createTerminalStripper();
-  return (stripper.push(value) + stripper.flush()).replace(/\r\n?/g, "\n");
+  return PRINTABLE_ASCII.test(value) ? value : strip(value).replace(/\r\n?/g, "\n");
 }
 
 /** Multi-line terminal output safe to render: controls removed, line breaks preserved. */
@@ -102,23 +105,19 @@ export function sanitizeTerminal(value: unknown, tabWidth = 3): string {
   if (typeof value !== "string") return "";
   if (PRINTABLE_ASCII.test(value)) return value;
   const tabs = " ".repeat(Math.max(0, tabWidth));
-  const stripper = createTerminalStripper();
-  return (stripper.push(value) + stripper.flush())
-    .replace(/\r\n?|\t/g, (match) => match === "\t" ? tabs : "\n");
+  return strip(value).replace(/\r\n?|\t/g, (match) => match === "\t" ? tabs : "\n");
 }
 
 /** Single-row display text: controls become spaces without collapsing content spacing. */
 export function terminalLine(value: unknown): string {
   if (typeof value !== "string") return "";
   if (PRINTABLE_ASCII.test(value)) return value;
-  const stripper = createTerminalStripper({ preserveControls: true });
-  return (stripper.push(value) + stripper.flush()).replace(LINE_CONTROLS, " ");
+  return strip(value, { preserveControls: true }).replace(LINE_CONTROLS, " ");
 }
 
 /** Compact single-line label for headers, paths and subjects. */
 export function singleLine(value: unknown): string {
   if (typeof value !== "string") return "";
   if (PRINTABLE_ASCII.test(value)) return value.replace(/\s+/g, " ").trim();
-  const stripper = createTerminalStripper({ preserveControls: true });
-  return (stripper.push(value) + stripper.flush()).replace(LINE_WHITESPACE, " ").trim();
+  return strip(value, { preserveControls: true }).replace(LINE_WHITESPACE, " ").trim();
 }

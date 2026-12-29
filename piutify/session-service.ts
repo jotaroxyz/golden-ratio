@@ -63,12 +63,12 @@ export function footerShimmer(text: string, theme: Theme, frame: number): string
   return output;
 }
 
-export interface ActionOptions {
+interface ActionOptions {
   /** Called once a preview has rendered, so the session controller can acknowledge it. */
   onViewed?: (session: SidebarSession) => void;
 }
 
-export interface PiutifyActionDeps {
+interface PiutifyActionDeps {
   pi: ExtensionAPI;
   projects: SidebarProjects;
   session: SessionGuard;

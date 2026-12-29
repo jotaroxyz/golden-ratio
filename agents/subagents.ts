@@ -1,7 +1,6 @@
 import {
   existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, statSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
@@ -21,13 +20,12 @@ import {
 import { usePromptPipeline } from "../prompt.ts";
 import { isRecord } from "../util.ts";
 import { singleLine } from "../tui/text.ts";
-import { parsePersona, type Capabilities, type Persona } from "./personas.ts";
+import { parsePersona, resolveAgentsDirectory, type Capabilities, type Persona } from "./personas.ts";
 import { isThinkingLevel, modelReference, resolveModel, type ChatModel } from "./model.ts";
 import { isOwnExtension, personaToolSelection, subagentComposition, type SubagentComposition } from "./policy.ts";
 
 export { CHILD_STATE };
 export { wrapChildBash } from "./policy.ts";
-export type { ChildState };
 export interface Child extends ChildState {
   manager: SessionManager;
   session?: AgentSession;
@@ -55,7 +53,7 @@ export interface ChildResult {
   extensionErrors?: string[];
 }
 
-export interface Task {
+interface Task {
   id: string;
   persona?: string;
   task?: string;
@@ -208,17 +206,6 @@ function notifyParent(ctx: ExtensionContext, message: string, type: "warning" | 
   }
 }
 
-function agentsDirectory(): string {
-  let directory: string | undefined;
-  try {
-    directory = readSectionSnapshotSync("agents").value.directory;
-  } catch { /* The config section may not be registered in isolated unit tests. */ }
-  if (!directory) return join(getAgentDir(), "agents");
-  if (directory === "~") return homedir();
-  if (/^~[\\/]/.test(directory)) return resolve(homedir(), directory.slice(2));
-  return isAbsolute(directory) ? directory : resolve(getAgentDir(), directory);
-}
-
 interface ChildPersonaCatalog {
   personas: Map<string, Persona>;
   errors: Map<string, string>;
@@ -226,7 +213,8 @@ interface ChildPersonaCatalog {
 }
 
 function installedChildPersonas(): ChildPersonaCatalog {
-  const directory = agentsDirectory();
+  const configured = attempt(() => readSectionSnapshotSync("agents").value.directory); /* The config section may not be registered in isolated unit tests. */
+  const directory = resolveAgentsDirectory(configured);
   let entries;
   try {
     entries = readdirSync(directory, { withFileTypes: true });
@@ -449,21 +437,20 @@ function isAssistantPart(part: unknown): part is AssistantPart {
   return false;
 }
 
+function assistantContents(message: unknown): unknown[] {
+  return isRecord(message) && Array.isArray(message.content) ? message.content : [];
+}
+
 function assistantOutput(message: unknown): string {
-  if (!isRecord(message) || !Array.isArray(message.content)) return "";
   const texts: string[] = [];
-  for (const part of message.content) {
+  for (const part of assistantContents(message)) {
     if (isAssistantPart(part) && part.type === "text") texts.push(part.text);
   }
   return texts.join("\n");
 }
 
 function assistantHasToolCall(message: unknown): boolean {
-  if (!isRecord(message) || !Array.isArray(message.content)) return false;
-  for (const part of message.content) {
-    if (isAssistantPart(part) && part.type === "toolCall") return true;
-  }
-  return false;
+  return assistantContents(message).some((part) => isAssistantPart(part) && part.type === "toolCall");
 }
 
 function waitForRetry(delayMs: number, signal: AbortSignal, closing: () => boolean): Promise<boolean> {

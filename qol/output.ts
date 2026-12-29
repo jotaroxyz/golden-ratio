@@ -1,7 +1,7 @@
 import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import { createTerminalStripper } from "../tui/text.ts";
 
-export const SHELL_OUTPUT_IDLE_MS = 50;
+const SHELL_OUTPUT_IDLE_MS = 50;
 
 /** Split streamed text into lines, optionally treating carriage returns as terminal overwrites. */
 function createLineStream(

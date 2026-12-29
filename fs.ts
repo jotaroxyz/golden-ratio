@@ -7,11 +7,21 @@ import { hostname } from "node:os";
 import { dirname } from "node:path";
 
 const ensuredDirectories = new Set<string>();
-const isCode = (error: unknown, code: string): boolean => (error as NodeJS.ErrnoException).code === code;
+export const isCode = (error: unknown, code: string): boolean => (error as NodeJS.ErrnoException).code === code;
+export const isMissing = (error: unknown): boolean => isCode(error, "ENOENT") || isCode(error, "ENOTDIR");
 const unsupportedSyncCodes = new Set(["EINVAL", "ENOTSUP", "EISDIR", "EPERM", "EACCES", "EBADF", "ENOSYS", "EROFS"]);
 const isUnsupportedSync = (error: unknown): boolean => {
   const code = (error as NodeJS.ErrnoException).code;
   return code !== undefined && unsupportedSyncCodes.has(code);
+};
+export const statSignature = (path: string, rethrow = false): string | undefined => {
+  try {
+    const info = statSync(path, { bigint: true });
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch (error) {
+    if (rethrow && !isCode(error, "ENOENT")) throw error;
+    return undefined;
+  }
 };
 
 async function ensureDirectory(directory: string): Promise<void> {
@@ -219,10 +229,6 @@ export function processState(pid: number, identity?: string): ProcessState {
   if (parsed.host !== undefined && parsed.host === environment.host
     && parsed.boot !== "-" && environment.boot !== "-" && parsed.boot !== environment.boot) return "dead";
   return "unverifiable";
-}
-
-export function isProcessAlive(pid: number, identity?: string): boolean {
-  return processState(pid, identity) !== "dead";
 }
 
 let selfIdentity: string | undefined;

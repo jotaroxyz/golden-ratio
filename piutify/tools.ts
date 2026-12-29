@@ -20,20 +20,23 @@ interface PreviewDrawState { body?: PreviewBodyCache }
 const sameKey = (left: readonly unknown[], right: readonly unknown[]): boolean =>
   left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
 
-const builtinNames = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
 type RendererSlot = "renderCall" | "renderResult";
+const nativeFactories: Record<string, (cwd: string) => { renderCall?: { toString(): string }; renderResult?: { toString(): string } }> = {
+  read: createReadToolDefinition,
+  bash: createBashToolDefinition,
+  powershell: createPowerShellToolDefinition,
+  edit: createEditToolDefinition,
+  write: createWriteToolDefinition,
+  grep: createGrepToolDefinition,
+  find: createFindToolDefinition,
+  ls: createLsToolDefinition,
+};
+const isBuiltin = (name: string): boolean => Object.hasOwn(nativeFactories, name);
 const nativeSources = new Map<string, Partial<Record<RendererSlot, string>>>();
 const nativeSource = (name: string, slot: RendererSlot): string => {
   let sources = nativeSources.get(name);
   if (!sources) {
-    const definition = name === "read" ? createReadToolDefinition("")
-      : name === "bash" ? createBashToolDefinition("")
-        : name === "powershell" ? createPowerShellToolDefinition("")
-          : name === "edit" ? createEditToolDefinition("")
-            : name === "write" ? createWriteToolDefinition("")
-              : name === "grep" ? createGrepToolDefinition("")
-                : name === "find" ? createFindToolDefinition("")
-                  : name === "ls" ? createLsToolDefinition("") : undefined;
+    const definition = isBuiltin(name) ? nativeFactories[name]!("") : undefined;
     sources = {
       renderCall: definition?.renderCall?.toString() ?? "",
       renderResult: definition?.renderResult?.toString() ?? "",
@@ -44,7 +47,7 @@ const nativeSource = (name: string, slot: RendererSlot): string => {
 };
 const isShell = (name: string): boolean => name === "bash" || name === "powershell";
 const usesNativeBuiltinRenderer = (name: string, slot: RendererSlot, downstream: ToolRenderers | undefined): boolean => {
-  if (!builtinNames.has(name) || isShell(name)) return false;
+  if (!isBuiltin(name) || isShell(name)) return false;
   const renderer = downstream?.[slot];
   return typeof renderer === "function" && nativeSource(name, slot) === renderer.toString();
 };
@@ -112,7 +115,7 @@ const firstText = (...values: unknown[]): string => {
 
 const subject = (name: string, args: unknown): string => {
   const path = firstText(field(args, "path"), field(args, "file_path"));
-  if (!builtinNames.has(name)) return firstText(field(args, "command"), path, field(args, "query"), field(args, "pattern"), field(args, "action"));
+  if (!isBuiltin(name)) return firstText(field(args, "command"), path, field(args, "query"), field(args, "pattern"), field(args, "action"));
   if (isShell(name)) return firstText(field(args, "command"), field(args, "cmd"), field(args, "script")) || "…";
   const query = firstText(field(args, "pattern"), field(args, "query")) || "…";
   return name === "grep" || name === "find" ? query + (path ? ` in ${path}` : "") : path || (name === "ls" ? "." : "…");
@@ -328,7 +331,7 @@ export function registerToolReceipts(pi: ExtensionAPI, enabled: () => boolean): 
       : isShell(name)
         ? (result) => new Text(sanitizeTerminal(textOutput(result)), 0, 0)
         : undefined;
-    const builtin = builtinNames.has(name);
+    const builtin = isBuiltin(name);
     const nativeCall = usesNativeBuiltinRenderer(name, "renderCall", downstream);
     const nativeResult = usesNativeBuiltinRenderer(name, "renderResult", downstream);
     const editCount = (context: RenderContext): string | undefined =>

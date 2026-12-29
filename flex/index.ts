@@ -9,7 +9,7 @@ export default function flex(pi: ExtensionAPI): void {
 	installFlex(createSessionRuntime(pi));
 }
 
-export function installFlex(runtime: SessionRuntime): void {
+function installFlex(runtime: SessionRuntime): void {
 	const { pi, facts, scope } = runtime;
 	const errors = new ErrorReporter((message) => {
 		try {

@@ -1,7 +1,7 @@
 // @ts-check
 /** @import { Elements, ElementId, PromptConfig, PromptProfile, PromptSnapshot, EditorState, Composition, Task, DocumentTask, Failure } from './client.js' */
 /** @import { PromptBlock, PromptDocument } from './model.ts' */
-import { compose, diffLines, DocumentOperations, estimateTokens, highlight, nextFailureSequence, parseConfig, parseProfile, PromptDocumentModel, RequestError, resolveBlocks } from "./engine.js";
+import { compose, diffLines, DocumentOperations, estimateTokens, highlight, nextFailureSequence, normalizeNewlines, normalizePromptSnapshot, parseConfig, parseProfile, PromptDocumentModel, RequestError, resolveBlocks, singleLine } from "./engine.js";
 
 const win = window;
 const fragment = new win.URLSearchParams(win.location.hash.replace(/^#/, ""));
@@ -19,8 +19,6 @@ const byId = (id) => /** @type {Elements[Id]} */ (win.document.getElementById(id
 const listen = (id, event, handler) => byId(id).addEventListener(event, /** @type {EventListener} */ (handler));
 const copyValue = (/** @type {any} */ value) => win.structuredClone(value);
 const serialized = (/** @type {unknown} */ value) => JSON.stringify(value);
-const normalizeNewlines = (/** @type {string} */ value) => value.replace(/\r\n?/g, "\n");
-const singleLine = (/** @type {string} */ value) => value.replace(/[\r\n]/g, "");
 const controlCharacters = /[\x00-\x1f\x7f]/;
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -61,19 +59,8 @@ const normalizeProfile = (profile) => ({ ...profile, name: singleLine(profile.na
 	disabledTools: [...(profile.disabledTools ?? [])] });
 /** @param {PromptConfig} config @returns {PromptConfig} */
 const normalizeConfig = (config) => ({ ...config, profiles: config.profiles.map(normalizeProfile) });
-/** @param {PromptSnapshot} snapshot @returns {PromptSnapshot} */
-const normalizeSnapshot = (snapshot) => ({ ...snapshot, defaultPrompt: normalizeNewlines(snapshot.defaultPrompt),
-	variables: Object.fromEntries(Object.entries(snapshot.variables).map(([key, value]) => [key, normalizeNewlines(value)])),
-	cwd: singleLine(snapshot.cwd), model: singleLine(snapshot.model), provider: singleLine(snapshot.provider),
-	sources: snapshot.sources.map((source) => ({ ...source, name: singleLine(source.name), text: normalizeNewlines(source.text), paths: source.paths.map(singleLine) })),
-	files: snapshot.files.map((file) => ({ ...file, path: singleLine(file.path), content: normalizeNewlines(file.content) })),
-	skills: snapshot.skills.map((skill) => ({ ...skill, name: singleLine(skill.name), description: normalizeNewlines(skill.description), filePath: singleLine(skill.filePath) })),
-	tools: snapshot.tools.map(singleLine),
-	...(snapshot.toolSnippets ? { toolSnippets: Object.fromEntries(Object.entries(snapshot.toolSnippets).map(([key, value]) => [key, normalizeNewlines(value)])) } : {}),
-	...(snapshot.toolGuidelines ? { toolGuidelines: Object.fromEntries(Object.entries(snapshot.toolGuidelines).map(([key, value]) => [key, value.map(normalizeNewlines)])) } : {}),
-	...(snapshot.promptGuidelines ? { promptGuidelines: snapshot.promptGuidelines.map(normalizeNewlines) } : {}) });
 /** @param {EditorState} state @returns {EditorState} */
-const normalizeState = (state) => ({ ...state, config: normalizeConfig(state.config), snapshot: normalizeSnapshot(state.snapshot) });
+const normalizeState = (state) => ({ ...state, config: normalizeConfig(state.config), snapshot: normalizePromptSnapshot(state.snapshot) });
 /** @param {PromptDocument} document @returns {PromptDocument} */
 const normalizeDocument = (document) => ({ ...document, config: normalizeConfig(document.config) });
 
@@ -156,7 +143,7 @@ function cloneProfile(profile, name = profile.name) {
 }
 
 /** @param {string} text @param {string} filename @param {PromptSnapshot} native @returns {PromptProfile[]} */
-export function importedProfiles(text, filename, native) {
+function importedProfiles(text, filename, native) {
 	const normalized = normalizeNewlines(text);
 	if (/\.(?:md|markdown|txt)$/i.test(filename)) {
 		const name = singleLine(filename.replace(/\.[^.]+$/, "")).trim();
@@ -276,7 +263,7 @@ const transport = {
 		normalizeConfig(validated(await request(`/api/history?id=${encodeURIComponent(id)}`).then((result) => isObject(result) ? result.config : null), validConfig, "invalid revision response")),
 };
 export const model = new PromptDocumentModel();
-export const ops = new DocumentOperations({ model, transport, describeError: (error) => redact(error instanceof Error ? error.message : error), onChange: () => render() });
+const ops = new DocumentOperations({ model, transport, describeError: (error) => redact(error instanceof Error ? error.message : error), onChange: () => render() });
 
 /** @type {Map<Task, Failure & { seq: number }>} */
 const taskFailures = new Map();

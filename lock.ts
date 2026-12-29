@@ -8,7 +8,7 @@ import {
   readdir as readdirAsync, rename as renameAsync, rm as rmAsync, rmdir as rmdirAsync, unlink as unlinkAsync,
 } from "node:fs/promises";
 import { join } from "node:path";
-import { processIdentity, processState } from "./fs.ts";
+import { isCode, isMissing, processIdentity, processState } from "./fs.ts";
 
 /**
  * One ownership-safe lock algorithm shared by every lock in the bundle: a lock file holds a
@@ -36,7 +36,6 @@ interface Ownership {
 
 const ownership = new Map<string, Map<string, Ownership>>();
 const tempSibling = (path: string): string => `${path}.${process.pid}.${randomUUID()}.tmp`;
-const isCode = (error: unknown, code: string): boolean => (error as NodeJS.ErrnoException).code === code;
 
 interface LockFile {
   readonly dev: number;
@@ -76,11 +75,6 @@ async function readLockFileAsync(path: string): Promise<LockFile | undefined> {
   } finally {
     await handle.close();
   }
-}
-
-export function lockOwner(content: string): number | undefined {
-  const parsed = Number(content.trim().split(":", 1)[0]);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 interface ParsedToken {
@@ -489,7 +483,7 @@ function guardPathExists(directory: string): boolean {
     lstatSync(directory);
     return true;
   } catch (error) {
-    return !isCode(error, "ENOENT") && !isCode(error, "ENOTDIR");
+    return !isMissing(error);
   }
 }
 
@@ -498,7 +492,7 @@ async function guardPathExistsAsync(directory: string): Promise<boolean> {
     await lstatAsync(directory);
     return true;
   } catch (error) {
-    return !isCode(error, "ENOENT") && !isCode(error, "ENOTDIR");
+    return !isMissing(error);
   }
 }
 
@@ -563,7 +557,7 @@ function readGuardEntry(path: string): GuardEntry | undefined {
   try {
     info = lstatSync(path);
   } catch (error) {
-    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return undefined;
+    if (isMissing(error)) return undefined;
     throw error;
   }
   if (!info.isFile()) return undefined;
@@ -588,7 +582,7 @@ async function readGuardEntryAsync(path: string): Promise<GuardEntry | undefined
   try {
     info = await lstatAsync(path);
   } catch (error) {
-    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return undefined;
+    if (isMissing(error)) return undefined;
     throw error;
   }
   if (!info.isFile()) return undefined;
@@ -637,7 +631,7 @@ function inspectGuard(directory: string): "gone" | "busy" {
   try {
     info = lstatSync(directory);
   } catch (error) {
-    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return "gone";
+    if (isMissing(error)) return "gone";
     throw error;
   }
   if (!info.isDirectory()) {
@@ -652,7 +646,7 @@ function inspectGuard(directory: string): "gone" | "busy" {
   try {
     names = readdirSync(directory);
   } catch (error) {
-    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return "gone";
+    if (isMissing(error)) return "gone";
     throw error;
   }
   if (names.length === 0) return removeEmptyGuard(directory);
@@ -664,7 +658,7 @@ function inspectGuard(directory: string): "gone" | "busy" {
     try {
       rmSync(join(directory, name), { recursive: true, force: true });
     } catch (error) {
-      if (!isCode(error, "ENOENT") && !isCode(error, "ENOTDIR")) return "busy";
+      if (!isMissing(error)) return "busy";
     }
   }
   return removeEmptyGuard(directory);
@@ -675,7 +669,7 @@ async function inspectGuardAsync(directory: string): Promise<"gone" | "busy"> {
   try {
     info = await lstatAsync(directory);
   } catch (error) {
-    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return "gone";
+    if (isMissing(error)) return "gone";
     throw error;
   }
   if (!info.isDirectory()) {
@@ -690,7 +684,7 @@ async function inspectGuardAsync(directory: string): Promise<"gone" | "busy"> {
   try {
     names = await readdirAsync(directory);
   } catch (error) {
-    if (isCode(error, "ENOENT") || isCode(error, "ENOTDIR")) return "gone";
+    if (isMissing(error)) return "gone";
     throw error;
   }
   if (names.length === 0) return removeEmptyGuardAsync(directory);
@@ -702,7 +696,7 @@ async function inspectGuardAsync(directory: string): Promise<"gone" | "busy"> {
     try {
       await rmAsync(join(directory, name), { recursive: true, force: true });
     } catch (error) {
-      if (!isCode(error, "ENOENT") && !isCode(error, "ENOTDIR")) return "busy";
+      if (!isMissing(error)) return "busy";
     }
   }
   return removeEmptyGuardAsync(directory);

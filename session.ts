@@ -1,9 +1,10 @@
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import type { Persona } from "./agents/personas.ts";
 import { isThinkingLevel } from "./agents/model.ts";
+import { statSignature } from "./fs.ts";
 import { isRecord } from "./util.ts";
 
 export type UsageValues = {
@@ -87,11 +88,6 @@ export const messageOf = (entry: unknown, role?: string): Record<string, unknown
     ? entry.message as unknown as Record<string, unknown>
     : undefined;
 
-export const compactionOf = (entry: unknown): { summary: string; tokensBefore: number } | undefined =>
-  isRecord(entry) && entry.type === "compaction"
-    ? { summary: typeof entry.summary === "string" ? entry.summary : "", tokensBefore: typeof entry.tokensBefore === "number" ? entry.tokensBefore : 0 }
-    : undefined;
-
 export const customEntryOf = (entry: unknown, customType?: string): { customType: string; data: unknown } | undefined =>
   isRecord(entry) && entry.type === "custom" && typeof entry.customType === "string" && (customType === undefined || entry.customType === customType)
     ? { customType: entry.customType, data: entry.data }
@@ -166,15 +162,6 @@ export function sessionBufferHeader(buf: Buffer): { header?: SessionHeader; entr
 type ForkOrigin = { ids: ReadonlySet<string>; signatures: ReadonlySet<string> };
 const forkOrigins = new Map<string, { signature: string; origin: ForkOrigin | undefined }>();
 
-const forkFileSignature = (path: string): string | undefined => {
-  try {
-    const info = statSync(path, { bigint: true });
-    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
-  } catch {
-    return undefined;
-  }
-};
-
 const entrySignature = (entry: unknown): string | undefined => {
   try {
     return JSON.stringify(entry);
@@ -186,7 +173,7 @@ const entrySignature = (entry: unknown): string | undefined => {
 const forkOriginAt = (header: SessionHeader): ForkOrigin | undefined => {
   if (!header.parentSession) return undefined;
   const parentPath = isAbsolute(header.parentSession) ? resolve(header.parentSession) : resolve(process.cwd(), header.parentSession);
-  const signature = forkFileSignature(parentPath);
+  const signature = statSignature(parentPath);
   if (signature === undefined) return undefined;
   const cached = forkOrigins.get(parentPath);
   if (cached?.signature === signature) return cached.origin;

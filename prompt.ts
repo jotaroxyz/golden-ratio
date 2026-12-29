@@ -107,8 +107,6 @@ export function assemblePromptInputs(pi: ExtensionAPI, options: BuildSystemPromp
   };
 }
 
-export type AssemblyResult = ReturnType<typeof assemblePromptInputs>;
-
 /** The only place active tools are pushed to the host. */
 function applyActiveTools(pi: ExtensionAPI, tools: readonly string[] | undefined): void {
   if (tools === undefined) return;

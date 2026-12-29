@@ -1,8 +1,6 @@
-import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
-  getAgentDir, truncateHead,
+  truncateHead,
   type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -14,7 +12,7 @@ import { contributeSettings } from "../settings.ts";
 import { isRecord, sameTools } from "../util.ts";
 import { PERSONA_STATE, isPersonaState, lastCustomEntryData, type PersonaState } from "../session.ts";
 import { sanitizeTerminal, singleLine } from "../tui/text.ts";
-import { childPersonas, loadPersonas, mainPersonas, type Capabilities, type Persona } from "./personas.ts";
+import { childPersonas, loadPersonas, mainPersonas, resolveAgentsDirectory, type Capabilities, type Persona } from "./personas.ts";
 import { THINKING_LEVEL_OPTIONS, modelReference, resolveModel, type ChatModel } from "./model.ts";
 import { autoResumeEnabled } from "../qol/auto-resume.ts";
 import { guardPersonaToolCall } from "./policy.ts";
@@ -94,14 +92,6 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
   function notifyError(ctx: ExtensionContext, error: unknown): void {
     const message = singleLine(String(error));
     if (message) ctx.ui.notify(message, "error");
-  }
-
-  function directory() {
-    const value = config.directory;
-    if (!value) return join(getAgentDir(), "agents");
-    if (value === "~") return homedir();
-    if (/^~[\\/]/.test(value)) return resolve(homedir(), value.slice(2));
-    return isAbsolute(value) ? value : resolve(getAgentDir(), value);
   }
 
   const findMain = (name?: string) => (name ? personas.find((candidate) => candidate.name === name && candidate.mode !== "subagent") : undefined);
@@ -241,7 +231,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
 
   async function refreshCatalog(ctx: ExtensionContext): Promise<void> {
     try {
-      const loaded = await loadPersonas(directory());
+      const loaded = await loadPersonas(resolveAgentsDirectory(config.directory));
       personas = loaded.personas;
       availablePersonas = childPersonas(personas);
       for (const error of loaded.errors) notifyError(ctx, error);
@@ -353,7 +343,7 @@ export function installAgents(pi: ExtensionAPI, pipeline: PromptPipeline): void 
     {
       id: "agents.directory", label: "agent-files directory",
       async open(ctx) {
-        const value = await ctx.ui.input("agent-files directory", directory());
+        const value = await ctx.ui.input("agent-files directory", resolveAgentsDirectory(config.directory));
         if (value === undefined) return;
         config = await updateSection("agents", { directory: value.trim() || undefined });
         await discover(ctx);

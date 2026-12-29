@@ -14,7 +14,7 @@ const WEEKDAY_ORDER = /** @type {readonly (readonly [number, string])[]} */ ([[1
 const pad2 = (n) => String(n).padStart(2, "0");
 
 /** @param {{ env: FlexEnv; store: Store; ui: Ui; renderModels: (animate: boolean) => void }} ctx */
-export function createCharts(ctx) {
+function createCharts(ctx) {
 	const { env, store, ui } = ctx;
 	const { $, el, node, reducedMotion, syncInk, updateHero, periodCard, paintPeriod, recCards, flush } = ui;
 
@@ -29,7 +29,7 @@ export function createCharts(ctx) {
 	let barDefaultIdx = 0;
 	/** @type {CumulativeState | null} */
 	let cumulative = null;
-	/** @type {{ scroll: HTMLElement; cellBox: HTMLElement; dates: string[]; days: ReadoutPoint[]; slotDays: number[]; cellNodes: (HTMLElement | null)[]; totals: number[]; costs: number[]; maxVal: number; activeDay: number } | null} */
+	/** @type {{ scroll: HTMLElement; dates: string[]; days: ReadoutPoint[]; slotDays: number[]; cellNodes: (HTMLElement | null)[]; totals: number[]; costs: number[]; maxVal: number; activeDay: number } | null} */
 	let heatmapView = null;
 	/** @type {HTMLElement | null} */
 	let heatmapScale = null;
@@ -706,7 +706,7 @@ export function createCharts(ctx) {
 			scroll.append(layout);
 			wrap.append(scroll);
 			const created = {
-				scroll, cellBox, dates: days.map((day) => day.date), days, slotDays, cellNodes, totals, costs, maxVal,
+				scroll, dates: days.map((day) => day.date), days, slotDays, cellNodes, totals, costs, maxVal,
 				activeDay: days.length - 1,
 			};
 			/** @param {HTMLElement | null} sq @returns {ReadoutPoint | null} */
@@ -846,8 +846,8 @@ export function createCharts(ctx) {
 		const [shouldAnimate, firstBuild] = [animate && !reducedMotion.matches, !wrap.querySelector(".rhythm-grid")];
 		const [defaultHour, defaultRow] = [peakHour, Math.max(0, WEEKDAY_ORDER.findIndex(([idx]) => idx === peakDayIdx))];
 		const [previousHourDefault, previousRowDefault] = [rhythmHourDefault, rhythmRowDefault];
-		if (firstBuild || rhythmHourIdx === previousHourDefault || rhythmHourIdx < 0) rhythmHourIdx = defaultHour;
-		if (firstBuild || rhythmRowIdx === previousRowDefault || rhythmRowIdx < 0) rhythmRowIdx = defaultRow;
+		if (firstBuild || rhythmHourIdx === previousHourDefault) rhythmHourIdx = defaultHour;
+		if (firstBuild || rhythmRowIdx === previousRowDefault) rhythmRowIdx = defaultRow;
 		rhythmHourDefault = defaultHour;
 		rhythmRowDefault = defaultRow;
 		/** @param {HTMLElement} item @param {"hour" | "row"} group @param {number} index */

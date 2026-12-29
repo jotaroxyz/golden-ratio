@@ -14,7 +14,7 @@ import type { PromptConfig, PromptDocument } from "./model.ts";
 
 export class ConfigError extends HttpError {}
 
-export type StoredRevision = { id: string; at: string; name: string; config: PromptConfig };
+type StoredRevision = { id: string; at: string; name: string; config: PromptConfig };
 export type SystemPromptSection = { config: PromptConfig };
 
 const HISTORY_KEY = "system-prompt-history";
@@ -31,7 +31,7 @@ const validated = (read: (value: unknown) => PromptConfig, value: unknown): Prom
   }
 };
 
-export const parseConfig = (value: unknown): PromptConfig => validated(decodeConfig, value);
+const parseConfig = (value: unknown): PromptConfig => validated(decodeConfig, value);
 const migrate = (value: unknown): PromptConfig => validated(migrateConfig, value);
 
 const revisionOf = (config: PromptConfig) => createHash("sha256").update(JSON.stringify(config)).digest("hex");
@@ -63,7 +63,7 @@ const documentOf = (config: PromptConfig, history: StoredRevision[], revision = 
 const storedPromptConfig = (section: unknown): unknown =>
   isRecord(section) && Object.hasOwn(section, "config") ? section.config : section ?? {};
 
-export const systemPromptConfigSchema: ConfigSection<SystemPromptSection> = {
+const systemPromptConfigSchema: ConfigSection<SystemPromptSection> = {
   parse: (section) => ({ config: migrate(storedPromptConfig(section)) }),
   serialize: ({ config }) => ({ ...config }),
 };

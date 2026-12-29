@@ -111,13 +111,13 @@ export function readBody(req: IncomingMessage, limit = BODY_LIMIT): Promise<unkn
   });
 }
 
-export type PageAsset = { body: string; type: string };
+type PageAsset = { body: string; type: string };
 
-export type PageAssetInput =
+type PageAssetInput =
   | { url: string; file: string }
   | { url: string; body: string; type: string };
 
-export type PageBundle = {
+type PageBundle = {
   html: string;
   assets: ReadonlyMap<string, PageAsset>;
 };
@@ -591,14 +591,14 @@ export function buildPage(options: { html: string; assets: readonly PageAssetInp
   return { html, assets };
 }
 
-export type LoopbackAuthOptions = {
+type LoopbackAuthOptions = {
   /** GET/HEAD paths served without authentication (the static page shell). */
   publicPaths?: readonly string[];
   /** Explicit static assets served under /assets/. */
   assets?: ReadonlyMap<string, PageAsset>;
 };
 
-export function withLoopbackAuth(
+function withLoopbackAuth(
   token: string,
   touch: () => void,
   handle: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void>,
@@ -652,7 +652,7 @@ export function withLoopbackAuth(
 
 export type PanelRoute = (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void> | void;
 
-export interface LoopbackPanelOptions {
+interface LoopbackPanelOptions {
   page: PageBundle;
   publicPaths: readonly string[]; // GET/HEAD paths served without authentication.
   routes: Record<string, PanelRoute>; // Handlers keyed by "METHOD /path".
@@ -812,7 +812,7 @@ export async function listenPanel(options: LoopbackPanelOptions) {
   };
 }
 
-export function listenLoopback(server: Server): Promise<number> {
+function listenLoopback(server: Server): Promise<number> {
   return new Promise((resolvePromise, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {

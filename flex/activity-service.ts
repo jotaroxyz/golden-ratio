@@ -15,6 +15,7 @@ import { addTotals, emptyTotals, transcriptTotals, type SessionHeader, type Usag
 import { listSessionFiles, mapConcurrent, READ_CONCURRENCY, sameSessionRevision, type SessionRevision } from "./sessions.ts";
 import { createUsageStore, type UsageStore } from "./usage.ts";
 import { parseSessionFile } from "./usage-parser.ts";
+import { revisionFields } from "./usage-shared.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 import { buildVariables, type VariableContext } from "./variables.ts";
 import { buildWidgetPayload, widgetLocalUrl, startWidgetServer, type WidgetServer } from "./widget.ts";
@@ -76,13 +77,13 @@ const sameUsageTotals = (left: UsageTotals | undefined, right: UsageTotals | und
 		&& left.cacheWrite === right.cacheWrite && left.reasoning === right.reasoning && left.total === right.total
 		&& left.cost === right.cost && left.messages === right.messages);
 
-export interface FlexCoordinatorDeps {
+interface FlexCoordinatorDeps {
 	facts: SessionFacts;
 	reportError: (error: unknown) => void;
 	clearError: () => void;
 }
 
-export interface FlexSelection {
+interface FlexSelection {
 	processes: ProcessInfo[];
 	chosen?: ProcessInfo;
 	local: boolean;
@@ -226,7 +227,6 @@ export class FlexCoordinator {
 	}
 
 	config = (): FlexConfig => this.configValue;
-	presencePublicState = (): PresenceState => this.presence.state;
 	effectivePresence = (): { state: PresenceState; error: string; local: boolean } => this.effectivePresenceFor(this.selection());
 	effectivePresenceState = (): PresenceState => this.effectivePresence().state;
 	activeProcesses = (): ProcessInfo[] => listProcesses(Date.now(), this.self);
@@ -318,14 +318,7 @@ export class FlexCoordinator {
 			}
 			const totals = emptyTotals();
 			for (const bucket of Object.values(session.days)) addTotals(totals, bucket);
-			const next: CachedChildSession = {
-				size: file.size,
-				mtimeMs: file.mtimeMs,
-				...(file.ctimeMs === undefined ? {} : { ctimeMs: file.ctimeMs }),
-				...(file.dev === undefined ? {} : { dev: file.dev }),
-				...(file.ino === undefined ? {} : { ino: file.ino }),
-				totals,
-			};
+			const next: CachedChildSession = { ...revisionFields(file), totals };
 			this.childSessions.set(file.path, next);
 			return next;
 		});
@@ -855,10 +848,6 @@ export class FlexCoordinator {
 		await this.syncPresence(true);
 		await this.syncWidget().catch(this.deps.reportError);
 		return adopted;
-	}
-
-	async applyConfig(next: FlexConfig): Promise<void> {
-		await this.commitConfig(() => next);
 	}
 
 	private setEnabled = (section: "presence" | "widget", enabled: boolean): Promise<void> =>

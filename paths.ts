@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-export { projectIdentity, projectKey, projectLabel, type ProjectIdentity } from "./project-path.ts";
+export { projectIdentity, projectKey, projectLabel } from "./project-path.ts";
 
 /** Root directory for all golden-ratio state. */
 export const dataDir = (): string => join(getAgentDir(), "golden-ratio");

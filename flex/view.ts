@@ -20,7 +20,7 @@ const topModels = (stats: UsageStats, count = 6) =>
 		.sort((a, b) => b[1].total - a[1].total)
 		.slice(0, count);
 
-export function usageText(stats: UsageStats, config: FlexConfig, presence: PresenceState): string {
+function usageText(stats: UsageStats, config: FlexConfig, presence: PresenceState): string {
 	const lines = [
 		`flex · ${stats.sessions} sessions · updated ${clockTime(new Date(stats.updatedAt))}`,
 		...rows(stats).map(([label, totals]) =>

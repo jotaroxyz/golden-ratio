@@ -3,7 +3,7 @@ import { defineConfigSection, readSectionSnapshotSync, updateSection } from "../
 import { isRecord } from "../util.ts";
 import type { SessionSource } from "./processes.ts";
 
-export type Button = { label: string; url: string };
+type Button = { label: string; url: string };
 
 const bool = (value: unknown, fallback: boolean): boolean => typeof value === "boolean" ? value : fallback;
 const str = (value: unknown, fallback: string, max = Infinity): string => typeof value === "string" ? value.trim().slice(0, max) : fallback;

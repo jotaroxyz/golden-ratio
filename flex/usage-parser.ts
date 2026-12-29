@@ -11,6 +11,16 @@ import {
 import { dateKey } from "../format.ts";
 import { isRecord } from "../util.ts";
 import { hasSessionActivity, isSessionSummary, type SessionSummary, type SessionToolUsage } from "./session-stats.ts";
+import {
+	emptyRecord,
+	isModelMap,
+	isUsageCountRecord,
+	isUsageTotalsRecord,
+	pick,
+	plainNestedRecord,
+	plainRecord,
+	revisionFields,
+} from "./usage-shared.ts";
 
 export type ModelUsage = UsageCount;
 export type HourBucket = UsageCount;
@@ -34,38 +44,14 @@ export type FileRecord = SessionRevision & { localDay?: string } & (
 	}
 );
 
-const COUNT_KEYS = ["total", "cost", "messages"] as const;
-const TOTAL_KEYS = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "total", "cost", "messages"] as const;
-export const FUTURE_TOLERANCE_MS = 5 * 60_000;
-
-const emptyRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
 const copyRecord = <T>(record: Record<string, T>): Record<string, T> => {
 	const copy = emptyRecord<T>();
 	for (const [key, value] of Object.entries(record)) copy[key] = value;
 	return copy;
 };
-const plainRecord = <T>(record: Record<string, T>): Record<string, T> =>
-	Object.fromEntries(Object.entries(record));
-const plainNestedRecord = <T>(record: Record<string, Record<string, T>>): Record<string, Record<string, T>> =>
-	Object.fromEntries(Object.entries(record).map(([key, nested]) => [key, plainRecord(nested)]));
 const plainHourMap = (record: Map<string, Map<number, HourBucket>>): Record<string, Record<number, HourBucket>> =>
 	Object.fromEntries([...record].map(([key, hours]) => [key, Object.fromEntries(hours)]));
 
-const isUsageTotalsRecord = (value: unknown): value is UsageTotals => {
-	if (!isRecord(value)) return false;
-	for (const key of TOTAL_KEYS) if (typeof value[key] !== "number") return false;
-	return true;
-};
-const isUsageCountRecord = (value: unknown): value is UsageCount => {
-	if (!isRecord(value)) return false;
-	for (const key of COUNT_KEYS) if (typeof value[key] !== "number") return false;
-	return true;
-};
-const isModelMap = (value: unknown): value is Record<string, ModelUsage> => {
-	if (!isRecord(value)) return false;
-	for (const key in value) if (Object.hasOwn(value, key) && !isUsageCountRecord(value[key])) return false;
-	return true;
-};
 const isTotalsMap = (value: unknown): value is Record<string, UsageTotals> => {
 	if (!isRecord(value)) return false;
 	for (const key in value) if (Object.hasOwn(value, key) && !isUsageTotalsRecord(value[key])) return false;
@@ -92,17 +78,6 @@ const isUsageEvent = (value: unknown): value is UsageEvent =>
 	&& Number.isFinite(value.time)
 	&& typeof value.model === "string"
 	&& isUsageTotalsRecord(value.totals);
-
-const pick = <T extends object, K extends keyof T>(value: T, keys: readonly K[]): Pick<T, K> =>
-	Object.fromEntries(keys.map((key) => [key, value[key]])) as Pick<T, K>;
-
-const revisionFields = (file: SessionRevision): SessionRevision => ({
-	size: file.size,
-	mtimeMs: file.mtimeMs,
-	...(file.ctimeMs !== undefined ? { ctimeMs: file.ctimeMs } : {}),
-	...(file.dev !== undefined ? { dev: file.dev } : {}),
-	...(file.ino !== undefined ? { ino: file.ino } : {}),
-});
 
 export const isFileRecord = (value: unknown): value is FileRecord => {
 	if (!isRecord(value) || typeof value.size !== "number" || typeof value.mtimeMs !== "number") return false;
