@@ -37,6 +37,7 @@ export function createPresencePage(ctx) {
 		const form = /** @type {Record<string, unknown>} */ (Object.fromEntries(entries));
 		if (typeof form.clientId === "string") form.clientId = form.clientId.trim();
 		form.updateIntervalSec = optionalNumber(form.updateIntervalSec);
+		form.sessionSwitchIntervalSec = optionalNumber(form.sessionSwitchIntervalSec);
 		form.activityType = Number(ui.radios.find((radio) => radio.checked)?.value) || 0;
 		form.buttons = [{ label: $("btn1Label").value, url: $("btn1Url").value }, { label: $("btn2Label").value, url: $("btn2Url").value }]
 			.filter((button) => button.label.trim() && button.url.trim());

@@ -84,7 +84,6 @@ function preparePresence(internal: any, sessionId: string, widget = false) {
 	let pushed = 0;
 	internal.presence.start = () => {};
 	internal.presence.setActivity = () => { pushed++; };
-	internal.lock.claim = () => true;
 	internal.activeProcesses = () => internal.self ? [internal.self] : [];
 	return { pushed: () => pushed };
 }
@@ -268,10 +267,23 @@ test("overlapping refresh keeps newer totals and matching published source", { t
 		const entries: unknown[] = [messageEntry(100)];
 		const { coordinator, internal, errors, sessionId } = makeHarness({ getEntries: () => entries });
 		preparePresence(internal, sessionId, true);
-		internal.store.getSummary = async () => ({
+		const summaryStats = {
 			allTime: emptyTotals(), today: emptyTotals(), week: emptyTotals(), month: emptyTotals(),
 			sessions: 0, updatedAt: Date.now(),
-		});
+		};
+		let releaseSummary!: () => void;
+		let firstSummary!: () => void;
+		const summaryStarted = new Promise<void>((resolve) => { firstSummary = resolve; });
+		const summaryRelease = new Promise<void>((resolve) => { releaseSummary = resolve; });
+		let summaryCalls = 0;
+		internal.store.getSummary = () => {
+			summaryCalls++;
+			if (summaryCalls === 1) {
+				firstSummary();
+				return summaryRelease.then(() => summaryStats);
+			}
+			return Promise.resolve(summaryStats);
+		};
 		const snapshots: Array<Record<string, any>> = [];
 		internal.widgetServer = {
 			closed: () => false,
@@ -281,29 +293,15 @@ test("overlapping refresh keeps newer totals and matching published source", { t
 			setSnapshot: (payload: Record<string, any>) => { snapshots.push(payload); },
 		};
 		internal.scheduleUpdate = () => {};
-		const originalVariableContext = internal.variableContext.bind(internal);
-		let releaseFirst!: () => void;
-		let firstStarted!: () => void;
-		const started = new Promise<void>((resolve) => { firstStarted = resolve; });
-		const release = new Promise<void>((resolve) => { releaseFirst = resolve; });
-		let variableCalls = 0;
-		internal.variableContext = async (...args: any[]) => {
-			variableCalls++;
-			if (variableCalls === 1) {
-				firstStarted();
-				await release;
-			}
-			return originalVariableContext(...args);
-		};
 		try {
 			const first = internal.refreshRunState();
-			await started;
+			await summaryStarted;
 			assert.equal(internal.self?.sessionTokens, 100);
 			entries.push(messageEntry(150, "a-150"));
-			await internal.refreshRunState();
-			assert.equal(internal.self?.sessionTokens, 250);
-			releaseFirst();
-			await first;
+			const second = internal.refreshRunState();
+			assert.equal(internal.self?.sessionTokens, 250, "the second refresh publishes new self totals before the summary resolves");
+			releaseSummary();
+			await Promise.all([first, second]);
 			assert.equal(internal.self?.sessionTokens, 250, "stale refresh must not overwrite self totals");
 			assert.equal(internal.self?.sessionCost, 0.02);
 			assert.match(String(internal.publishedSelf?.signature), /"sessionTokens":250/);

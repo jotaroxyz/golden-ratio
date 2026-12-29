@@ -1,5 +1,6 @@
 import { compactTokens, formatCost, formatDuration, fullTokens } from "../format.ts";
-import type { UsageTotals } from "../session.ts";
+import { emptyTotals, type UsageTotals } from "../session.ts";
+import type { ProcessInfo } from "./processes.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
 
 export type VariableContext = {
@@ -17,6 +18,7 @@ export type VariableContext = {
 	thinking?: string;
 	startedAt: number;
 	now?: Date;
+	sessionCacheHit?: boolean;
 };
 
 const MONTH_FORMAT = new Intl.DateTimeFormat(undefined, { month: "long" });
@@ -59,13 +61,15 @@ const buildContext = (context: VariableContext, now: Date) => {
 
 type Ready = ReturnType<typeof buildContext>;
 
-export const cacheHitRate = (stats: UsageStats): number | null => {
-	const prompt = stats.allTime.input + stats.allTime.cacheRead + stats.allTime.cacheWrite;
-	return prompt > 0 ? stats.allTime.cacheRead / prompt : null;
+export const cacheHitRate = (stats: UsageStats): number | null => hitRate(stats.allTime);
+
+const hitRate = (totals: Pick<UsageTotals, "input" | "cacheRead" | "cacheWrite">): number | null => {
+	const prompt = totals.input + totals.cacheRead + totals.cacheWrite;
+	return prompt > 0 ? totals.cacheRead / prompt : null;
 };
 
-const cacheHitPercent = (stats: UsageStats): string => {
-	const rate = cacheHitRate(stats);
+const cacheHitPercent = (v: Ready): string => {
+	const rate = v.sessionCacheHit ? hitRate(v.session) : cacheHitRate(v.stats);
 	return rate === null ? "0%" : `${Math.round(rate * 100)}%`;
 };
 
@@ -97,7 +101,7 @@ const VARIABLES: Array<[name: string, description: string, value: (v: Ready) => 
 	["processes", "Running Pi windows", (v) => String(v.processes ?? 1)],
 	["gitbranch", "Current git branch, or the short commit when detached", (v) => v.gitBranch || ""],
 	["monthname", "Current month name", (v) => MONTH_FORMAT.format(v.now)],
-	["cachehitpercent", "All-time share of prompt tokens read from the cache", (v) => cacheHitPercent(v.stats)],
+	["cachehitpercent", "Share of this session's prompt tokens read from the cache", cacheHitPercent],
 	["streak", "Current consecutive active-day streak (e.g. 12d)", (v) => `${v.stats.streaks?.current ?? 0}d`],
 	["longeststreak", "Longest consecutive active-day streak", (v) => `${v.stats.streaks?.longest ?? 0}d`],
 	["contextpercent", "Context window used, in percent", (v) => v.context?.percent != null ? `${Math.round(v.context.percent)}%` : ""],
@@ -109,6 +113,36 @@ const VARIABLES: Array<[name: string, description: string, value: (v: Ready) => 
 ];
 
 export const VARIABLE_INFO = VARIABLES.map(([name, description]) => ({ name, description }));
+
+export function processVariableContext(info: ProcessInfo, stats: UsageStats, processes: number): VariableContext {
+	return {
+		stats,
+		model: info.model,
+		provider: info.provider,
+		project: info.project,
+		cwd: info.cwd,
+		sessionName: info.sessionName,
+		sessionId: info.sessionId,
+		session: {
+			...emptyTotals(),
+			input: info.sessionCache?.input ?? 0,
+			cacheRead: info.sessionCache?.cacheRead ?? 0,
+			cacheWrite: info.sessionCache?.cacheWrite ?? 0,
+			total: info.sessionTokens,
+			cost: info.sessionCost,
+		},
+		context: {
+			tokens: info.contextTokens ?? null,
+			percent: info.contextPercent,
+			window: info.contextWindow ?? 0,
+		},
+		gitBranch: info.branch,
+		processes,
+		thinking: info.thinking,
+		startedAt: info.startedAt,
+		sessionCacheHit: true,
+	};
+}
 
 export function buildVariables(context: VariableContext, names?: Iterable<string>): Record<string, string> {
 	const ready = buildContext(context, context.now ?? new Date());

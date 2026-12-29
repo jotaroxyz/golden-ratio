@@ -5,7 +5,7 @@ import type { FlexConfig } from "./config.ts";
 import type { ModelUsage } from "./usage-parser.ts";
 import type { ByPeriod, ProjectUsage, UsageStats } from "./usage-aggregate.ts";
 import { emptySessionReview } from "./session-stats.ts";
-import { buildVariables, VARIABLE_INFO, type VariableContext } from "./variables.ts";
+import { buildVariables, processVariableContext, VARIABLE_INFO, type VariableContext } from "./variables.ts";
 import { widgetLocalUrl } from "./widget.ts";
 
 const sortByTotal = <T extends { total: number }>(map: Record<string, T> | undefined): [string, T][] =>
@@ -30,7 +30,7 @@ export function buildPanelState(input: {
 	cwd?: string;
 	presenceState: PresenceState;
 	presenceError?: string;
-	effectivePresence?: { state: PresenceState; error?: string };
+	effectivePresence?: { state: PresenceState; error?: string; local?: boolean };
 	effectiveWidget?: { running: boolean; error?: string; snapshotAt?: number; port?: number };
 	widgetStatus?: { running: boolean; error?: string; snapshotAt?: number; port?: number };
 	startOfSession: number;
@@ -54,7 +54,7 @@ export function buildPanelState(input: {
 		processes: processes.length,
 		startedAt: selected?.startedAt ?? input.startOfSession,
 	};
-	const vars = buildVariables(localContext ?? fallbackContext);
+	const vars = buildVariables(localContext ?? (selected ? processVariableContext(selected, stats, processes.length) : fallbackContext));
 	const presence = input.effectivePresence
 		? { status: input.effectivePresence.state, error: input.effectivePresence.error || undefined }
 		: local
@@ -105,6 +105,7 @@ export function buildPanelState(input: {
 		presence: {
 			status: presence.status,
 			error: presence.error,
+			local: input.effectivePresence?.local ?? local,
 			startedAt: selected?.startedAt ?? input.startOfSession,
 		},
 		meta: {

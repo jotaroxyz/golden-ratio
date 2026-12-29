@@ -29,12 +29,12 @@ today is the local calendar day; 7-day and 30-day periods end today. scans inclu
 
 create an application at <https://discord.com/developers/applications> and enter its application ID in the dashboard. the application's name supplies the first line. keep the Discord desktop app running.
 
-presence is enabled by default and connects once an application ID is configured. it uses local Discord IPC without dependencies. only the selected interactive window connects:
+presence is enabled by default and connects once an application ID is configured. it uses local Discord IPC without dependencies. interactive windows sharing an agent directory coordinate so one of them owns the single Discord connection and rotates round-robin every `presence.sessionSwitchIntervalSec` seconds (default 5). `source` still selects which window the dashboard preview and widget endpoint show:
 
 - `latest`: the window where you last submitted input.
 - `longest`: the window with the most session tokens.
 
-print/JSON runs and delegated agents publish no window snapshots and open no Discord connections. selection is checked every five seconds; snapshots refresh every 15 seconds. presence updates follow the configured interval, with usage scans at most every two minutes. Discord sends are throttled and unchanged cards are skipped.
+print/JSON runs and delegated agents publish no window snapshots and open no Discord connections. snapshots refresh every 15 seconds. presence updates follow the configured interval, with usage scans at most every two minutes. Discord sends are throttled and unchanged cards are skipped. on the Discord card, `{{cachehitpercent}}` is scoped to the current session; all-time and global stats stay global, and the widget `cacheHitRate` metric remains all-time.
 
 ## config
 
@@ -56,7 +56,8 @@ settings live under `flex` in `~/.pi/agent/golden-ratio/config.json`. dashboard 
       "smallImage": "",
       "smallText": "",
       "buttons": [],
-      "updateIntervalSec": 20
+      "updateIntervalSec": 20,
+      "sessionSwitchIntervalSec": 5
     },
     "widget": { "enabled": false, "port": 8787, "key": "" },
     "usage": { "extraSessionDirs": [] }
@@ -64,7 +65,7 @@ settings live under `flex` in `~/.pi/agent/golden-ratio/config.json`. dashboard 
 }
 ```
 
-activity types: `0` playing, `2` listening, `3` watching, `5` competing. details and state are capped at 128 rendered characters; empty or single-character lines are omitted. images accept application asset keys or URLs. buttons accept a label and http(s) URL, up to two; Discord shows buttons to other users. refresh intervals are clamped to 15–3600 seconds. the widget endpoint is off by default; enabling it without a key generates one and saves it here.
+activity types: `0` playing, `2` listening, `3` watching, `5` competing. details and state are capped at 128 rendered characters; empty or single-character lines are omitted. images accept application asset keys or URLs. buttons accept a label and http(s) URL, up to two; Discord shows buttons to other users. refresh intervals are clamped to 15–3600 seconds; session switching is clamped to 5–3600 seconds. the widget endpoint is off by default; enabling it without a key generates one and saves it here.
 
 fields accept `{{variable}}` or `{{variable|fallback}}`. an unknown variable renders its fallback, or nothing without one. the dashboard lists current values and inserts variables on click; see [variables.ts](variables.ts) for the supported names.
 
@@ -72,7 +73,7 @@ fields accept `{{variable}}` or `{{variable|fallback}}`. an unknown variable ren
 
 some Discord widget sites import stats from a public https JSON endpoint instead of static text. flex can serve that JSON: enable it in dashboard section 05 (presence page) or with `/gr flex widget on`, and flex listens on `127.0.0.1` at the configured port (default 8787) at `/api/widget.json`. the site requires a public host, so tunnel the port yourself — `cloudflared tunnel --url http://127.0.0.1:8787` or `ngrok http 8787` — then paste the tunnel's https URL with the same path and `?key=…` into the site and hit Test.
 
-the payload carries everything presence can render: the flat presence variables from [variables.ts](variables.ts) (`{{alltimeusage}}`, `{{model}}`, `{{streak}}`, …) plus raw numbers for the same data (`stats.allTime.total`, `stats.today.cost`, `sessionTotals.total`, `streaks.current`, `context.percent`, `cacheHitRate`, `updatedAt`) so the site can format them itself. the snapshot rebuilds on the presence refresh cadence (the configured update interval, with usage scans throttled to two minutes as presence already does) and only in the selected window; requests serve the last snapshot and never trigger a scan, so responses stay small and fast.
+the payload carries everything presence can render: the flat presence variables from [variables.ts](variables.ts) (`{{alltimeusage}}`, `{{model}}`, `{{streak}}`, …; `{{cachehitpercent}}` is all-time for the widget, while presence scopes it to the current session) plus raw numbers for the same data (`stats.allTime.total`, `stats.today.cost`, `sessionTotals.total`, `streaks.current`, `context.percent`, `cacheHitRate`, `updatedAt`) so the site can format them itself. the snapshot rebuilds on the presence refresh cadence (the configured update interval, with usage scans throttled to two minutes as presence already does) and only in the selected window; requests serve the last snapshot and never trigger a scan, so responses stay small and fast.
 
 the key in the URL is the only auth: anyone who has the full tunnel URL can read these stats, so treat it like a password and rotate it with dashboard section 05 or `/gr flex widget key`. only the selected window serves the endpoint; during a window handoff the new owner retries a transient port collision instead of reporting an error, while a collision with an unrelated process is reported. the endpoint only answers while this pc is on and pi is running in the selected window — when either stops, the site's fetch fails and what it renders then is the site's own behaviour. `/gr flex refresh` and dashboard saves rebuild the snapshot promptly.
 

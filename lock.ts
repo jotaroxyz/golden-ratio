@@ -26,6 +26,7 @@ export interface LockSnapshot {
   readonly dev: number;
   readonly ino: number;
   readonly stale: boolean;
+  readonly pid?: number;
 }
 
 interface Ownership {
@@ -94,13 +95,16 @@ function parseToken(content: string): ParsedToken | undefined {
 }
 
 /** Unknown foreign identities are bounded by the lease refreshed by the owner's heartbeat; local identities use process identity. */
-function tokenStaleAt(content: string, mtimeMs: number): boolean {
+function tokenStatus(content: string, mtimeMs: number): { stale: boolean; pid?: number } {
   const parsed = parseToken(content);
-  if (parsed === undefined) return true;
+  if (parsed === undefined) return { stale: true };
   const state = processState(parsed.pid, parsed.identity);
-  if (state === "dead") return true;
-  if (state === "alive") return false;
-  return Date.now() - mtimeMs > LEASE_MS;
+  const stale = state === "dead" || (state !== "alive" && Date.now() - mtimeMs > LEASE_MS);
+  return { stale, pid: parsed.pid };
+}
+
+function tokenStaleAt(content: string, mtimeMs: number): boolean {
+  return tokenStatus(content, mtimeMs).stale;
 }
 
 function tokenAliveAt(content: string, mtimeMs: number): boolean {
@@ -290,13 +294,15 @@ async function restoreClaimedAsync(temp: string, path: string): Promise<void> {
 function inspectLockUnlocked(path: string): LockSnapshot | undefined {
   const current = readLockFile(path);
   if (current === undefined) return undefined;
-  return { dev: current.dev, ino: current.ino, stale: tokenStaleAt(current.content, current.mtimeMs) };
+  const token = tokenStatus(current.content, current.mtimeMs);
+  return { dev: current.dev, ino: current.ino, stale: token.stale, ...(token.pid === undefined ? {} : { pid: token.pid }) };
 }
 
 async function inspectLockUnlockedAsync(path: string): Promise<LockSnapshot | undefined> {
   const current = await readLockFileAsync(path);
   if (current === undefined) return undefined;
-  return { dev: current.dev, ino: current.ino, stale: tokenStaleAt(current.content, current.mtimeMs) };
+  const token = tokenStatus(current.content, current.mtimeMs);
+  return { dev: current.dev, ino: current.ino, stale: token.stale, ...(token.pid === undefined ? {} : { pid: token.pid }) };
 }
 
 export function inspectLock(path: string): LockSnapshot | undefined {

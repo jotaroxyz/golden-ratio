@@ -33,6 +33,7 @@ export const DEFAULT_PRESENCE = {
 	smallText: "",
 	buttons: [] as Button[],
 	updateIntervalSec: 20,
+	sessionSwitchIntervalSec: 5,
 };
 
 export type PresenceConfig = typeof DEFAULT_PRESENCE;
@@ -86,6 +87,7 @@ export function sanitizePresence(raw: unknown, defaults: PresenceConfig = DEFAUL
 		smallText: str(value.smallText, defaults.smallText, 128),
 		buttons: buttons.slice(0, 2),
 		updateIntervalSec: clamp(value.updateIntervalSec, 15, 3600, defaults.updateIntervalSec),
+		sessionSwitchIntervalSec: clamp(value.sessionSwitchIntervalSec, 5, 3600, defaults.sessionSwitchIntervalSec),
 	};
 }
 

@@ -8,7 +8,7 @@ import type { SessionFacts, SessionIdentity } from "../session-facts.ts";
 import { isRecord } from "../util.ts";
 import { buildPanelState, type PanelState } from "./panel-state.ts";
 import { applyConfigPatch, generateWidgetKey, isValidClientId, loadConfigSnapshot, sanitizeConfig, updateFlexConfig, type FlexConfig } from "./config.ts";
-import { createPresenceLock, listProcesses, presenceLockPath, publish, removeProcess, selectProcess, type PresenceState, type ProcessInfo } from "./processes.ts";
+import { createPresenceLock, listProcesses, presenceLockPath, presenceOwnerPid, publish, removeProcess, selectProcess, type PresenceState, type ProcessInfo } from "./processes.ts";
 import { buildActivity, DiscordPresence } from "./presence.ts";
 import { gitBranch } from "./runtime.ts";
 import { addTotals, emptyTotals, transcriptTotals, type SessionHeader, type UsageTotals } from "../session.ts";
@@ -17,7 +17,7 @@ import { createUsageStore, type UsageStore } from "./usage.ts";
 import { parseSessionFile } from "./usage-parser.ts";
 import { revisionFields } from "./usage-shared.ts";
 import type { UsageStats } from "./usage-aggregate.ts";
-import { buildVariables, type VariableContext } from "./variables.ts";
+import { buildVariables, processVariableContext, type VariableContext } from "./variables.ts";
 import { buildWidgetPayload, widgetLocalUrl, startWidgetServer, type WidgetServer } from "./widget.ts";
 import { startPanel, type Panel } from "./web/server.ts";
 
@@ -27,6 +27,9 @@ const contains = (directory: string, path: string): boolean => {
 	const rel = relative(directory, path);
 	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 };
+
+const presenceProfileKey = (presence: FlexConfig["presence"]): string =>
+	JSON.stringify({ ...presence, updateIntervalSec: 0, sessionSwitchIntervalSec: 0 });
 
 const CHILD_REFRESH_MS = 5000;
 const CHILD_RETRY_MS = 1000;
@@ -89,6 +92,13 @@ interface FlexSelection {
 	local: boolean;
 }
 
+interface PresencePlan {
+	count: number;
+	target?: ProcessInfo;
+	changed: boolean;
+	slotDue: boolean;
+}
+
 /**
  * The single Flex coordinator. It owns configuration reconciliation, usage/variable snapshots,
  * process selection and publication, timer scheduling, and session lifecycle. Discord and the
@@ -104,6 +114,10 @@ export class FlexCoordinator {
 	private stopped = false;
 	private self?: ProcessInfo;
 	private presenceEpoch = 0;
+	private lastTargetPid?: number;
+	private lastSwitchedAt = 0;
+	private switchTimer?: NodeJS.Timeout;
+	private presenceRun?: Promise<void>;
 	private readonly childSessions = new Map<string, CachedChildSession>();
 	private readonly sessionChildren = new Map<string, { totals: UsageTotals; refreshedAt: number }>();
 	private readonly childRefreshes = new Map<string, Promise<void>>();
@@ -140,7 +154,7 @@ export class FlexCoordinator {
 
 	constructor(private readonly deps: FlexCoordinatorDeps) {
 		this.store = createUsageStore({ dirs: () => this.scannedDirs(), cachePath: usageCachePath() });
-		this.presence = new DiscordPresence(() => this.presenceChanged());
+		this.presence = new DiscordPresence(() => this.presenceChanged(), () => this.lock.owned());
 		const { facts } = deps;
 		this.offs.push(
 			facts.on("session_start", () => this.beginSession()),
@@ -166,8 +180,15 @@ export class FlexCoordinator {
 	private presenceChanged(): void {
 		try {
 			this.publishSelfProcess();
-			if (this.presence.state === "connected") this.reportedPresenceError = "";
-			else if (this.presence.state === "error" && this.presence.error && this.presence.error !== this.reportedPresenceError) {
+			const state = this.presence.state;
+			if (state === "connecting") {
+				clearTimeout(this.switchTimer);
+				this.switchTimer = undefined;
+			} else if (state === "connected" && this.switchTimer === undefined) {
+				this.armSwitchTimer(this.activeProcesses().length);
+			}
+			if (state === "connected") this.reportedPresenceError = "";
+			else if (state === "error" && this.presence.error && this.presence.error !== this.reportedPresenceError) {
 				this.reportedPresenceError = this.presence.error;
 				try { this.deps.facts.context()?.ui.notify(`discord presence: ${this.reportedPresenceError}`, "warning"); } catch {}
 			}
@@ -190,14 +211,16 @@ export class FlexCoordinator {
 		return branch;
 	}
 
-	private effectivePresenceFor({ chosen, local }: FlexSelection): { state: PresenceState; error: string; local: boolean } {
+	private effectivePresenceFor({ processes, local }: FlexSelection): { state: PresenceState; error: string; local: boolean } {
 		const profile = this.configValue.presence;
 		if (profile.enabled && profile.clientId && !isValidClientId(profile.clientId)) {
 			return { state: "error", error: "invalid Discord application id", local };
 		}
 		if (local) return { state: this.presence.state, error: this.presence.error ?? "", local: true };
 		if (!profile.enabled || !isValidClientId(profile.clientId)) return { state: "off", error: "", local: false };
-		return { state: chosen?.presence ?? "off", error: chosen?.presenceError ?? "", local: false };
+		const ownerPid = presenceOwnerPid();
+		const owner = ownerPid === undefined ? undefined : processes.find((entry) => entry.pid === ownerPid);
+		return { state: owner?.presence ?? "off", error: owner?.presenceError ?? "", local: false };
 	}
 
 	private effectiveWidgetFor({ chosen, local }: FlexSelection): { running: boolean; error?: string; snapshotAt?: number } {
@@ -227,7 +250,8 @@ export class FlexCoordinator {
 	}
 
 	config = (): FlexConfig => this.configValue;
-	effectivePresence = (): { state: PresenceState; error: string; local: boolean } => this.effectivePresenceFor(this.selection());
+	effectivePresence = (): { state: PresenceState; error: string; local: boolean } =>
+		this.effectivePresenceFor({ ...this.selection(), local: this.lock.owned() });
 	effectivePresenceState = (): PresenceState => this.effectivePresence().state;
 	activeProcesses = (): ProcessInfo[] => listProcesses(Date.now(), this.self);
 	warmUsage = (): void => void this.store.get().catch(() => {});
@@ -257,6 +281,26 @@ export class FlexCoordinator {
 		return [sessions, ...(existsSync(subagents) ? [subagents] : []), ...(outside ? [current] : []), ...this.configValue.usage.extraSessionDirs];
 	}
 
+	private liveContext(ctx: ExtensionContext, stats: UsageStats, totals: UsageTotals, processes: number): VariableContext {
+		const contextUsage = ctx.getContextUsage();
+		const snapshot = this.deps.facts.snapshot();
+		return {
+			stats,
+			model: snapshot.model?.id ?? this.self?.model,
+			provider: snapshot.provider || snapshot.model?.provider || this.self?.provider,
+			project: projectLabel(snapshot.cwd),
+			cwd: snapshot.cwd,
+			sessionName: snapshot.sessionName,
+			sessionId: snapshot.sessionId,
+			session: totals,
+			context: contextUsage ? { tokens: contextUsage.tokens, percent: contextUsage.percent, window: contextUsage.contextWindow } : undefined,
+			thinking: snapshot.thinking,
+			gitBranch: this.branchFor(snapshot.cwd),
+			processes,
+			startedAt: snapshot.startedAt,
+		};
+	}
+
 	async variableContext(
 		ctx: ExtensionContext,
 		processes = this.activeProcesses().length,
@@ -266,25 +310,8 @@ export class FlexCoordinator {
 		sessionTotals?: UsageTotals,
 	): Promise<VariableContext> {
 		const statsValue = stats ?? (light ? await this.store.getSummary(statsAgeMs) : await this.store.get(statsAgeMs));
-		const contextUsage = ctx.getContextUsage();
-		const info = this.self;
-		const snapshot = this.deps.facts.snapshot();
 		const totals = sessionTotals ?? this.sessionTotals(ctx);
-		return {
-			stats: statsValue,
-			model: info?.model || snapshot.model?.id,
-			provider: info?.provider || snapshot.provider,
-			project: info?.project || projectLabel(snapshot.cwd),
-			cwd: info?.cwd || snapshot.cwd,
-			sessionName: info?.sessionName ?? snapshot.sessionName,
-			sessionId: info?.sessionId ?? snapshot.sessionId,
-			session: totals,
-			context: contextUsage ? { tokens: contextUsage.tokens, percent: contextUsage.percent, window: contextUsage.contextWindow } : undefined,
-			thinking: info?.thinking || snapshot.thinking,
-			gitBranch: info?.branch ?? this.branchFor(snapshot.cwd),
-			processes,
-			startedAt: snapshot.startedAt,
-		};
+		return this.liveContext(ctx, statsValue, totals, processes);
 	}
 
 	private invalidateChildTotals(sessionId = this.deps.facts.snapshot().sessionId): void {
@@ -455,6 +482,11 @@ export class FlexCoordinator {
 
 	private stopPresence(): void {
 		this.presenceEpoch++;
+		this.presenceRun = undefined;
+		this.lastTargetPid = undefined;
+		this.lastSwitchedAt = 0;
+		clearTimeout(this.switchTimer);
+		this.switchTimer = undefined;
 		this.presence.stop();
 		this.lock.release();
 	}
@@ -487,6 +519,8 @@ export class FlexCoordinator {
 
 	clearTimers(): void {
 		for (const timer of this.timers.splice(0)) clearInterval(timer);
+		clearTimeout(this.switchTimer);
+		this.switchTimer = undefined;
 		clearTimeout(this.updateTimer);
 		this.updateTimer = undefined;
 		clearTimeout(this.childRetryTimer);
@@ -497,10 +531,27 @@ export class FlexCoordinator {
 
 	private async tick(push: boolean, refreshWidget?: boolean): Promise<void> {
 		this.reloadConfig();
-		const presenceActive = this.configValue.presence.enabled && isValidClientId(this.configValue.presence.clientId);
-		const processes = presenceActive || this.configValue.widget.enabled ? this.activeProcesses() : undefined;
-		await this.syncPresence(push, processes);
+		const processes = this.configValue.widget.enabled ? this.activeProcesses() : undefined;
+		await this.syncPresence(push);
 		await this.syncWidget(refreshWidget === false ? { refresh: false, processes } : { processes });
+	}
+
+	private presenceSwitchMs(): number {
+		return this.configValue.presence.sessionSwitchIntervalSec * 1000;
+	}
+
+	private armSwitchTimer(rosterCount: number, now = Date.now()): void {
+		clearTimeout(this.switchTimer);
+		this.switchTimer = undefined;
+		if (this.stopped || this.presence.state === "connecting" || rosterCount <= 1 || this.lastTargetPid === undefined || !this.lock.owned()) return;
+		const profile = this.configValue.presence;
+		if (!profile.enabled || !isValidClientId(profile.clientId)) return;
+		const at = Math.max(this.lastSwitchedAt + this.presenceSwitchMs(), this.presence.nextSendAt, now);
+		this.switchTimer = setTimeout(() => {
+			this.switchTimer = undefined;
+			if (this.presence.state === "connecting") return;
+			void this.syncPresence(false);
+		}, at - now).unref();
 	}
 
 	private startTimers(): void {
@@ -513,11 +564,11 @@ export class FlexCoordinator {
 		};
 		this.timers.push(
 			setInterval(() => run(true), Math.max(15, this.configValue.presence.updateIntervalSec) * 1000).unref(),
-			// Ownership is checked faster than the card refreshes so a window switch hands over quickly.
-			// Ownership is rechecked here; the snapshot itself only rebuilds on presence refresh.
+			// Poll faster than the card refresh so ownership handoff is noticed promptly.
 			setInterval(() => run(false, false), 5000).unref(),
 			setInterval(() => this.publishSelfProcess(), 15_000).unref(),
 		);
+		this.armSwitchTimer(this.activeProcesses().length);
 	}
 
 	reloadConfig(): void {
@@ -530,12 +581,21 @@ export class FlexCoordinator {
 			}
 		})();
 		if (!snapshot || snapshot.stamp === this.configStamp) return;
-		const intervalChanged = snapshot.config.presence.updateIntervalSec !== this.configValue.presence.updateIntervalSec;
+		const previousPresence = this.configValue.presence;
+		const profileChanged = presenceProfileKey(previousPresence) !== presenceProfileKey(snapshot.config.presence);
+		const intervalChanged = snapshot.config.presence.updateIntervalSec !== previousPresence.updateIntervalSec
+			|| snapshot.config.presence.sessionSwitchIntervalSec !== previousPresence.sessionSwitchIntervalSec;
 		Object.assign(this, { configValue: snapshot.config, configStamp: snapshot.stamp });
 		this.selectionCache = undefined;
 		this.snapshotRevision++;
 		this.deps.clearError();
-		if (intervalChanged && this.deps.facts.snapshot().interactive) this.startTimers();
+		const interactive = this.deps.facts.snapshot().interactive;
+		if (intervalChanged && interactive) this.startTimers();
+		if (profileChanged && interactive) {
+			const profile = this.configValue.presence;
+			if (!profile.enabled || !isValidClientId(profile.clientId)) this.stopPresence();
+			else void this.syncPresence(true, undefined, undefined, true);
+		}
 	}
 
 	scheduleUpdate(delay = 600): void {
@@ -599,6 +659,7 @@ export class FlexCoordinator {
 			const snapshot = this.deps.facts.snapshot();
 			if (!snapshot.interactive || this.stopped || !ctx) return;
 			const now = Date.now();
+			const contextUsage = ctx.getContextUsage();
 			const base = {
 				pid: process.pid,
 				sessionId: snapshot.sessionId,
@@ -609,7 +670,9 @@ export class FlexCoordinator {
 				cwd: snapshot.cwd,
 				branch: this.branchFor(snapshot.cwd),
 				thinking: snapshot.thinking,
-				contextPercent: ctx.getContextUsage()?.percent ?? null,
+				contextPercent: contextUsage?.percent ?? null,
+				contextTokens: contextUsage?.tokens ?? null,
+				...(contextUsage ? { contextWindow: contextUsage.contextWindow } : {}),
 				streaming: snapshot.working,
 				lastActivity: snapshot.lastActivity,
 				startedAt: snapshot.startedAt,
@@ -643,6 +706,11 @@ export class FlexCoordinator {
 				...base,
 				sessionTokens: sessionTotals.total,
 				sessionCost: sessionTotals.cost,
+				sessionCache: {
+					input: sessionTotals.input,
+					cacheRead: sessionTotals.cacheRead,
+					cacheWrite: sessionTotals.cacheWrite,
+				},
 				updatedAt: now,
 			};
 			const signature = JSON.stringify({ ...info, updatedAt: 0 });
@@ -673,44 +741,90 @@ export class FlexCoordinator {
 		}
 	}
 
-	private async pushActivity(ctx: ExtensionContext, processes: number, epoch: number, session: SessionIdentity, knownTotals?: UsageTotals): Promise<void> {
-		try {
-			// Session fields are live; all-time/day totals can lag two minutes without anyone noticing,
-			// and that turns the only expensive part (walking the session tree) into a rare scan.
-			const revision = this.snapshotRevision;
-			const totals = knownTotals ?? this.sessionTotals(ctx);
-			const context = await this.variableContext(ctx, processes, 120_000, undefined, true, totals);
-			const profile = this.configValue.presence;
-			if (this.stopped || epoch !== this.presenceEpoch || !this.deps.facts.isCurrent(session)
-				|| !profile.enabled || !isValidClientId(profile.clientId)) return;
-			if (revision !== this.snapshotRevision) {
-				if (this.deps.facts.snapshot().interactive) this.scheduleUpdate(0);
-				return;
-			}
-			const current = this.resolveSessionTotals(ctx, totals);
-			context.session = current.totals;
-			const vars = buildVariables(context);
-			if (this.presence.clientId !== profile.clientId || this.presence.state === "off" || this.presence.state === "error") {
-				this.presence.start(profile.clientId);
-			}
-			this.presence.setActivity(buildActivity(profile, vars, this.deps.facts.snapshot().startedAt));
-			this.publishSelfProcess(current.totals);
-		} catch (error) {
-			this.deps.reportError(error);
-		}
+	private planPresence(processes: ProcessInfo[], now: number, keepCurrent: boolean): PresencePlan {
+		const sorted = [...processes].sort((left, right) => left.pid - right.pid);
+		const count = sorted.length;
+		const last = this.lastTargetPid;
+		if (count === 0) return { count, changed: false, slotDue: false };
+		const initial = last === undefined;
+		const current = initial ? undefined : sorted.find((entry) => entry.pid === last);
+		const rotationDue = !initial && count > 1 && !keepCurrent && now >= this.lastSwitchedAt + this.presenceSwitchMs();
+		let target: ProcessInfo | undefined;
+		if (last === undefined) target = sorted.find((entry) => entry.pid === process.pid) ?? sorted[0];
+		else if (rotationDue) target = sorted.find((entry) => entry.pid > last) ?? sorted[0];
+		else target = current ?? sorted.find((entry) => entry.pid > last) ?? sorted[0];
+		if (!target) return { count, changed: false, slotDue: false };
+		const changed = initial || target.pid !== last;
+		const slotDue = rotationDue && current !== undefined;
+		return { count, target, changed, slotDue };
 	}
 
-	async syncPresence(push: boolean, processes?: ProcessInfo[], totals?: UsageTotals): Promise<void> {
+	syncPresence(push: boolean, processes?: ProcessInfo[], totals?: UsageTotals, keepCurrent = false): Promise<void> {
+		if (this.presenceRun) return this.presenceRun;
+		const epoch = this.presenceEpoch;
+		const run = this.presenceCycle(push, processes, totals, keepCurrent)
+			.catch((error) => {
+				if (!this.stopped && epoch === this.presenceEpoch) this.deps.reportError(error);
+			})
+			.finally(() => {
+				if (this.presenceRun === run) this.presenceRun = undefined;
+			});
+		this.presenceRun = run;
+		return run;
+	}
+
+	private async presenceCycle(push: boolean, processes?: ProcessInfo[], knownTotals?: UsageTotals, keepCurrent = false): Promise<void> {
 		const ctx = this.deps.facts.context();
 		if (this.stopped || !this.deps.facts.snapshot().interactive || !ctx) return;
-		const config = this.configValue;
-		if (!config.presence.enabled || !isValidClientId(config.presence.clientId)) return this.stopPresence();
-		const active = processes ?? this.activeProcesses();
-		// Another process owns presence; a previous owner must stop pushing.
-		if (selectProcess(active, config.source)?.pid !== process.pid || !this.lock.claim()) return this.stopPresence();
-		if (this.presence.state === "off" || push) {
-			await this.pushActivity(ctx, active.length, ++this.presenceEpoch, this.deps.facts.identity(), totals);
+		const profile = this.configValue.presence;
+		if (!profile.enabled || !isValidClientId(profile.clientId)) {
+			if (this.lastTargetPid !== undefined || this.presence.state !== "off" || this.switchTimer !== undefined || this.lock.owned()) {
+				this.stopPresence();
+			}
+			return;
 		}
+		if (!this.lock.claim()) {
+			if (this.lastTargetPid !== undefined || this.presence.state !== "off" || this.switchTimer !== undefined) this.stopPresence();
+			return;
+		}
+		const now = Date.now();
+		const plan = this.planPresence(processes ?? this.activeProcesses(), now, keepCurrent);
+		if (!plan.target) return this.armSwitchTimer(plan.count, now);
+		if (!push && !plan.changed) return this.armSwitchTimer(plan.count, now);
+		if (plan.slotDue && this.presence.nextSendAt > now) return this.armSwitchTimer(plan.count, now);
+		const epoch = this.presenceEpoch;
+		const session = this.deps.facts.identity();
+		const stats = await this.store.getSummary(120_000);
+		if (this.isStopped() || epoch !== this.presenceEpoch || !this.deps.facts.isCurrent(session)) return;
+		const currentProfile = this.configValue.presence;
+		if (!this.lock.owned()) return this.stopPresence();
+		const after = Date.now();
+		const fresh = this.planPresence(processes ?? this.activeProcesses(), after, keepCurrent);
+		if (!fresh.target) return this.armSwitchTimer(fresh.count, after);
+		if (!push && !fresh.changed) return this.armSwitchTimer(fresh.count, after);
+		if (fresh.slotDue && this.presence.nextSendAt > after) return this.armSwitchTimer(fresh.count, after);
+		const target = fresh.target;
+		let localTotals: UsageTotals | undefined;
+		let context: VariableContext;
+		if (target.pid === process.pid) {
+			const totals = knownTotals ?? this.sessionTotals(ctx);
+			localTotals = this.resolveSessionTotals(ctx, totals).totals;
+			context = this.liveContext(ctx, stats, localTotals, fresh.count);
+			context.sessionCacheHit = true;
+		} else {
+			context = processVariableContext(target, stats, fresh.count);
+		}
+		const vars = buildVariables(context);
+		if (this.presence.clientId !== currentProfile.clientId || this.presence.state === "off") {
+			this.presence.start(currentProfile.clientId);
+		}
+		this.presence.setActivity(buildActivity(currentProfile, vars, target.startedAt));
+		const switched = this.lastTargetPid !== target.pid;
+		this.lastTargetPid = target.pid;
+		if (switched) this.lastSwitchedAt = Date.now();
+		this.armSwitchTimer(fresh.count);
+		if (target.pid === process.pid) this.publishSelfProcess(localTotals);
+		else this.publishSelfProcess();
 	}
 
 	private scheduleWidgetRetry(): void {
@@ -841,11 +955,16 @@ export class FlexCoordinator {
 	}
 
 	private async commitConfig(update: (current: FlexConfig) => FlexConfig, sync = true): Promise<FlexConfig> {
+		const previousPresence = this.configValue.presence;
 		const committed = await updateFlexConfig(update);
 		if (this.stopped) return committed;
 		const adopted = this.adoptConfig(committed);
 		if (!sync || !this.deps.facts.snapshot().interactive) return adopted;
-		await this.syncPresence(true);
+		if (presenceProfileKey(previousPresence) !== presenceProfileKey(adopted.presence)) {
+			const profile = adopted.presence;
+			if (!profile.enabled || !isValidClientId(profile.clientId)) this.stopPresence();
+			else await this.syncPresence(true, undefined, undefined, true);
+		}
 		await this.syncWidget().catch(this.deps.reportError);
 		return adopted;
 	}
@@ -858,9 +977,14 @@ export class FlexCoordinator {
 	rotateWidgetKey = (): Promise<void> => this.commitConfig((current) => ({ ...current, widget: { ...current.widget, key: generateWidgetKey() } })).then(() => {});
 
 	async reconnectPresence(): Promise<void> {
-		if (!this.selection().local) return;
-		this.stopPresence();
-		await this.syncPresence(true);
+		if (this.stopped || !this.lock.owned()) return;
+		this.presenceEpoch++;
+		this.presenceRun = undefined;
+		clearTimeout(this.switchTimer);
+		this.switchTimer = undefined;
+		this.presence.stop();
+		if (this.lastTargetPid !== undefined) this.lastSwitchedAt = Date.now();
+		await this.syncPresence(true, undefined, undefined, true);
 	}
 
 	private closePanel(): void {
@@ -913,6 +1037,7 @@ export class FlexCoordinator {
 		const { processes, chosen, local } = selection;
 		const totals = local && ctx ? this.sessionTotals(ctx) : undefined;
 		const localContext = local && ctx ? await this.variableContext(ctx, processes.length, 5000, stats, false, totals).catch(() => undefined) : undefined;
+		if (localContext) localContext.sessionCacheHit = true;
 		return buildPanelState({
 			config: this.configValue,
 			stats,
@@ -923,7 +1048,7 @@ export class FlexCoordinator {
 			cwd: ctx?.cwd,
 			presenceState: this.presence.state,
 			presenceError: this.presence.error,
-			effectivePresence: this.effectivePresenceFor(selection),
+			effectivePresence: this.effectivePresenceFor({ ...selection, local: this.lock.owned() }),
 			widgetStatus: {
 				running: this.widgetServer !== undefined,
 				error: this.widgetError || undefined,

@@ -354,6 +354,95 @@ test("frames coalesced after READY are dispatched and an ERROR response surfaces
 	});
 });
 
+interface FakeSocket {
+	destroyed: boolean;
+	write(chunk: Buffer): boolean;
+	destroy(): void;
+}
+
+test("rejected activity retries on a fresh setActivity, then accepts a new payload", (t) => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+	t.after(() => t.mock.timers.reset());
+	const writes: { nonce?: string; activity?: unknown }[] = [];
+	const socket: FakeSocket = {
+		destroyed: false,
+		write: (chunk: Buffer) => {
+			const frame = required(parseFrames(chunk).frames[0]);
+			const data = frame.data as { cmd?: string; nonce?: string; args?: { activity?: unknown } };
+			assert.equal(data.cmd, "SET_ACTIVITY");
+			assert.equal(typeof data.nonce, "string");
+			writes.push({ nonce: data.nonce, activity: data.args?.activity });
+			return true;
+		},
+		destroy() { this.destroyed = true; },
+	};
+	const presence = new DiscordPresence(() => {});
+	const internal = presence as unknown as {
+		socket?: FakeSocket;
+		dispatch(socket: FakeSocket, message: { op: number; data: Record<string, unknown> }): void;
+	};
+	internal.socket = socket;
+	presence.state = "connected";
+	const rejectLast = () => {
+		const last = required(writes.at(-1));
+		internal.dispatch(socket, {
+			op: 1,
+			data: { cmd: "SET_ACTIVITY", evt: "ERROR", nonce: last.nonce, data: { code: 4000, message: "invalid activity" } },
+		});
+	};
+	const rejected = buildActivity({ ...DEFAULT_PRESENCE, details: "bad" }, {}, 0);
+	presence.setActivity(rejected);
+	assert.equal(writes.length, 1);
+	rejectLast();
+	assert.equal(presence.state, "error");
+	assert.equal(presence.error, "invalid activity");
+
+	presence.setActivity(rejected);
+	assert.equal(writes.length, 1, "same rejected payload waits for the send gap");
+	t.mock.timers.tick(4999);
+	assert.equal(writes.length, 1);
+	t.mock.timers.tick(1);
+	assert.equal(writes.length, 2, "fresh setActivity retries the rejected payload");
+	assert.deepEqual(writes[1]?.activity, rejected);
+	assert.equal(presence.state, "connected");
+
+	rejectLast();
+	t.mock.timers.tick(5000);
+	assert.equal(writes.length, 2, "rejection does not auto-retry");
+
+	const recovered = buildActivity({ ...DEFAULT_PRESENCE, details: "good" }, {}, 0);
+	presence.setActivity(recovered);
+	assert.equal(writes.length, 3, "a different payload sends at the normal cadence");
+	assert.deepEqual(writes[2]?.activity, recovered);
+	assert.equal(presence.state, "connected");
+});
+
+test("deferred activity flush stops when send ownership is lost", (t) => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+	t.after(() => t.mock.timers.reset());
+	let owned = true;
+	let writes = 0;
+	const socket: FakeSocket = {
+		destroyed: false,
+		write: () => {
+			writes++;
+			return true;
+		},
+		destroy() { this.destroyed = true; },
+	};
+	const presence = new DiscordPresence(() => {}, () => owned);
+	(presence as unknown as { socket?: FakeSocket }).socket = socket;
+	presence.state = "connected";
+	presence.setActivity(buildActivity({ ...DEFAULT_PRESENCE, details: "first" }, {}, 0));
+	assert.equal(writes, 1);
+	presence.setActivity(buildActivity({ ...DEFAULT_PRESENCE, details: "second" }, {}, 0));
+	assert.equal(writes, 1);
+	owned = false;
+	t.mock.timers.tick(5000);
+	assert.equal(writes, 1, "queued flush must not write after ownership loss");
+	assert.equal(socket.destroyed, true);
+	assert.equal(presence.state, "off");
+});
 const processInfo = (pid: number, overrides: Partial<ProcessInfo> = {}): ProcessInfo => ({
 	pid,
 	sessionId: `s${pid}`,

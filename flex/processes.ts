@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isAlive, processIdentity, processState, statSignature } from "../fs.ts";
-import { lockToken, ownsLock, releaseLock, tryAcquireLock } from "../lock.ts";
+import { inspectLock, lockToken, ownsLock, releaseLock, tryAcquireLock } from "../lock.ts";
 import { dataDir } from "../paths.ts";
 import { writeJsonFileSync } from "../storage.ts";
 import { isRecord } from "../util.ts";
@@ -20,8 +20,11 @@ export interface ProcessInfo {
 	branch: string;
 	thinking: string;
 	contextPercent: number | null;
+	contextTokens?: number | null;
+	contextWindow?: number;
 	sessionTokens: number;
 	sessionCost: number;
+	sessionCache?: { input: number; cacheRead: number; cacheWrite: number };
 	lastActivity: number;
 	startedAt: number;
 	updatedAt: number;
@@ -36,10 +39,18 @@ export interface ProcessInfo {
 const STRING_KEYS = ["sessionId", "sessionName", "model", "provider", "project", "cwd", "branch", "thinking", "presenceError"] as const;
 const NUMBER_KEYS = ["pid", "sessionTokens", "sessionCost", "lastActivity", "startedAt", "updatedAt"] as const;
 const STATES: readonly PresenceState[] = ["off", "connecting", "connected", "error"];
+const isNonNegativeNumber = (value: unknown): value is number =>
+	typeof value === "number" && Number.isFinite(value) && value >= 0;
 const isProcessInfo = (value: unknown): value is ProcessInfo => isRecord(value)
 	&& STRING_KEYS.every((key) => typeof value[key] === "string")
 	&& NUMBER_KEYS.every((key) => typeof value[key] === "number")
 	&& (value.contextPercent === null || typeof value.contextPercent === "number")
+	&& (value.contextTokens === undefined || value.contextTokens === null || isNonNegativeNumber(value.contextTokens))
+	&& (value.contextWindow === undefined || isNonNegativeNumber(value.contextWindow))
+	&& (value.sessionCache === undefined || (isRecord(value.sessionCache)
+		&& isNonNegativeNumber(value.sessionCache.input)
+		&& isNonNegativeNumber(value.sessionCache.cacheRead)
+		&& isNonNegativeNumber(value.sessionCache.cacheWrite)))
 	&& (value.streaming === undefined || typeof value.streaming === "boolean")
 	&& (value.identity === undefined || typeof value.identity === "string")
 	&& (value.widget === undefined || (isRecord(value.widget)
@@ -50,6 +61,10 @@ const isProcessInfo = (value: unknown): value is ProcessInfo => isRecord(value)
 	&& STATES.some((state) => state === value.presence);
 
 export const presenceLockPath = (): string => join(dataDir(), "flex", "presence.pid");
+export function presenceOwnerPid(): number | undefined {
+	const snapshot = inspectLock(presenceLockPath());
+	return snapshot !== undefined && !snapshot.stale ? snapshot.pid : undefined;
+}
 const processesDir = (): string => join(dataDir(), "flex", "processes");
 const snapshotPath = (pid: number): string => join(processesDir(), `${pid}.json`);
 const unlink = (file: string): void => {
@@ -213,6 +228,22 @@ export function createPresenceLock(lockPath: () => string, pid = process.pid) {
 				owns = false;
 				stamp = undefined;
 				preparedDir = undefined;
+				return false;
+			}
+		},
+		owned(): boolean {
+			if (!owns) return false;
+			try {
+				if (!ownsLock(lockPath(), token)) {
+					owns = false;
+					stamp = undefined;
+					return false;
+				}
+				stamp = statSignature(lockPath());
+				return true;
+			} catch {
+				owns = false;
+				stamp = undefined;
 				return false;
 			}
 		},

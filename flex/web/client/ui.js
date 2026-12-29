@@ -28,6 +28,7 @@ export function createUi(env, store) {
 		{ id: "state", section: "presence", key: "state" },
 		{ id: "showElapsed", section: "presence", key: "showElapsed" },
 		{ id: "updateIntervalSec", section: "presence", key: "updateIntervalSec" },
+		{ id: "sessionSwitchIntervalSec", section: "presence", key: "sessionSwitchIntervalSec" },
 		{ id: "largeImage", section: "presence", key: "largeImage" },
 		{ id: "largeText", section: "presence", key: "largeText" },
 		{ id: "smallImage", section: "presence", key: "smallImage" },
@@ -372,7 +373,7 @@ export function createUi(env, store) {
 		if ($("presence-text").textContent !== statusText) $("presence-text").textContent = statusText;
 		const error = presence?.error || "";
 		if ($("presence-error").textContent !== error) $("presence-error").textContent = error;
-		const reconnectable = panel?.meta?.isLocal !== false && status !== "off";
+		const reconnectable = panel?.presence?.local === true && status !== "off";
 		const visibility = reconnectable ? "" : "hidden";
 		if ($("reconnect").style.visibility !== visibility) $("reconnect").style.visibility = visibility;
 	};

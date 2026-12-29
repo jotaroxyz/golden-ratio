@@ -121,6 +121,9 @@ export class DiscordPresence {
 	private buffer: Buffer = Buffer.alloc(0);
 	private activity?: Activity;
 	private lastSent = 0;
+	get nextSendAt(): number {
+		return this.lastSent + MIN_SEND_GAP;
+	}
 	private sentPayload = "";
 	private sentNonce?: string;
 	private connectedAt?: number;
@@ -130,7 +133,7 @@ export class DiscordPresence {
 	private attempts = 0;
 	private epoch = 0;
 
-	constructor(private readonly onChange: () => void) {}
+	constructor(private readonly onChange: () => void, private readonly maySend: () => boolean = () => true) {}
 
 	/** Connect and stay connected. */
 	start(clientId: string): void {
@@ -160,7 +163,7 @@ export class DiscordPresence {
 
 	setActivity(activity: Activity): void {
 		this.activity = activity;
-		this.flush();
+		this.flush(true);
 	}
 
 	private setState(state: PresenceState, error?: string): void {
@@ -266,7 +269,6 @@ export class DiscordPresence {
 		const isActivity = message.data.cmd === "SET_ACTIVITY" || (nonce !== undefined && nonce === this.sentNonce);
 		if (!isActivity) return;
 		if (nonce !== undefined && this.sentNonce !== undefined && nonce !== this.sentNonce) return;
-		this.sentPayload = "";
 		this.sentNonce = undefined;
 		this.setState("error", payloadMessage(message.data.data, "Discord rejected the activity"));
 	}
@@ -312,27 +314,33 @@ export class DiscordPresence {
 		this.retryTimer = setTimeout(() => void this.connect(epoch).catch((error) => this.fail(epoch, error)), delay).unref();
 	}
 
-	private flush(): void {
-		if (!this.activity || !this.socket || this.state !== "connected") return;
+	private flush(explicit = false): void {
+		const socket = this.socket;
+		if (!this.activity || !socket || socket.destroyed || (this.state !== "connected" && this.state !== "error")) return;
 		clearTimeout(this.sendTimer);
-		const wait = this.lastSent + MIN_SEND_GAP - Date.now();
+		const wait = this.nextSendAt - Date.now();
 		if (wait > 0) {
-			this.sendTimer = setTimeout(() => this.flush(), wait).unref();
+			this.sendTimer = setTimeout(() => this.flush(explicit), wait).unref();
 			return;
 		}
 		const payload = JSON.stringify(this.activity);
 		// The timer fires even when nothing changed; Discord counts every SET_ACTIVITY against its limit.
-		if (payload === this.sentPayload) return;
+		if (payload === this.sentPayload && !(explicit && this.state === "error")) return;
+		if (!this.maySend()) {
+			this.stop();
+			return;
+		}
 		this.sentPayload = payload;
 		this.lastSent = Date.now();
 		const nonce = randomUUID();
 		this.sentNonce = nonce;
+		this.setState("connected");
 		try {
-			this.socket.write(
+			socket.write(
 				frame(OP.FRAME, { cmd: "SET_ACTIVITY", args: { pid: process.pid, activity: this.activity }, nonce }),
 			);
 		} catch {
-			this.socket.destroy();
+			socket.destroy();
 		}
 	}
 }

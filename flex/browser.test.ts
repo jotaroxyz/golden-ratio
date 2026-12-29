@@ -454,13 +454,18 @@ test("shared presence chrome updates on every state load regardless of active pa
 	assert.equal(ui.element("reconnect").style.visibility, "hidden");
 
 	const connected = snapshot();
-	connected.presence = { ...connected.presence, status: "connected", error: "boom" };
+	connected.presence = { ...connected.presence, status: "connected", error: "boom", local: true };
 	ui.element("reload").click(); await ui.reply(connected);
 	assert.equal(ui.element("presence-pill").className, "pill connected");
 	assert.equal(ui.element("presence-pill").title, "boom");
 	assert.equal(ui.element("presence-text").textContent, "presence connected");
 	assert.equal(ui.element("presence-error").textContent, "boom");
 	assert.equal(ui.element("reconnect").style.visibility, "");
+
+	const remote = snapshot();
+	remote.presence = { ...remote.presence, status: "connected", local: false };
+	ui.element("reload").click(); await ui.reply(remote);
+	assert.equal(ui.element("reconnect").style.visibility, "hidden");
 
 	ui.element("nav-next").click();
 	const off = snapshot();
@@ -562,6 +567,20 @@ test("duplicate session ids render independently and expand separately", async (
 	assert.equal(secondRow.getAttribute("aria-expanded"), "true");
 	assert.equal(secondDetail.hidden, false);
 	assert.match(secondDetail.textContent, /20\s*tokens/);
+});
+
+test("presence page saves the session switch interval as a numeric leaf patch", async () => {
+	const ui = browser();
+	const panel = snapshot();
+	panel.config.sessionSwitchIntervalSec = 15;
+	await ui.reply(panel);
+	const field = ui.element("sessionSwitchIntervalSec");
+	assert.equal(field.value, "15");
+	field.value = "42"; field.emit("input");
+	ui.element("save").click();
+	assert.deepEqual(ui.requests.at(-1)?.body, { patch: { presence: { sessionSwitchIntervalSec: 42 } } });
+	await ui.reply({ ok: true });
+	await ui.reply(snapshot());
 });
 
 test("presence application id validation drives callout and trims saved values", async () => {

@@ -569,7 +569,6 @@ test("stale presence pushes do not overwrite refreshed child totals", { timeout:
 		const activities: Array<{ details?: string }> = [];
 		internal.presence.start = () => {};
 		internal.presence.setActivity = (activity: { details?: string }) => { activities.push(activity); };
-		internal.lock.claim = () => true;
 		const stats = {
 			allTime: emptyTotals(), today: emptyTotals(), week: emptyTotals(), month: emptyTotals(), sessions: 0,
 		};
