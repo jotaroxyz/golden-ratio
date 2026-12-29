@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { mapConcurrent, projectKey, projectLabel, READ_CONCURRENCY, type SessionFile, type SessionRevision } from "./sessions.ts";
+import { projectKey, projectLabel, type SessionFile, type SessionRevision } from "./sessions.ts";
 import {
 	ASSISTANT_ROLE, TOOL_RESULT_ROLE, USER_ROLE, addCount, addTotals, addUsage, emptyCount, emptyTotals,
 	entryKind, entryTimestamp, entryUsage, isSummaryEntry, messageOf, sessionHeader, timestampValue,
@@ -694,9 +694,6 @@ export async function parseSessionFile(file: SessionFile, cursor?: SessionParseC
 	}
 }
 
-export const parseFilesLocal = (files: readonly SessionFile[]) =>
-	mapConcurrent(files, READ_CONCURRENCY, async (file) => ({ file, parsed: (await parseSessionFile(file)).parsed }));
-
 const summaryOf = (file: SessionFile, parsed: ParsedSession, startedAt: number, totals: UsageTotals): SessionSummary => ({
 	id: parsed.id || file.path,
 	key: file.path,
@@ -725,4 +722,21 @@ export const toFileRecord = (file: SessionFile, parsed: ParsedSession, _cutoff30
 		activityTimes: parsed.activityTimes,
 		session,
 	};
+};
+
+export type UsageParseItem = {
+	file: SessionFile;
+	cursor?: SessionParseCursor;
+};
+
+export type UsageParseResult = {
+	record?: FileRecord;
+	cursor?: SessionParseCursor;
+};
+
+export const parseUsageItem = async (item: UsageParseItem, now: number, day: string): Promise<UsageParseResult> => {
+	const { parsed, cursor } = await parseSessionFile(item.file, item.cursor, now);
+	if (!parsed) return {};
+	const record = toFileRecord(item.file, parsed, undefined, day);
+	return cursor ? { record, cursor } : { record };
 };

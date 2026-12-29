@@ -16,8 +16,11 @@ export const sameTools = (left: readonly string[], right: readonly string[]): bo
 /** One deduped error sink: identical repeated errors stay quiet until cleared or replaced. */
 export class ErrorReporter {
   private last = "";
+  private readonly notify: (message: string) => void;
 
-  constructor(private readonly notify: (message: string) => void) {}
+  constructor(notify: (message: string) => void) {
+    this.notify = notify;
+  }
 
   report(error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);

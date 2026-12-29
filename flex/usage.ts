@@ -2,10 +2,11 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import { atomicWriteFile } from "../fs.ts";
 import { isRecord } from "../util.ts";
-import { listSessionFiles, mapConcurrent, READ_CONCURRENCY, sameSessionRevision, type SessionFile, type SessionRevision } from "./sessions.ts";
+import { listSessionFiles, sameSessionRevision, type SessionFile, type SessionRevision } from "./sessions.ts";
 import { dateKey } from "../format.ts";
 import { aggregate, aggregateLight, type DetailedUsageStats, type UsageStats, type UsageSummary } from "./usage-aggregate.ts";
-import { isFileRecord, parseSessionFile, toFileRecord, type FileRecord, type SessionParseCursor } from "./usage-parser.ts";
+import { isFileRecord, type FileRecord, type SessionParseCursor, type UsageParseItem } from "./usage-parser.ts";
+import { parseUsageItems } from "./usage-dispatch.ts";
 import { isMeaningfulSession } from "./session-stats.ts";
 
 const CACHE_VERSION = 12;
@@ -163,13 +164,19 @@ export function createUsageStore({ dirs, cachePath, maxAgeMs = 5000 }: UsageStor
 
 		let changed = cacheState.diskStale;
 		if (toParse.length) {
-			await mapConcurrent(toParse, READ_CONCURRENCY, async (file) => {
-				const { parsed, cursor } = await parseSessionFile(file, state.cursors.get(file.path), scanNow);
-				const record = parsed ? toFileRecord(file, parsed, undefined, scanDay) : previous[file.path];
-				if (record) records[file.path] = record;
-				changed ||= parsed !== undefined;
-				if (parsed && cursor && isOwner(epoch)) state.cursors.set(file.path, cursor);
+			const jobs: UsageParseItem[] = toParse.map((file) => {
+				const cursor = state.cursors.get(file.path);
+				return cursor ? { file, cursor } : { file };
 			});
+			const results = await parseUsageItems(jobs, { now: scanNow, day: scanDay });
+			const owner = isOwner(epoch);
+			for (const [index, file] of toParse.entries()) {
+				const result = results[index]!;
+				const record = result.record ?? previous[file.path];
+				if (record) records[file.path] = record;
+				changed ||= result.record !== undefined;
+				if (owner && result.cursor) state.cursors.set(file.path, result.cursor);
+			}
 		}
 		const cacheRecords: Record<string, FileRecord> = {};
 		for (const [path, record] of Object.entries(previous)) {

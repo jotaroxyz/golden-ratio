@@ -2,7 +2,7 @@ import type { Dirent, Stats } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
-export { projectKey, projectLabel } from "../paths.ts";
+export { projectKey, projectLabel } from "../project-path.ts";
 
 export const READ_CONCURRENCY = 16;
 
