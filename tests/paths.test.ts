@@ -1,20 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { projectIdentity, projectKey, projectLabel } from "../paths.ts";
+import { tempTracker } from "./support.ts";
 
-const tempDirs: string[] = [];
-after(async () => {
-  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
-});
-
-const tmp = async () => {
-  const dir = await mkdtemp(join(tmpdir(), "paths-test-"));
-  tempDirs.push(dir);
-  return dir;
-};
+const tmp = tempTracker("paths-test-");
 
 test("Windows display labels preserve original casing while keys case-fold", () => {
   assert.deepEqual(projectIdentity("D:\\work\\AlphaApp"), {

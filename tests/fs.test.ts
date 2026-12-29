@@ -1,23 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import promises from "node:fs/promises";
-import { mkdtemp, rm } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
+import { restoreBuiltinMocks, tempTracker } from "./support.ts";
 import { atomicWriteFile, atomicWriteFileSync, processIdentity, processState } from "../fs.ts";
 
-const roots: string[] = [];
-after(async () => {
-  await Promise.all(roots.map((root) => rm(root, { recursive: true, force: true })));
-});
-
-const tmp = async (): Promise<string> => {
-  const root = await mkdtemp(join(tmpdir(), "fs-test-"));
-  roots.push(root);
-  return root;
-};
+const tmp = tempTracker("fs-test-");
 
 const codedError = (code: string): NodeJS.ErrnoException =>
   Object.assign(new Error(`simulated ${code}`), { code });
@@ -30,11 +19,7 @@ test("async directory sync rethrows open errors other than unsupported fsync cod
     if (String(path) === root) throw codedError("EIO");
     return (originalOpen as (...callArgs: any[]) => Promise<unknown>)(path, ...args);
   }) as unknown as typeof promises.open);
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   await assert.rejects(atomicWriteFile(join(root, "out.json"), "data"), (error: unknown) => {
     assert.equal((error as NodeJS.ErrnoException).code, "EIO");
@@ -50,11 +35,7 @@ test("sync directory sync rethrows open errors other than unsupported fsync code
     if (String(path) === root) throw codedError("EMFILE");
     return (originalOpenSync as (...callArgs: any[]) => number)(path, ...args);
   });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   assert.throws(() => atomicWriteFileSync(join(root, "out.json"), "data"), (error: unknown) => {
     assert.equal((error as NodeJS.ErrnoException).code, "EMFILE");

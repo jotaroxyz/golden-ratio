@@ -4,70 +4,15 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
-import type { BuildSystemPromptOptions, ContextWithSystemEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { BuildSystemPromptOptions, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import agents from "../agents/index.ts";
 import { parsePersona } from "../agents/personas.ts";
 import { PERSONA_SECTION, SUBAGENTS_SECTION } from "../agents/policy.ts";
 import { updateSection } from "../config.ts";
 import { assemblePromptInputs, usePromptPipeline, type ProfileFinalizeResult, type PromptInputs } from "../prompt.ts";
 import { createPromptProfileAdapter } from "../system-prompt/profile.ts";
-import type { PromptConfig } from "../system-prompt/model.ts";
 import { isolateAgentDir, isolated } from "./isolate.ts";
-
-type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
-type BeforeHook = (event: { systemPromptOptions: BuildSystemPromptOptions & { sections?: Record<string, string> } }, ctx: ExtensionContext) => unknown;
-type ContextHook = (event: { type: "context_with_system"; messages: ContextWithSystemEvent["messages"] }, ctx: ExtensionContext) => unknown;
-type ToolHook = (event: { toolName: string; input: Record<string, unknown> }) => { block: boolean; reason: string } | undefined;
-
-function extensionApi(emitter: EventEmitter, initialTools: string[] = ["read", "bash"]) {
-  let active = [...initialTools];
-  const pushed: string[][] = [];
-  const pi = {
-    events: {
-      emit: (channel: string, data: unknown) => emitter.emit(channel, data),
-      on: (channel: string, handler: (data: unknown) => void) => {
-        emitter.on(channel, handler);
-        return () => emitter.off(channel, handler);
-      },
-    },
-    on: (event: string, handler: (...args: unknown[]) => unknown) => {
-      emitter.on(event, handler);
-      return () => emitter.off(event, handler);
-    },
-    getActiveTools: () => [...active],
-    setActiveTools: (tools: string[]) => { active = [...tools]; pushed.push([...tools]); },
-  } as unknown as ExtensionAPI;
-  return { pi, active: () => [...active], pushed };
-}
-
-async function beforeStart(events: EventEmitter, options: PromptInputs, ctx = {} as ExtensionContext): Promise<void> {
-  for (const listener of [...events.listeners("before_agent_start")]) {
-    await (listener as BeforeHook)({ systemPromptOptions: options }, ctx);
-  }
-}
-
-async function contextWithSystem(events: EventEmitter, messages: ContextWithSystemEvent["messages"], ctx = {} as ExtensionContext): Promise<ContextWithSystemEvent["messages"]> {
-  let current = messages;
-  for (const listener of [...events.listeners("context_with_system")]) {
-    const result = await (listener as ContextHook)({ type: "context_with_system", messages: current }, ctx) as { messages?: ContextWithSystemEvent["messages"] } | undefined;
-    if (result?.messages) current = result.messages;
-  }
-  return current;
-}
-
-function toolCall(events: EventEmitter, toolName: string): { block: boolean; reason: string } | undefined {
-  let result: { block: boolean; reason: string } | undefined;
-  for (const listener of events.listeners("tool_call")) {
-    result = (listener as ToolHook)({ toolName, input: {} });
-    if (result) return result;
-  }
-  return result;
-}
-
-const systemMessage = (content: string, extra: Record<string, unknown> = {}) =>
-  ({ role: "system", content, timestamp: 0, ...extra }) as unknown as ContextWithSystemEvent["messages"][number];
-const userMessage = (text: string) =>
-  ({ role: "user", content: [{ type: "text", text }], timestamp: 0 }) as unknown as ContextWithSystemEvent["messages"][number];
+import { type Command, beforeStart, contextWithSystem, extensionApi, promptConfig, systemMessage, toolCall, userMessage } from "./prompt-fixtures.ts";
 
 test("profile force stays request-scoped and never leaks through cloned options", async () => {
   const events = new EventEmitter();
@@ -314,18 +259,6 @@ test("persona prompt filters advertised capabilities to effective tools", () => 
   });
   assert.equal(unrestricted.options.sections[PERSONA_SECTION], "FREE");
 });
-
-function promptConfig(disabledTools: string[]): PromptConfig {
-  return {
-    version: 2,
-    enabled: true,
-    active: "custom",
-    profiles: [{
-      id: "custom", name: "Custom", mode: "blocks", raw: "", blocks: [],
-      includeNew: true, interpolate: false, variables: {}, disabledTools,
-    }],
-  };
-}
 
 test("profile adapter snapshots the active profile for the whole run", async () => {
   await isolated("golden-ratio-profile-snapshot-", async (root) => {

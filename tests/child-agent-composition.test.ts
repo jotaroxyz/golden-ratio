@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { isolateAgentDir } from "./isolate.ts";
+import { beforeAgentStart, promptHost } from "./prompt-fixtures.ts";
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
@@ -16,7 +16,6 @@ import {
   SessionManager,
   SettingsManager,
   type ExtensionAPI,
-  type ExtensionCommandContext,
   type ExtensionContext,
   type ProviderConfig,
 } from "@earendil-works/pi-coding-agent";
@@ -26,62 +25,6 @@ import { blockedToolReason, isOwnExtension, personaPromptSection, personaToolSel
 import { Subagents } from "../agents/subagents.ts";
 import { assemblePromptInputs, usePromptPipeline, type PromptInputs } from "../prompt.ts";
 import { WAKE } from "../session.ts";
-
-type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
-type BeforeStartHook = (event: { systemPromptOptions: PromptInputs }, context: ExtensionContext) => unknown;
-
-interface PromptHost {
-  pi: ExtensionAPI;
-  events: EventEmitter;
-  commands: Map<string, Command>;
-  pushed: string[][];
-  entries: { customType: string; data: unknown }[];
-  notifications: string[];
-  active: () => string[];
-  context: ExtensionContext & ExtensionCommandContext;
-}
-
-function promptHost(root: string, activeTools: string[] = ["read", "write"]): PromptHost {
-  const events = new EventEmitter();
-  const commands = new Map<string, Command>();
-  const pushed: string[][] = [];
-  const entries: { customType: string; data: unknown }[] = [];
-  const notifications: string[] = [];
-  let active = [...activeTools];
-  const pi = {
-    events,
-    on: events.on.bind(events),
-    registerCommand: (name: string, command: Command) => { commands.set(name, command); },
-    registerTool: () => {},
-    appendEntry: (customType: string, data: unknown) => { entries.push({ customType, data }); },
-    getSettings: () => ({}),
-    getActiveTools: () => [...active],
-    setActiveTools: (tools: string[]) => {
-      active = [...tools];
-      pushed.push([...tools]);
-    },
-  } as unknown as ExtensionAPI;
-  const context = {
-    cwd: root,
-    mode: "rpc",
-    hasUI: true,
-    ui: {
-      notify: (message: string) => { notifications.push(message); },
-      setStatus: () => {},
-      select: async () => undefined,
-      input: async () => undefined,
-    },
-    sessionManager: { getBranch: () => [] },
-  } as unknown as ExtensionContext & ExtensionCommandContext;
-  return { pi, events, commands, pushed, entries, notifications, active: () => [...active], context };
-}
-
-async function beforeAgentStart(events: EventEmitter, options: PromptInputs, context: ExtensionContext): Promise<void> {
-  for (const listener of events.listeners("before_agent_start")) {
-    const result = (listener as BeforeStartHook)({ systemPromptOptions: options }, context);
-    if (result instanceof Promise) await result;
-  }
-}
 
 test("child and main persona composition share pipeline selection, section text, and subagent policy", async () => {
   const child = parsePersona("worker", "---\ndescription: WORKER_DESC\nmode: all\ntools: read bash(echo) delegate\n---\nCHILD_PERSONA");

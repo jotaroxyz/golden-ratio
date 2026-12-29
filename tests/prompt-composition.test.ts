@@ -1,85 +1,15 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { isolated } from "./isolate.ts";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { beforeAgentStart, promptConfig, promptHost } from "./prompt-fixtures.ts";
 import agentsExtension from "../agents/index.ts";
 import { loadPersonas, parsePersona } from "../agents/personas.ts";
 import { PERSONA_SECTION, SUBAGENTS_SECTION, personaPromptSection } from "../agents/policy.ts";
 import { updateSection } from "../config.ts";
 import { usePromptPipeline, type PromptInputs } from "../prompt.ts";
 import systemPromptExtension from "../system-prompt/index.ts";
-import type { PromptConfig } from "../system-prompt/model.ts";
-
-type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
-type BeforeStartHook = (event: { systemPromptOptions: PromptInputs }, context: ExtensionContext) => unknown;
-
-interface PromptHost {
-  pi: ExtensionAPI;
-  events: EventEmitter;
-  commands: Map<string, Command>;
-  pushed: string[][];
-  entries: { customType: string; data: unknown }[];
-  notifications: string[];
-  active: () => string[];
-  context: ExtensionContext & ExtensionCommandContext;
-}
-
-function promptHost(root: string, activeTools: string[] = ["read", "write"]): PromptHost {
-  const events = new EventEmitter();
-  const commands = new Map<string, Command>();
-  const pushed: string[][] = [];
-  const entries: { customType: string; data: unknown }[] = [];
-  const notifications: string[] = [];
-  let active = [...activeTools];
-  const pi = {
-    events,
-    on: events.on.bind(events),
-    registerCommand: (name: string, command: Command) => { commands.set(name, command); },
-    registerTool: () => {},
-    appendEntry: (customType: string, data: unknown) => { entries.push({ customType, data }); },
-    getSettings: () => ({}),
-    getActiveTools: () => [...active],
-    setActiveTools: (tools: string[]) => {
-      active = [...tools];
-      pushed.push([...tools]);
-    },
-  } as unknown as ExtensionAPI;
-  const context = {
-    cwd: root,
-    mode: "rpc",
-    hasUI: true,
-    ui: {
-      notify: (message: string) => { notifications.push(message); },
-      setStatus: () => {},
-      select: async () => undefined,
-      input: async () => undefined,
-    },
-    sessionManager: { getBranch: () => [] },
-  } as unknown as ExtensionContext & ExtensionCommandContext;
-  return { pi, events, commands, pushed, entries, notifications, active: () => [...active], context };
-}
-
-async function beforeAgentStart(events: EventEmitter, options: PromptInputs, context: ExtensionContext): Promise<void> {
-  for (const listener of events.listeners("before_agent_start")) {
-    const result = (listener as BeforeStartHook)({ systemPromptOptions: options }, context);
-    if (result instanceof Promise) await result;
-  }
-}
-
-function promptConfig(disabledTools: string[]): PromptConfig {
-  return {
-    version: 2,
-    enabled: true,
-    active: "custom",
-    profiles: [{
-      id: "custom", name: "Custom", mode: "blocks", raw: "", blocks: [],
-      includeNew: true, interpolate: false, variables: {}, disabledTools,
-    }],
-  };
-}
 
 test("persona and system-prompt profile composition matches across subsystem init order and keeps one active-tool owner", async () => {
   await isolated("golden-ratio-seams-prompt-", async (root) => {

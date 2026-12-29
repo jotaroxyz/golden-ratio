@@ -1,22 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { availableParallelism, tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
+import { tempTracker } from "../tests/support.ts";
 import { createUsageStore } from "./usage.ts";
 import type { FileRecord, UsageParseResult } from "./usage-parser.ts";
 
-const tempDirs: string[] = [];
-after(async () => {
-	await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
-});
-
-const tmp = async () => {
-	const dir = await mkdtemp(join(tmpdir(), "usage-worker-"));
-	tempDirs.push(dir);
-	return dir;
-};
+const tmp = tempTracker("usage-worker-");
 
 const TIMESTAMP = "2024-01-02T03:04:05.000Z";
 const PADDING = 140 * 1024;

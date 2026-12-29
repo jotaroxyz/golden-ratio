@@ -215,6 +215,16 @@ test("headers skip empty and non-string subjects to the next candidate", () => {
   }
 });
 
+test("prototype-named custom tools stay custom and never reach native factories", () => {
+  for (const name of ["constructor", "__proto__", "hasOwnProperty", "valueOf", "toString"]) {
+    const tool = row(name, { command: "run" });
+    const frame = tool.update(output("ok"), { isPartial: false, expanded: true });
+    assert.deepEqual(plain(frame.call)[0], ` ✓ ${name} run`);
+    assert.ok(plain(frame.result!).some((line) => line.trimEnd() === "   │ ok"));
+    assert.deepEqual(plain(row(name, {}).update(output("ok"), { isPartial: false }).call), [` ✓ ${name}`]);
+  }
+});
+
 test("custom headers always use argument subjects even when downstream call renderers exist", () => {
   const downstream: ToolRenderers = { renderCall: () => new Text("specialized call", 0, 0) };
   for (const [args, detail] of [

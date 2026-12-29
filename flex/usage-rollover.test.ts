@@ -1,23 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
+import { tempTracker } from "../tests/support.ts";
 import { dateKey } from "../format.ts";
 import { createUsageStore } from "./usage.ts";
 import { parseSessionFile, type FileRecord, type ParsedSession } from "./usage-parser.ts";
 import type { UsageTotals } from "../session.ts";
 
-const tempDirs: string[] = [];
-after(async () => {
-	await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
-});
-
-const tmp = async () => {
-	const dir = await mkdtemp(join(tmpdir(), "usage-rollover-"));
-	tempDirs.push(dir);
-	return dir;
-};
+const tmp = tempTracker("usage-rollover-");
 
 const entry = (value: object) => JSON.stringify(value);
 const assistant = (id: string, timestamp: string, totalTokens: number) => entry({

@@ -11,6 +11,7 @@ import {
 import { readConfig, updateConfig } from "../config.ts";
 import { subagentDir } from "../paths.ts";
 import { isolated } from "../tests/isolate.ts";
+import { required } from "../tests/support.ts";
 import settings from "../settings/index.ts";
 import flex from "./index.ts";
 import { listProcesses, publish, type ProcessInfo } from "./processes.ts";
@@ -19,13 +20,12 @@ import { startWidgetServer } from "./widget.ts";
 import { emptyTotals, type UsageTotals } from "../session.ts";
 import { isRecord } from "../util.ts";
 
+const totals = (total: number): UsageTotals => ({ ...emptyTotals(), total, input: total });
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 // lifecycle events use different payload shapes; this harness forwards them unchanged.
 type Hook = (event: unknown, ctx: ExtensionContext) => unknown;
 type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
-const required = <T>(value: T | null | undefined): T => {
-	assert.ok(value !== undefined && value !== null);
-	return value;
-};
 const freePort = (): Promise<number> => new Promise((resolve, reject) => {
 	const server = createServer();
 	server.once("error", reject);
@@ -369,46 +369,15 @@ test("flex refresh invalidates usage caches and rebuilds the widget snapshot", {
 
 test("child usage scans discard stale results across invalidation and same-id restart", { timeout: 10000 }, async () => {
 	await isolated("flex-child-races-", async () => {
-		const totals = (total: number): UsageTotals => ({ ...emptyTotals(), total, input: total });
-		const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 		let generation = 1;
 		let active = true;
 		let identityKey = "fixture-id";
-		const ctx: any = {
-			mode: "rpc", cwd: "/fixture",
-			getContextUsage: () => ({ tokens: 1, percent: 0.1, contextWindow: 100 }),
-			sessionManager: {
-				getSessionId: () => "fixture",
-				getEntries: () => [] as object[],
-				getSessionName: () => "fixture",
-				getSessionDir: () => join(required(process.env.PI_CODING_AGENT_DIR), "sessions"),
-			},
-			ui: { notify: () => {} },
-		};
-		const snapshot: any = {
-			active: true, tracking: true, working: false, interactive: true,
-			sessionId: "fixture", sessionName: "fixture", sessionFile: undefined,
-			sessionDir: ctx.sessionManager.getSessionDir(), cwd: "/fixture", mode: "rpc",
-			model: { id: "m", provider: "p" }, modelId: "m", provider: "p", thinking: "high",
-			startedAt: Date.now(), lastActivity: 0, elapsedMs: 0, turns: 0,
-		};
-		const listeners = new Map<string, Set<(event: any) => unknown>>();
-		const facts: any = {
-			on(type: string, listener: (event: any) => unknown) {
-				const set = listeners.get(type) ?? new Set();
-				set.add(listener);
-				listeners.set(type, set);
-				return () => set.delete(listener);
-			},
-			snapshot: () => snapshot,
-			context: () => active ? ctx : undefined,
+		const { coordinator, internal, errors, snapshot } = fakeCoordinator({
+			lastActivity: 0,
+			contextActive: () => active,
 			identity: () => ({ key: identityKey, generation }),
 			isCurrent: (id: any) => !!id && active && id.key === identityKey && id.generation === generation,
-			setContext: () => {},
-		};
-		const errors: unknown[] = [];
-		const coordinator = new FlexCoordinator({ facts, reportError: (error) => errors.push(error), clearError: () => {} });
-		const internal = coordinator as any;
+		});
 		try {
 			const scans: Array<(value: UsageTotals) => void> = [];
 			internal.scanChildTotals = (_sessionId: string) => new Promise<UsageTotals>((resolve) => { scans.push(resolve); });
@@ -457,7 +426,12 @@ test("child usage scans discard stale results across invalidation and same-id re
 	});
 });
 
-function fakeCoordinator() {
+function fakeCoordinator(options: {
+	lastActivity?: number;
+	contextActive?: () => boolean;
+	identity?: () => { key: string; generation: number };
+	isCurrent?: (id: any) => boolean;
+} = {}) {
 	const listeners = new Map<string, Set<(event: any) => unknown>>();
 	const errors: unknown[] = [];
 	const ctx: any = {
@@ -476,7 +450,7 @@ function fakeCoordinator() {
 		sessionId: "fixture", sessionName: "fixture", sessionFile: undefined,
 		sessionDir: ctx.sessionManager.getSessionDir(), cwd: "/fixture", mode: "rpc",
 		model: { id: "m", provider: "p" }, modelId: "m", provider: "p", thinking: "high",
-		startedAt: Date.now(), lastActivity: 100, elapsedMs: 0, turns: 0,
+		startedAt: Date.now(), lastActivity: options.lastActivity ?? 100, elapsedMs: 0, turns: 0,
 	};
 	const facts: any = {
 		on(type: string, listener: (event: any) => unknown) {
@@ -486,9 +460,9 @@ function fakeCoordinator() {
 			return () => set.delete(listener);
 		},
 		snapshot: () => snapshot,
-		context: () => snapshot.active ? ctx : undefined,
-		identity: () => ({ key: "fixture-id", generation: 1 }),
-		isCurrent: () => snapshot.active,
+		context: () => (options.contextActive?.() ?? snapshot.active) ? ctx : undefined,
+		identity: () => options.identity?.() ?? { key: "fixture-id", generation: 1 },
+		isCurrent: options.isCurrent ?? (() => snapshot.active),
 		setContext: () => {},
 	};
 	const coordinator = new FlexCoordinator({ facts, reportError: (error) => errors.push(error), clearError: () => {} });
@@ -497,8 +471,6 @@ function fakeCoordinator() {
 
 test("child scan failure keeps last-good totals and retries automatically", { timeout: 10000 }, async () => {
 	await isolated("flex-child-retry-", async () => {
-		const totals = (total: number): UsageTotals => ({ ...emptyTotals(), total, input: total });
-		const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 		const { coordinator, internal, errors } = fakeCoordinator();
 		try {
 			let scans = 0;
@@ -582,8 +554,6 @@ test("widget port collisions with non-Pi listeners still report an error", { tim
 
 test("stale presence pushes do not overwrite refreshed child totals", { timeout: 10000 }, async () => {
 	await isolated("flex-child-push-", async () => {
-		const totals = (total: number): UsageTotals => ({ ...emptyTotals(), total, input: total });
-		const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 		const { coordinator, internal, errors } = fakeCoordinator();
 		internal.configValue = {
 			...internal.configValue,

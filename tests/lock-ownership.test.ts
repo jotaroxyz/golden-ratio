@@ -2,27 +2,18 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import promises from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
+import { restoreBuiltinMocks, tempTracker } from "./support.ts";
 import { processIdentity, processState } from "../fs.ts";
 import {
   inspectLock, lockToken, ownsLock, reclaimStaleLock, releaseLock, releaseLockAsync, tryAcquireLock,
   tryAcquireLockAsync,
 } from "../lock.ts";
 
-const roots: string[] = [];
-after(async () => {
-  await Promise.all(roots.map((root) => rm(root, { recursive: true, force: true })));
-});
-
-const tmp = async (): Promise<string> => {
-  const root = await mkdtemp(join(tmpdir(), "lock-ownership-"));
-  roots.push(root);
-  return root;
-};
+const tmp = tempTracker("lock-ownership-");
 
 const runWorker = (script: string, env: Record<string, string>): Promise<void> =>
   new Promise((resolve, reject) => {
@@ -197,11 +188,7 @@ test("persistent rename EPERM with no guard is bounded false for sync and async 
     if (String(to).endsWith(".guard")) throw guardEperm();
     return originalRename(from, to);
   });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   const syncStarted = Date.now();
   assert.equal(tryAcquireLock(syncLock, lockToken()), false);
@@ -264,11 +251,7 @@ test("a failed release keeps ownership so a retry removes the still-held lock", 
     if (String(path).endsWith(".claim")) throw Object.assign(new Error("simulated"), { code: "EACCES" });
     return originalUnlink(path);
   });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   assert.throws(() => releaseLock(lockPath, token), /simulated/);
   assert.equal(ownsLock(lockPath, token), true, "ownership survives a failed release");
@@ -300,11 +283,7 @@ test("reclaim restores a replacement that appears during the claim and leaves a 
     }
     return result;
   });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   assert.equal(reclaimStaleLock(lockPath, snapshot), false);
   assert.equal(inspectLock(lockPath)?.stale, false);

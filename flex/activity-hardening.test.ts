@@ -6,12 +6,8 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { subagentDir } from "../paths.ts";
 import { emptyTotals, transcriptTotals } from "../session.ts";
 import { isolated } from "../tests/isolate.ts";
+import { required } from "../tests/support.ts";
 import { FlexCoordinator } from "./activity-service.ts";
-
-const required = <T>(value: T | null | undefined): T => {
-	assert.ok(value !== undefined && value !== null);
-	return value;
-};
 
 const usage = (total: number, cost = 0.01) => ({
 	input: total, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: total,
@@ -69,6 +65,28 @@ function makeHarness(options: HarnessOptions) {
 	const errors: unknown[] = [];
 	const coordinator = new FlexCoordinator({ facts, reportError: (error) => errors.push(error), clearError: () => {} });
 	return { coordinator, internal: coordinator as any, errors, snapshot, ctx, sessionId };
+}
+
+function preparePresence(internal: any, sessionId: string, widget = false) {
+	internal.sessionChildren.set(sessionId, { totals: emptyTotals(), refreshedAt: Date.now() });
+	internal.configValue = {
+		...internal.configValue,
+		presence: {
+			...internal.configValue.presence,
+			enabled: true,
+			clientId: "123456789012345678",
+			details: "{{sessionusage}}",
+			state: "Usage",
+			showElapsed: false,
+		},
+		...(widget ? { widget: { enabled: true, port: 8787, key: "test-key" } } : {}),
+	};
+	let pushed = 0;
+	internal.presence.start = () => {};
+	internal.presence.setActivity = () => { pushed++; };
+	internal.lock.claim = () => true;
+	internal.activeProcesses = () => internal.self ? [internal.self] : [];
+	return { pushed: () => pushed };
 }
 
 test("live totals for a forked manager exclude copied parent history", { timeout: 10000 }, async () => {
@@ -211,23 +229,7 @@ test("hot activity paths scan once, throttle before computing, and refresh on ne
 		const { coordinator, internal, errors, sessionId } = makeHarness({
 			getEntries: () => entries,
 		});
-		internal.sessionChildren.set(sessionId, { totals: emptyTotals(), refreshedAt: Date.now() });
-		internal.configValue = {
-			...internal.configValue,
-			presence: {
-				...internal.configValue.presence,
-				enabled: true,
-				clientId: "123456789012345678",
-				details: "{{sessionusage}}",
-				state: "Usage",
-				showElapsed: false,
-			},
-		};
-		let pushed = 0;
-		internal.presence.start = () => {};
-		internal.presence.setActivity = () => { pushed++; };
-		internal.lock.claim = () => true;
-		internal.activeProcesses = () => internal.self ? [internal.self] : [];
+		const { pushed } = preparePresence(internal, sessionId);
 		internal.store.getSummary = async () => ({
 			allTime: emptyTotals(), today: emptyTotals(), week: emptyTotals(), month: emptyTotals(), sessions: 0,
 		});
@@ -239,7 +241,7 @@ test("hot activity paths scan once, throttle before computing, and refresh on ne
 		};
 		try {
 			await internal.refreshRunState();
-			assert.equal(pushed, 1, "presence push ran");
+			assert.equal(pushed(), 1, "presence push ran");
 			assert.equal(totalsCalls, 1, "refreshRunState computes live totals once and passes them through");
 			const readsAfterRefresh = entryReads;
 			assert.ok(readsAfterRefresh > 0);
@@ -265,23 +267,7 @@ test("overlapping refresh keeps newer totals and matching published source", { t
 	await isolated("activity-hardening-stale-", async () => {
 		const entries: unknown[] = [messageEntry(100)];
 		const { coordinator, internal, errors, sessionId } = makeHarness({ getEntries: () => entries });
-		internal.sessionChildren.set(sessionId, { totals: emptyTotals(), refreshedAt: Date.now() });
-		internal.configValue = {
-			...internal.configValue,
-			presence: {
-				...internal.configValue.presence,
-				enabled: true,
-				clientId: "123456789012345678",
-				details: "{{sessionusage}}",
-				state: "Usage",
-				showElapsed: false,
-			},
-			widget: { enabled: true, port: 8787, key: "test-key" },
-		};
-		internal.presence.start = () => {};
-		internal.presence.setActivity = () => {};
-		internal.lock.claim = () => true;
-		internal.activeProcesses = () => internal.self ? [internal.self] : [];
+		preparePresence(internal, sessionId, true);
 		internal.store.getSummary = async () => ({
 			allTime: emptyTotals(), today: emptyTotals(), week: emptyTotals(), month: emptyTotals(),
 			sessions: 0, updatedAt: Date.now(),

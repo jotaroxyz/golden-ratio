@@ -19,6 +19,18 @@ test("display sanitizers share the same safety rules while preserving their form
   assert.equal(singleLine("  a\u061c\u00a0\u200e\u200f\u2028b  "), "a b");
 });
 
+test("display sanitizers keep input guards and non-ASCII formatting", () => {
+  for (const value of [undefined, null, 42, {}, [], Symbol("text")]) {
+    assert.equal(sanitizeTerminal(value), "");
+    assert.equal(terminalLine(value), "");
+    assert.equal(singleLine(value), "");
+  }
+  assert.equal(stripTerminalControls("héllo\r\nworld\r"), "héllo\nworld\n");
+  assert.equal(sanitizeTerminal("héllo\tworld", 2), "héllo  world");
+  assert.equal(terminalLine("héllo\x00\tworld\r\nnext"), "héllo  world next");
+  assert.equal(singleLine("  héllo\u202e\tworld  "), "héllo world");
+});
+
 test("shared stripper can preserve C0 controls for wrappers that format them", () => {
   const stripper = createTerminalStripper({ preserveControls: true });
   assert.equal(stripper.push("a\x08b\x1b[31mc"), "a\x08bc");

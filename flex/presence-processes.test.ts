@@ -1,25 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { isolateAgentDir } from "../tests/isolate.ts";
+import { required, tempTracker } from "../tests/support.ts";
 import { DEFAULT_PRESENCE } from "./config.ts";
 import { buildActivity, DiscordPresence } from "./presence.ts";
 import { listProcesses, publish, type ProcessInfo } from "./processes.ts";
 import { gitBranch } from "./runtime.ts";
 
-const tempDirs: string[] = [];
-after(async () => {
-	await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
-});
-
-const required = <T>(value: T | undefined): T => {
-	assert.ok(value !== undefined);
-	return value;
-};
+const tmp = tempTracker("flex-");
 
 const encodeFrame = (op: number, payload: unknown): Buffer => {
 	const body = Buffer.from(JSON.stringify(payload), "utf8");
@@ -91,8 +83,7 @@ async function startIpc(dir: string, index: number, onConnection: (socket: Socke
 }
 
 async function withPipeDir(run: (dir: string) => Promise<void>): Promise<void> {
-	const dir = await mkdtemp(join(tmpdir(), "flex-ipc-"));
-	tempDirs.push(dir);
+	const dir = await tmp();
 	const keys = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] as const;
 	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 	for (const key of keys) process.env[key] = dir;
@@ -447,8 +438,7 @@ test("listProcesses uses process identity instead of heartbeat age and reaps old
 });
 
 test("gitBranch revalidates repository discovery and worktree pointers", async () => {
-	const base = await mkdtemp(join(tmpdir(), "flex-runtime-"));
-	tempDirs.push(base);
+	const base = await tmp();
 	const writeHead = async (directory: string, branch: string): Promise<void> => {
 		await mkdir(directory, { recursive: true });
 		await writeFile(join(directory, "HEAD"), `ref: refs/heads/${branch}\n`);

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { isolateAgentDir } from "../tests/isolate.ts";
+import { required, tempTracker } from "../tests/support.ts";
 import { subagentSessionsDir } from "../paths.ts";
 import { DEFAULT_CONFIG, DEFAULT_PRESENCE, sanitizeConfig, sanitizePresence } from "./config.ts";
 import { compactTokens, dateKey, formatCost, renderTemplate } from "../format.ts";
@@ -21,23 +21,10 @@ import { buildVariables, cacheHitRate, VARIABLE_INFO } from "./variables.ts";
 import { startPanel } from "./web/server.ts";
 import { buildHeatmapSlots, cents, compact, heatmapLevel, localDateKey, substituteTemplate } from "./web/client/format.js";
 
-const tempDirs: string[] = [];
-after(async () => {
-	await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
-});
-
-const tmp = async () => {
-	const dir = await mkdtemp(join(tmpdir(), "flex-test-"));
-	tempDirs.push(dir);
-	return dir;
-};
+const tmp = tempTracker("flex-test-");
 
 const parseSession = (text: string) => parseSessionBuffer(Buffer.from(text, "utf8"));
 const entry = (value: object) => JSON.stringify(value);
-const required = <T>(value: T | null | undefined): T => {
-	assert.ok(value !== undefined && value !== null);
-	return value;
-};
 
 const assistant = (timestamp: string, usage: object, model = "test-model", provider = "test-provider") =>
 	entry({

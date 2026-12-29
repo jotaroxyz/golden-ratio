@@ -1,27 +1,18 @@
 import assert from "node:assert/strict";
 import type { FSWatcher } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import promises from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
+import { restoreBuiltinMocks, tempTracker } from "./tests/support.ts";
 import { lockToken, ownsLock, releaseLockAsync, tryAcquireLock } from "./lock.ts";
 import {
   JsonDirectory, JsonValidationError, readCachedJsonFile, readCachedJsonFileSync, readJsonFile,
   withFileLock, writeJsonFile, writeJsonFileSync,
 } from "./storage.ts";
 
-const tempDirs: string[] = [];
-after(async () => {
-  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
-});
-
-const tmp = async () => {
-  const dir = await mkdtemp(join(tmpdir(), "storage-test-"));
-  tempDirs.push(dir);
-  return dir;
-};
+const tmp = tempTracker("storage-test-");
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -165,11 +156,7 @@ test("atomic JSON writes recover when the destination directory disappears or re
   const nested = join(root, "nested");
   const path = join(nested, "out.json");
   const renameMock = t.mock.method(promises, "rename");
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
   renameMock.mock.mockImplementationOnce(() => Promise.reject(Object.assign(new Error("missing"), { code: "ENOENT" })));
   await writeJsonFile(path, { value: "retried" });
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { value: "retried" });
@@ -185,11 +172,7 @@ test("JsonDirectory retries a failed directory listing without dropping cached e
   await mkdir(dir);
   for (const name of ["a.json", "b.json"]) await writeFile(join(dir, name), JSON.stringify({ value: name }));
   const readdir = t.mock.method(promises, "readdir");
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   readdir.mock.mockImplementationOnce((): Promise<never> => Promise.reject(eio()));
   const directory = new JsonDirectory(dir);
@@ -216,11 +199,7 @@ test("transient read and stat failures retain the prior value and retry instead 
   const originalStat = promises.stat;
   const readFileMock = t.mock.method(promises, "readFile");
   const statMock = t.mock.method(promises, "stat");
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   const directory = new JsonDirectory(dir);
   assert.deepEqual((await directory.all()).get("a.json")?.value, { value: "A" });
@@ -291,11 +270,7 @@ test("close prevents an in-flight load from repopulating the cleared cache", asy
     await gate;
     return result;
   }) as unknown as typeof promises.readFile);
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   const directory = new JsonDirectory(dir);
   const pending = directory.all();
@@ -321,11 +296,7 @@ test("withFileLock retries a transient release failure after run throws and pres
     }
     return originalUnlink(path);
   }));
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   await assert.rejects(
     withFileLock(lockPath, async () => { throw runError; }),
@@ -350,11 +321,7 @@ test("withFileLock surfaces run and persistent release failures as an AggregateE
     }
     return originalUnlink(path);
   }));
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   const failure = await withFileLock(lockPath, async () => {
     token = await readFile(lockPath, "utf8");
@@ -396,11 +363,7 @@ test("concurrent withFileLock waiters all recover from a transient ENOENT", asyn
     }
     return originalRename(...args);
   }));
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  restoreBuiltinMocks(t);
 
   let count = 0;
   await Promise.all(Array.from({ length: waiters }, () =>

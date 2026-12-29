@@ -1,55 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs, { type FSWatcher } from "node:fs";
 import promises, { mkdir, open, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { isolateAgentDir } from "../tests/isolate.ts";
+import { restoreBuiltinMocks } from "../tests/support.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { withFileLock } from "../storage.ts";
-import { SidebarProjects, type SidebarProject, type SidebarSession } from "./projects.ts";
+import { type SidebarProject, type SidebarSession } from "./projects.ts";
+import { context, fixture, hash, json, rows, transcript, type Fixture } from "../tests/projects-fixture.ts";
 
-const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-const rows = (projects: SidebarProject[]) => projects.flatMap((project) => project.sessions);
-
-function context(cwd: string, id = "current", options: { name?: string; file?: string; directory?: string } = {}): ExtensionContext {
-  return {
-    cwd,
-    sessionManager: {
-      getSessionId: () => id, getSessionName: () => options.name,
-      getSessionFile: () => options.file, getSessionDir: () => options.directory ?? "",
-    },
-  } as unknown as ExtensionContext;
-}
-
-async function fixture(t: TestContext) {
-  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
-  const { root: agent, restore } = await isolateAgentDir("piutify-projects-");
-  const root = join(agent, "golden-ratio", "piutify");
-  const stores: SidebarProjects[] = [];
-  t.after(async () => {
-    try { await Promise.all(stores.map((store) => store.close().catch(() => {}))); }
-    finally { await restore(); }
-  });
-  return {
-    agent, root,
-    create(path?: string) {
-      const store = new SidebarProjects(path);
-      stores.push(store);
-      return store;
-    },
-  };
-}
-
-async function json(path: string, value: unknown): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, JSON.stringify(value));
-}
-
-type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function record(f: Fixture, id: string, options: {
   cwd: string; updatedAt: number; pid?: number; running?: string;
   result?: { state: "done" | "failed"; completion: string; updatedAt: number };
@@ -59,14 +20,6 @@ async function record(f: Fixture, id: string, options: {
   const path = join(f.root, "sessions", `${hash(value.id)}.json`);
   await json(path, value);
   return { path, value };
-}
-
-async function transcript(directory: string, name: string, cwd: string, updatedAt: number, tail = "\n{broken transcript") {
-  const file = join(directory, name);
-  await mkdir(directory, { recursive: true });
-  await writeFile(file, JSON.stringify({ type: "session", version: 3, id: name, cwd, timestamp: "2026-01-01T00:00:00.000Z" }) + tail);
-  await utimes(file, updatedAt / 1000, updatedAt / 1000);
-  return file;
 }
 
 function onlyRow(projects: SidebarProject[]): SidebarSession {
@@ -79,8 +32,7 @@ function monitor(t: TestContext, root: string) {
   const reads = t.mock.method(promises, "readFile");
   const scans = t.mock.method(promises, "readdir");
   const watches = t.mock.method(fs, "watch");
-  syncBuiltinESMExports();
-  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  restoreBuiltinMocks(t);
   return {
     reads: () => reads.mock.calls.map((call) => call.arguments[0]).filter((path): path is string => typeof path === "string" && path.startsWith(root)),
     scans: () => scans.mock.calls.map((call) => call.arguments[0]).filter((path): path is string => typeof path === "string" && path.startsWith(root)),

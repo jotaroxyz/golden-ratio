@@ -1,24 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
+import { tempTracker } from "../tests/support.ts";
 import { createUsageStore } from "./usage.ts";
 import { aggregate, aggregateLight } from "./usage-aggregate.ts";
 import { parseSessionBuffer, parseSessionFile, type FileRecord } from "./usage-parser.ts";
 import { buildSessionReview, type SessionSummary } from "./session-stats.ts";
 import type { UsageTotals } from "../session.ts";
 
-const tempDirs: string[] = [];
-after(async () => {
-	await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
-});
-
-const tmp = async () => {
-	const dir = await mkdtemp(join(tmpdir(), "usage-hardening-"));
-	tempDirs.push(dir);
-	return dir;
-};
+const tmp = tempTracker("usage-hardening-");
 
 const usage = (overrides: Record<string, unknown> = {}) => ({
 	input: 100,
