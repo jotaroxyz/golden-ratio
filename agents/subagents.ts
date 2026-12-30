@@ -17,6 +17,7 @@ import {
   ASSISTANT_ROLE, CHILD_STATE, WAKE, childIndexOf, customEntryOf, entryTimestamp, isChildState,
   isMessageEntry, type ChildIndex, type ChildState,
 } from "../session.ts";
+import { trackSidebarChild } from "../piutify/projects.ts";
 import { usePromptPipeline } from "../prompt.ts";
 import { isRecord } from "../util.ts";
 import { singleLine } from "../tui/text.ts";
@@ -1067,10 +1068,13 @@ export class Subagents {
     if (child.run || this.closing) throw new Error(child.run ? `${child.id} is already running` : "subagent session is closing");
     child.extensionErrors = undefined;
     const controller = new AbortController();
+    const sidebar = trackSidebarChild({
+      parentId: child.parentId, childId: child.id, cwd: child.manager.getCwd(), name: child.id, file: child.sessionFile,
+    });
     async function cancel() {
       controller.abort();
       child.session?.clearQueue();
-      await child.session?.abort();
+      await Promise.all([sidebar(undefined), child.session?.abort()]);
     }
     const abort = () => void cancel().catch(() => {});
     try {
@@ -1080,10 +1084,12 @@ export class Subagents {
       throw error;
     }
     signal?.addEventListener("abort", abort, { once: true });
+    let finalState: "done" | "failed" | undefined;
     const result = Promise.resolve().then(async () => {
       let pendingTask = task;
       const aborted = () => controller.signal.aborted;
       const closing = () => this.closing;
+      if (!aborted() && !closing()) void sidebar("running");
       let attempt = await this.run(child, pendingTask, controller.signal);
       let delay = RETRY_BASE_DELAY_MS;
       while (attempt.outcome.status === "error" && attempt.retryable && !aborted() && !closing() && this.autoResume()) {
@@ -1112,6 +1118,9 @@ export class Subagents {
       const output = attempt.outcome.status === "error" && child.status === "error" ? attempt.outcome.error : attempt.outcome.output;
       const extensionSummary = this.extensionErrorSummary(child);
       const extensionErrors = child.extensionErrors?.length ? [...child.extensionErrors] : undefined;
+      finalState = !aborted() && !closing() && !this.retired.has(child)
+        ? child.status === "done" ? "done" : child.status === "error" ? "failed" : undefined
+        : undefined;
       return {
         id: child.id,
         persona: child.persona.name,
@@ -1120,8 +1129,9 @@ export class Subagents {
         sessionFile: child.sessionFile,
         ...(extensionErrors ? { extensionErrors } : {}),
       };
-    }).finally(() => {
+    }).finally(async () => {
       signal?.removeEventListener("abort", abort);
+      await sidebar(finalState);
       child.run = undefined;
       this.changed(child);
     });

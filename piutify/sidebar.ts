@@ -15,10 +15,11 @@ const PROJECT_CLICK_DELAY = 550;
 const SESSION_MARKS: Record<SidebarSession["state"], [string, RowColor]> = { running: ["●", "warning"], done: ["✓", "success"], failed: ["×", "error"] };
 const sessionNames = new WeakMap<SidebarSession, { name: string; text: string }>();
 const sessionName = (session: SidebarSession): string => {
+  const raw = `${session.child ? "↳ " : ""}${session.name}`;
   const cached = sessionNames.get(session);
-  if (cached?.name === session.name) return cached.text;
-  const text = clean(session.name);
-  sessionNames.set(session, { name: session.name, text });
+  if (cached?.name === raw) return cached.text;
+  const text = clean(raw);
+  sessionNames.set(session, { name: raw, text });
   return text;
 };
 

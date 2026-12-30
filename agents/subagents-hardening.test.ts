@@ -11,6 +11,7 @@ import {
   type AgentSession, type ExtensionAPI, type ExtensionContext, type ProviderConfig,
 } from "@earendil-works/pi-coding-agent";
 import { subagentDir } from "../paths.ts";
+import { SidebarProjects } from "../piutify/projects.ts";
 import type { PromptPipeline } from "../prompt.ts";
 import { parsePersona, type Capabilities } from "./personas.ts";
 import { subagentComposition } from "./policy.ts";
@@ -205,6 +206,121 @@ test("real child sessions intersect parent tools and apply live parent bash rest
     } as never);
     assert.equal(allowedEcho, undefined);
     assert.match(bashCommand(echo.command), /echo ok$/);
+  } finally {
+    await agents?.close();
+    await restore();
+  }
+});
+
+test("delegated children publish shared sidebar rows and clear on pause and shutdown", { timeout: 30000 }, async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-sidebar-child-");
+  let agents: Subagents | undefined;
+  let sidebar: SidebarProjects | undefined;
+  try {
+    await writePersona(root, "worker", "---\nmode: all\n---\nWORKER");
+    let holdStarted: (() => void) | undefined;
+    let holdRelease: (() => void) | undefined;
+    const provider: ProviderConfig = {
+      api: "openai-completions", apiKey: "fixture", baseUrl: "http://unused.invalid",
+      models: [{ id: "mock", name: "mock", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 2048 }],
+      streamSimple(model, context, options) {
+        const stream = createAssistantMessageEventStream();
+        const users = context.messages.filter((message) => message.role === "user");
+        const last = users.at(-1);
+        const text = last?.role === "user" ? typeof last.content === "string" ? last.content : last.content.filter((part) => part.type === "text").map((part) => part.text).join("\n") : "";
+        let finished = false;
+        const finish = (aborted: boolean) => {
+          if (finished) return;
+          finished = true;
+          options?.signal?.removeEventListener("abort", abort);
+          const failed = text === "fail";
+          const message: AssistantMessage = {
+            role: "assistant", content: aborted ? [] : [{ type: "text", text: "ok" }],
+            api: model.api, provider: model.provider, model: model.id,
+            stopReason: aborted ? "aborted" : failed ? "error" : "stop",
+            errorMessage: failed ? "fixture failure" : undefined,
+            usage: usage(), timestamp: Date.now(),
+          };
+          if (aborted || failed) stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: message });
+          else stream.push({ type: "done", reason: "stop", message });
+          stream.end(message);
+        };
+        const abort = () => finish(true);
+        options?.signal?.addEventListener("abort", abort, { once: true });
+        if (options?.signal?.aborted) abort();
+        else if (text === "hold") { holdRelease = () => finish(false); holdStarted?.(); }
+        else queueMicrotask(() => finish(false));
+        return stream;
+      },
+    };
+    const fixture = await realHarness(root, provider);
+    const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");
+    agents = new Subagents(fixture.pi, () => fixture.context);
+    sidebar = new SidebarProjects();
+    const rows = async () => (await sidebar!.read()).flatMap((project) => project.sessions);
+    const waitFor = async (check: () => Promise<boolean>): Promise<void> => {
+      const deadline = performance.now() + 5000;
+      while (!await check()) {
+        assert.ok(performance.now() < deadline, "timed out waiting for sidebar child state");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    const hold = () => new Promise<void>((resolve) => { holdStarted = resolve; });
+
+    const first = hold();
+    const running = agents.delegate({ id: "a", persona: "worker", task: "hold" }, [persona]);
+    await first;
+    await waitFor(async () => (await rows()).some((row) => row.name === "a" && row.state === "running"));
+    const child = agents.list().find((candidate) => candidate.id === "a")!;
+    const row = (await rows()).find((candidate) => candidate.name === "a")!;
+    assert.equal(row.cwd, root);
+    assert.equal(row.file, child.sessionFile);
+    holdRelease!();
+    assert.equal((await running).status, "done");
+    const done = (await rows()).find((candidate) => candidate.name === "a")!;
+    assert.equal(done.state, "done");
+    await sidebar.viewed(done);
+    assert.ok(!(await rows()).some((candidate) => candidate.name === "a"));
+
+    assert.equal((await agents.delegate({ id: "a", task: "fail" }, [persona])).status, "error");
+    const failed = (await rows()).find((candidate) => candidate.name === "a")!;
+    assert.equal(failed.state, "failed");
+    await sidebar.viewed(failed);
+
+    const secondHold = hold();
+    const pausedRun = agents.delegate({ id: "a", task: "hold" }, [persona]);
+    await secondHold;
+    await waitFor(async () => (await rows()).some((candidate) => candidate.name === "a" && candidate.state === "running"));
+    await agents.interrupt(child);
+    assert.equal((await pausedRun).status, "paused");
+    assert.ok(!(await rows()).some((candidate) => candidate.name === "a"), "pause clears the running row");
+
+    const thirdHold = hold();
+    const closingRun = agents.delegate({ id: "b", persona: "worker", task: "hold" }, [persona]);
+    await thirdHold;
+    await waitFor(async () => (await rows()).some((candidate) => candidate.name === "b" && candidate.state === "running"));
+    await agents.close();
+    assert.equal((await closingRun).status, "interrupted");
+    assert.ok(!(await rows()).some((candidate) => candidate.name === "b"), "shutdown clears the running row");
+  } finally {
+    await agents?.close();
+    await sidebar?.close();
+    await restore();
+  }
+});
+
+test("sidebar publication failures cannot fail delegated runs", { timeout: 30000 }, async () => {
+  const { root, restore } = await isolateAgentDir("golden-ratio-sidebar-hook-");
+  let agents: Subagents | undefined;
+  try {
+    await mkdir(join(root, "golden-ratio"), { recursive: true });
+    await writeFile(join(root, "golden-ratio", "piutify"), "not a directory");
+    await writePersona(root, "worker", "---\nmode: all\n---\nWORKER");
+    const fixture = await realHarness(root, okProvider());
+    agents = new Subagents(fixture.pi, () => fixture.context);
+    const persona = parsePersona("worker", "---\nmode: all\n---\nWORKER");
+    const result = await agents.delegate({ id: "a", persona: "worker", task: "ping" }, [persona]);
+    assert.equal(result.status, "done");
   } finally {
     await agents?.close();
     await restore();

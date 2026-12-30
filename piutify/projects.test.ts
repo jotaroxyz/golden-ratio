@@ -8,11 +8,11 @@ import { test, type TestContext } from "node:test";
 import { restoreBuiltinMocks } from "../tests/support.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { withFileLock } from "../storage.ts";
-import { type SidebarProject, type SidebarSession } from "./projects.ts";
+import { trackSidebarChild, type SidebarProject, type SidebarSession } from "./projects.ts";
 import { context, fixture, hash, json, rows, transcript, type Fixture } from "../tests/projects-fixture.ts";
 
 async function record(f: Fixture, id: string, options: {
-  cwd: string; updatedAt: number; pid?: number; running?: string;
+  cwd: string; updatedAt: number; pid?: number; running?: string; file?: string;
   result?: { state: "done" | "failed"; completion: string; updatedAt: number };
 }) {
   const pid = options.pid ?? process.pid;
@@ -146,6 +146,66 @@ test("returns six most recent projects plus every older project with running or 
   assert.deepEqual(rows(projects).map((session) => session.state), ["failed", "done", "running"]);
   await Promise.all(rows(projects).map((session) => store.viewed(session)));
   assert.deepEqual((await store.read()).map((project) => project.cwd), [9, 8, 7, 6, 5, 4, 0].map((index) => directories[index]));
+});
+
+test("tracked child runs appear under their cwd project without replacing preview metadata", async (t) => {
+  const f = await fixture(t);
+  const cwd = join(f.agent, "shared-project");
+  const parentFile = join(f.agent, "parent.jsonl");
+  const childFile = join(f.agent, "child.jsonl");
+  await record(f, "parent", { cwd, file: parentFile, updatedAt: 100 });
+  const track = trackSidebarChild({ parentId: "parent", childId: "worker", cwd, name: "worker", file: childFile });
+  await track("running");
+  const projects = await f.create().read();
+  const project = projects.find((candidate) => candidate.cwd === cwd)!;
+  assert.equal(project.file, parentFile, "the child transcript never replaces the project preview file");
+  assert.equal(project.updatedAt, 100, "the child record never replaces project metadata activity");
+  const row = onlyRow(projects);
+  assert.equal(row.id, `${process.pid}:subagent:parent:worker`);
+  assert.equal(row.cwd, cwd);
+  assert.equal(row.name, "worker");
+  assert.equal(row.file, childFile);
+  assert.equal(row.child, true);
+  assert.equal(row.state, "running");
+});
+
+test("tracked child lifecycle is transient, owner-fenced, and clears without clobbering siblings", async (t) => {
+  const f = await fixture(t);
+  const cwd = join(f.agent, "work");
+  const file = join(f.agent, "child.jsonl");
+  const viewer = f.create();
+  const options = { parentId: "parent", cwd, name: "a", file };
+  const first = trackSidebarChild({ ...options, childId: "a" });
+  await first("running");
+  assert.equal(onlyRow(await viewer.read()).state, "running");
+  const replacement = trackSidebarChild({ ...options, childId: "a" });
+  await replacement("running");
+  await first(undefined);
+  await first("failed");
+  assert.equal(onlyRow(await viewer.read()).state, "running", "a late owner cannot clear or finish the newer run");
+
+  const sibling = trackSidebarChild({ parentId: "parent", childId: "b", cwd, name: "b", file: join(f.agent, "b.jsonl") });
+  await sibling("running");
+  await replacement("done");
+  const current = rows(await viewer.read());
+  assert.deepEqual(current.map((row) => [row.name, row.state]).sort(), [["a", "done"], ["b", "running"]], "siblings do not clobber each other");
+  const done = current.find((row) => row.name === "a")!;
+  assert.ok(done.completion);
+  await viewer.viewed(done);
+  assert.deepEqual(rows(await viewer.read()).map((row) => row.name), ["b"], "existing viewed acknowledgements clear child completions");
+  await sibling("failed");
+  const failed = onlyRow(await viewer.read());
+  assert.equal(failed.state, "failed");
+  await viewer.viewed(failed);
+  assert.deepEqual(rows(await viewer.read()), []);
+
+  const clearedPath = join(f.root, "sessions", `${hash(`${process.pid}:subagent:parent:c`)}.json`);
+  const cleared = trackSidebarChild({ ...options, childId: "c" });
+  await cleared("running");
+  assert.equal(onlyRow(await viewer.read()).state, "running");
+  await cleared(undefined);
+  assert.deepEqual(await viewer.read(), [], "cancel/pause/shutdown clears the running row and its placeholder project");
+  assert.equal(await readFile(clearedPath, "utf8").catch(() => undefined), undefined, "clearing removes the owned child record");
 });
 
 test("groups Windows cwd spelling variants and orders sessions by activity", async (t) => {
@@ -338,6 +398,7 @@ test("ignores malformed metadata, wrong types, invalid pids and mismatched ackno
     { ...good.value, pid: 2 ** 32, id: `${2 ** 32}:valid` },
     { ...good.value, id: "wrong-pid:valid" }, { ...good.value, name: 7 }, { ...good.value, file: false },
     { ...good.value, owner: null }, { ...good.value, running: 42 },
+    { ...good.value, child: { parentId: "parent", childId: "child" } },
     { ...good.value, result: { state: "idle", completion: "bad", updatedAt: 100 } },
     { ...good.value, result: { state: "done", updatedAt: 100 } },
   ];

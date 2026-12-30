@@ -68,6 +68,18 @@ test("sidebar uses borderless groups, muted labels, solid rules and colored stat
   assert.equal(lines.filter((line) => /project-\d/.test(line)).length, 6);
 });
 
+test("child session names carry a marker so they stay distinct from same-named records", () => {
+  const f = fixture();
+  const sessions = [
+    { id: "parent", cwd: "/work/current", name: "worker", state: "running" as const, updatedAt: 200 },
+    { id: "child", cwd: "/work/current", name: "worker", state: "running" as const, updatedAt: 100, child: true as const },
+  ];
+  f.sidebar.update({ ...f.data, projects: [{ cwd: "/work/current", updatedAt: 200, sessions }] });
+  const lines = plain(f.sidebar);
+  assert.equal(lines[8]!.trim(), "● worker");
+  assert.equal(lines[9]!.trim(), "● ↳ worker");
+});
+
 test("sidebar caches arrays, invalidates focus/themes/content, and fits narrow Unicode terminals", () => {
   const { sidebar, data } = fixture();
   const cached = sidebar.render(32);

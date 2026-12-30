@@ -14,6 +14,7 @@ export interface SidebarSession {
   cwd: string;
   name: string;
   file?: string;
+  child?: true;
   state: "running" | "done" | "failed";
   updatedAt: number;
   completion?: string;
@@ -38,6 +39,7 @@ interface SessionRecord extends ProjectMetadata {
   identity?: string;
   running?: string;
   result?: SessionResult;
+  child?: true;
 }
 
 interface HistoricFile { file: string; updatedAt: number }
@@ -76,6 +78,7 @@ function isSessionRecord(value: unknown): value is SessionRecord {
     && value.id.startsWith(`${value.pid}:`) && value.id.length > `${value.pid}:`.length
     && (value.identity === undefined || text(value.identity))
     && (value.running === undefined || text(value.running))
+    && (value.child === undefined || value.child === true)
     && (result === undefined || (isRecord(result)
       && (result.state === "done" || result.state === "failed") && text(result.completion) && timestamp(result.updatedAt)));
 }
@@ -128,10 +131,48 @@ const sidebarSession = (record: SessionRecord, state: SidebarState, updatedAt: n
   cwd: record.cwd,
   name: record.name,
   file: record.file,
+  ...(record.child ? { child: true } : {}),
   state,
   updatedAt,
   ...(completion ? { completion } : {}),
 });
+
+export interface SidebarChildOptions {
+  parentId: string;
+  childId: string;
+  cwd: string;
+  name: string;
+  file?: string;
+}
+
+/** Publish one delegated child run in the shared sidebar store; the run's owner fences late updates. */
+export function trackSidebarChild(child: SidebarChildOptions): (state: SidebarState | undefined) => Promise<void> {
+  const owner = randomUUID();
+  const id = `${process.pid}:subagent:${child.parentId}:${child.childId}`;
+  const path = join(dataDir(), "piutify", "sessions", recordName(id));
+  const lockPath = `${path}.lock`;
+  let tail: Promise<void> = Promise.resolve();
+  return (state) => {
+    const run = tail.then(() => withFileLock(lockPath, async () => {
+      const previous = await readJsonFile(path, isSessionRecord).catch(() => undefined);
+      if (state !== "running" && previous?.owner !== owner) return;
+      if (state === undefined) {
+        await rm(path, { force: true });
+        return;
+      }
+      const updatedAt = Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1);
+      const record: SessionRecord = {
+        id, name: child.name, cwd: child.cwd, file: child.file,
+        pid: process.pid, owner, identity: processIdentity(), child: true, updatedAt,
+        ...(state === "running" ? { running: randomUUID() }
+          : { result: { state, completion: randomUUID(), updatedAt } }),
+      };
+      await writeJsonFile(path, record);
+    }));
+    tail = run.then(() => undefined, () => undefined);
+    return run.catch(() => undefined);
+  };
+}
 
 export class SidebarProjects {
   private owner = "";
@@ -387,14 +428,18 @@ export class SidebarProjects {
     for (const item of processed) {
       if (!item) continue;
       const { current, result, viewed } = item;
-      const target = add({ cwd: current.cwd, file: current.file, updatedAt: current.updatedAt });
+      const target = current.child === undefined
+        ? add({ cwd: current.cwd, file: current.file, updatedAt: current.updatedAt })
+        : current.running || (result && !viewed)
+          ? projects.get(projectKey(current.cwd)) ?? add({ cwd: current.cwd, updatedAt: 0 })
+          : undefined;
       if (current.running) {
-        target.sessions.push(sidebarSession(current, "running", current.updatedAt));
+        target?.sessions.push(sidebarSession(current, "running", current.updatedAt));
         running.push({ pid: current.pid, identity: current.identity, updatedAt: current.updatedAt });
       } else if (result) {
         nextExpiry = Math.min(nextExpiry, result.updatedAt + RESULT_TTL, now + RESULT_TTL);
         ackChecks.push({ id: current.id, completion: result.completion, viewed });
-        if (!viewed) target.sessions.push(sidebarSession(current, result.state, result.updatedAt, result.completion));
+        if (!viewed && target) target.sessions.push(sidebarSession(current, result.state, result.updatedAt, result.completion));
       }
       if (!current.running && !this.sessions.has(current.id)) {
         nextExpiry = Math.min(nextExpiry, current.updatedAt + STALE_RECORD_MS, now + STALE_RECORD_MS);
