@@ -136,7 +136,8 @@ for (const previews of [true, false]) {
     f.state.enabled = false;
     tool.setExpanded(true);
     tool.setExpanded(false);
-    assert.doesNotMatch(plain(tool), /≈|✓ edit/);
+    assert.match(plain(tool), /echo first > a\.txt/);
+    assert.doesNotMatch(plain(tool), /via bash/);
     f.state.enabled = true;
     args.command = "printf 'one\\ntwo\\n' > b.txt";
     tool.updateArgs(args);

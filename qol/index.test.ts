@@ -134,7 +134,7 @@ function fixture(t: TestContext, config?: Record<string, unknown>) {
 
 const qolConfig = (overrides: Partial<Record<"history" | "shellEdits" | "bashqol" | "repeatGuard" | "autoResume", boolean>> = {}) => ({
   history: true,
-  shellEdits: true,
+  shellEdits: false,
   bashqol: true,
   repeatGuard: false,
   autoResume: false,
@@ -282,34 +282,29 @@ for (const source of ["config", "history"] as const) {
   });
 }
 
-test("shell edit counts default on, persist independently, and stop outside TUI sessions", async (t) => {
+test("shell edit counts are opt-in, persist independently, and stop outside TUI sessions", async (t) => {
   const initial = { piutify: { palette: "terminal" }, qol: { history: false, other: "retained" } };
   const f = fixture(t, initial);
   const args = Object.freeze({ command: "echo first > a.txt" });
   const runtime = f.runtime();
   assert.equal(runtime.labelFor("bash", args), undefined);
   await runtime.start();
-  assert.deepEqual(runtime.labelFor("bash", args), { name: "edit", detail: "a.txt ≈ +1 · via bash" });
+  assert.equal(runtime.labelFor("bash", args), undefined);
   assert.equal(readFileSync(f.configPath, "utf8"), JSON.stringify(initial));
   const toggle = runtime.settings().find((entry) => entry.id === "qol.shellEdits");
   assert.ok(toggle);
-  assert.match(toggle.label, /on$/);
+  assert.match(toggle.label, /off$/);
   await toggle.open(runtime.ctx);
-  assert.equal(runtime.labelFor("bash", args), undefined);
+  assert.deepEqual(runtime.labelFor("bash", args), { name: "edit", detail: "a.txt ≈ +1 · via bash" });
   assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    piutify: initial.piutify, qol: qolConfig({ history: false, shellEdits: false }),
+    piutify: initial.piutify, qol: qolConfig({ history: false, shellEdits: true }),
   });
-  assert.match(runtime.settings().find((entry) => entry.id === "qol.shellEdits")!.label, /off$/);
+  assert.match(runtime.settings().find((entry) => entry.id === "qol.shellEdits")!.label, /on$/);
   await runtime.shutdown("new");
 
   const restarted = f.runtime();
   await restarted.start("new");
-  assert.equal(restarted.labelFor("bash", args), undefined);
-  await restarted.settings().find((entry) => entry.id === "qol.shellEdits")!.open(restarted.ctx);
   assert.deepEqual(restarted.labelFor("powershell", args), { name: "edit", detail: "a.txt ≈ +1 · via powershell" });
-  assert.deepEqual(JSON.parse(readFileSync(f.configPath, "utf8")), {
-    piutify: initial.piutify, qol: qolConfig({ history: false, shellEdits: true }),
-  });
   await restarted.shutdown();
   assert.equal(restarted.labelFor("bash", args), undefined);
   assert.deepEqual(prototypeState(), f.original);
@@ -578,7 +573,7 @@ test("auto-resume is off by default, persisted, and resumes every failed run whi
 
 
 test("an unreadable config fails closed for every qol feature on session_start", async (t) => {
-  const f = fixture(t, { qol: qolConfig({ autoResume: true, repeatGuard: true }) });
+  const f = fixture(t, { qol: qolConfig({ shellEdits: true, autoResume: true, repeatGuard: true }) });
   const runtime = f.runtime();
   await runtime.start();
   assert.notEqual(CustomEditor.prototype.addToHistory, f.original.add);

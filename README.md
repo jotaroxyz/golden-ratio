@@ -65,7 +65,7 @@ piutify:
 qol:
 
 - `qol.history` — persistent prompt history (writes `qol.history`, default true)
-- `qol.shellEdits` — shell edit counts (writes `qol.shellEdits`, default true)
+- `qol.shellEdits` — show inferred edit counts instead of the shell command (writes `qol.shellEdits`, default false)
 - `qol.bashqol` — shell argument aliases, 300s default timeout, ANSI stripping, progress cleanup, repeated-line folding, and PowerShell parity on Windows. Background jobs are preserved on timeout and tracked by `/jobs` on Linux only; on other platforms `/jobs` stays empty and timeouts kill the whole command instead of preserving background jobs (writes `qol.bashqol`, default true)
 - `qol.repeatGuard` — block an identical retry of the last failed tool call until new input or a successful tool result (writes `qol.repeatGuard`, default false)
 - `qol.autoResume` — automatically resume a failed session and failed subagent runs, without a retry cap (writes `qol.autoResume`, default false)

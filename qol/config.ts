@@ -10,7 +10,7 @@ export interface QolConfig {
 }
 
 const QOL_KEYS = ["history", "shellEdits", "bashqol", "repeatGuard", "autoResume"] as const;
-const DEFAULT_ON = new Set(["history", "shellEdits", "bashqol"]);
+const DEFAULT_ON = new Set(["history", "bashqol"]);
 
 const qolConfigSchema: ConfigSection<QolConfig> = {
   parse: (value) => {

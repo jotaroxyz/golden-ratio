@@ -39,7 +39,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     assert.deepEqual(await readSection("piutify"), {
       sidebar: false, centerConversation: false, conversationWidth: 100, minimalPrompt: true, toolPreviews: true,
     });
-    assert.deepEqual(await readSection("qol"), { history: true, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false });
+    assert.deepEqual(await readSection("qol"), { history: true, shellEdits: false, bashqol: true, repeatGuard: false, autoResume: false });
     assert.deepEqual(await readSection("flex"), DEFAULT_FLEX_CONFIG);
     assert.deepEqual(await readSection("system-prompt"), {
       config: {
@@ -71,7 +71,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
       sidebar: true, centerConversation: false, conversationWidth: 120, minimalPrompt: false, toolPreviews: true,
     });
     await updateSection("qol", { history: false });
-    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false });
+    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: false, bashqol: true, repeatGuard: false, autoResume: false });
 
     const flexNext = sanitizeFlexConfig({
       source: "longest",
@@ -102,7 +102,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     await Promise.all([
       updateSection("agents", { persona: "concurrent-writer" }),
       updateSection("piutify", { toolPreviews: false }),
-      updateSection("qol", { shellEdits: false }),
+      updateSection("qol", { shellEdits: true }),
       updateSection("flex", { source: "latest" }),
       updateSection("system-prompt", (current) => ({ config: { ...current.config, enabled: true } })),
     ]);
@@ -111,7 +111,7 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     assert.deepEqual(await readSection("piutify"), {
       sidebar: true, centerConversation: false, conversationWidth: 120, minimalPrompt: false, toolPreviews: false,
     });
-    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: false, bashqol: true, repeatGuard: false, autoResume: false });
+    assert.deepEqual(await readSection("qol"), { history: false, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false });
     assert.equal((await readSection("system-prompt")).config.enabled, true);
 
     const snapshot = loadFlexSnapshot();
@@ -146,11 +146,11 @@ test("config sections round-trip typed updates, sanitize invalid data, and keep 
     });
     await updateConfig("qol", () => ({ history: "no", shellEdits: 0, bashqol: null, repeatGuard: "yes", autoResume: 1 }));
     assert.deepEqual(await readSection("qol"), {
-      history: true, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false,
+      history: true, shellEdits: false, bashqol: true, repeatGuard: false, autoResume: false,
     });
     await updateConfig("qol", () => "not-an-object" as unknown as Record<string, unknown>);
     assert.deepEqual(await readSection("qol"), {
-      history: true, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false,
+      history: true, shellEdits: false, bashqol: true, repeatGuard: false, autoResume: false,
     });
     await updateConfig("agents", () => ({ persona: 42 }));
     await assert.rejects(readSection("agents"), /agents\.persona must be a string/);
@@ -200,7 +200,7 @@ test("section updates validate and canonicalize object and function patches befo
       history: "no", shellEdits: 0, bashqol: null, repeatGuard: "yes", autoResume: 1,
     } as never);
     assert.deepEqual(qol, {
-      history: true, shellEdits: true, bashqol: true, repeatGuard: false, autoResume: false,
+      history: true, shellEdits: false, bashqol: true, repeatGuard: false, autoResume: false,
     });
     assert.deepEqual(await readSection("qol"), qol);
     assert.deepEqual((await readConfig()).qol, qol);
