@@ -190,7 +190,7 @@ test("json sessions do not publish windows and can save flex config without time
 const panelUrl = async (app: ReturnType<typeof harness>): Promise<URL> => {
 	const before = app.notifications.length;
 	await required(app.commands.get("gr")).handler("flex open", app.ctx);
-	const message = app.notifications.slice(before).find((text) => /panel opened · |^open https?:/.test(text));
+	const message = app.notifications.slice(before).find((text) => /^open https?:/.test(text));
 	const url = /(https?:\/\/\S+)/.exec(message ?? "")?.[1];
 	assert.ok(url, `expected a panel URL notification, got ${message ?? "none"}`);
 	return new URL(url);
@@ -206,6 +206,20 @@ const panelFetch = (url: URL, path: string, body?: unknown): Promise<Response> =
 	});
 };
 
+test("flex open notifies the authenticated panel URL in tui and rpc modes", async () => {
+	await isolated("flex-integration-", async () => {
+		for (const mode of ["tui", "rpc"]) {
+			const app = harness();
+			app.ctx = Object.assign(app.ctx, { mode });
+			try {
+				await app.emit("session_start");
+				const url = await panelUrl(app);
+				assert.equal((await panelFetch(url, "/api/state")).status, 200);
+			} finally { await app.emit("session_shutdown"); }
+		}
+	});
+});
+
 test("panel opens once for concurrent requests and closes a start resolved after stop", async () => {
 	await isolated("flex-integration-", async () => {
 		const app = harness();
@@ -218,7 +232,7 @@ test("panel opens once for concurrent requests and closes a start resolved after
 				gr.handler("flex open", app.ctx),
 				gr.handler("flex open", app.ctx),
 			]);
-			const opened = app.notifications.slice(before).filter((text) => /panel opened · |^open https?:/.test(text));
+			const opened = app.notifications.slice(before).filter((text) => /^open https?:/.test(text));
 			assert.equal(opened.length, 1, "only the single-flight winner announces the panel");
 			const url = await panelUrl(app);
 			assert.equal((await panelFetch(url, "/api/state")).status, 200);
@@ -230,7 +244,7 @@ test("panel opens once for concurrent requests and closes a start resolved after
 			const pending = required(next.commands.get("gr")).handler("flex open", next.ctx);
 			await next.emit("session_shutdown");
 			await pending;
-			assert.equal(next.notifications.slice(afterRestart).filter((text) => /panel opened · |^open https?:/.test(text)).length, 0);
+			assert.equal(next.notifications.slice(afterRestart).filter((text) => /^open https?:/.test(text)).length, 0);
 		} finally { await app.emit("session_shutdown"); }
 	});
 });

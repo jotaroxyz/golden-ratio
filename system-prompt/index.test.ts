@@ -462,6 +462,12 @@ test("session_tree rebinds the open workbench to the refreshed guard identity", 
     try {
       await command!("", ctx);
       assert.ok(published.startsWith("http://"));
+      const notifications: string[] = [];
+      for (const mode of ["tui", "rpc"]) {
+        const uiCtx = { ...ctx, mode, hasUI: true, ui: { notify: (message: string) => notifications.push(message) } } as unknown as ExtensionCommandContext;
+        await command!("", uiCtx);
+      }
+      assert.deepEqual(notifications, [`open · ${published}`, `open · ${published}`]);
       const token = editorToken(published);
       const origin = new URL(published).origin;
       const readState = () => request(`${origin}/api/state`, { headers: { Authorization: `Bearer ${token}` } });

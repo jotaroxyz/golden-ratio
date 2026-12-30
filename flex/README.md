@@ -8,7 +8,7 @@ usage statistics, share cards, and Discord rich presence. included in the golden
 
 | command | action |
 | --- | --- |
-| `/gr flex` | open the browser dashboard (`open`, `panel`, `web`) |
+| `/gr flex` | start the dashboard and show its URL (`open`, `panel`, `web`) |
 | `/gr flex usage` | show usage totals in the terminal (`stats`) |
 | `/gr flex on` / `/gr flex off` | enable or disable Discord presence |
 | `/gr flex status` | show presence status and usage totals |
@@ -17,7 +17,7 @@ usage statistics, share cards, and Discord rich presence. included in the golden
 | `/gr flex widget on|off|key` | enable/disable the widget endpoint, or rotate its key |
 | `/gr flex help` | list the subcommands |
 
-outside tui/rpc mode, opening the dashboard uses a text summary. the dashboard binds to `127.0.0.1` on a random port, requires its URL token, and closes after 30 minutes without requests. it includes period totals, charts, model and project breakdowns, a sessions review page, a downloadable share card, window selection, and the presence editor.
+`open` starts the dashboard and notifies its authenticated URL in tui/rpc mode without launching a browser; outside those modes it shows a text summary. the dashboard binds to `127.0.0.1` on a random port, requires its URL token, and closes after 30 minutes without requests. it includes period totals, charts, model and project breakdowns, a sessions review page, a downloadable share card, window selection, and the presence editor.
 
 ## usage
 

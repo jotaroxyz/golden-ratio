@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { openBrowser } from "../web.ts";
 import { clockTime } from "../format.ts";
 import { configPath, hostSessionsDir, projectLabel, subagentDir, subagentSessionsDir, usageCachePath } from "../paths.ts";
 import type { SessionFacts, SessionIdentity } from "../session-facts.ts";
@@ -1026,7 +1025,7 @@ export class FlexCoordinator {
 		}
 		if (!owner || !panel || panel.closed()) return;
 		const url = panel.url;
-		ctx.ui.notify(openBrowser(url) ? `flex panel opened · ${url}` : `open ${url}`, "info");
+		ctx.ui.notify(`open ${url}`, "info");
 	}
 
 	async panelState(): Promise<PanelState> {

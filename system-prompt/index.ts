@@ -3,7 +3,7 @@ import { usePromptPipeline, type PromptPipeline } from "../prompt.ts";
 import type { SessionGuard, SessionIdentity } from "../session-facts.ts";
 import { contributeSettings } from "../settings.ts";
 import type { Subsystem } from "../subsystems.ts";
-import { HttpError, openBrowser } from "../web.ts";
+import { HttpError } from "../web.ts";
 import { loadActiveConfigSync, loadConfig, loadRevision, saveConfig } from "./config.ts";
 import { capturePrompt } from "./host.ts";
 import { createPromptProfileAdapter } from "./profile.ts";
@@ -101,8 +101,7 @@ export function installSystemPrompt(pi: ExtensionAPI, pipeline: PromptPipeline, 
       if (!liveContext(token)) return;
       const panel = await (state.editor ?? startEditorOnce());
       if (!guard.isCurrent(token)) return;
-      const opened = ctx.mode === "tui" && openBrowser(panel.url);
-      if (ctx.hasUI) ctx.ui.notify(`${opened ? "system prompt opened" : "open"} · ${panel.url}`, "info");
+      if (ctx.hasUI) ctx.ui.notify(`open · ${panel.url}`, "info");
       else pi.sendMessage({ customType: "system-prompt", content: panel.url, display: true });
     } catch (error) {
       if (guard.isCurrent(token)) throw error;

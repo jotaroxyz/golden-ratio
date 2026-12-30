@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from "node:http";
@@ -836,19 +835,4 @@ export function idleShutdown(close: () => void, delay = 30 * 60 * 1000) {
     timer = setTimeout(close, delay).unref();
   }
   return { stop, touch };
-}
-
-export function openBrowser(url: string): boolean {
-  const win = process.platform === "win32";
-  try {
-    const child = spawn(
-      win ? "rundll32.exe" : process.platform === "darwin" ? "open" : "xdg-open",
-      win ? ["url.dll,FileProtocolHandler", url] : [url],
-      { detached: true, stdio: "ignore", windowsHide: true },
-    );
-    child.on("error", () => {}).unref();
-    return child.pid !== undefined;
-  } catch {
-    return false;
-  }
 }
