@@ -12,7 +12,17 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Publish release as jotaroxyz
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "${{ github.repository }}" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: |
+          previous="$(git describe --tags --abbrev=0 --exclude "$GITHUB_REF_NAME")"
+          {
+            echo '## Changes'
+            git log "$previous..HEAD" --no-merges --pretty=tformat:'- %s (%h)'
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$GITHUB_REPOSITORY" "$previous" "$GITHUB_REF_NAME"
+          } > release-notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file release-notes.md --verify-tag
